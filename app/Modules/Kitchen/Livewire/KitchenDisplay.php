@@ -33,7 +33,7 @@ class KitchenDisplay extends Component
         $tickets = KitchenTicket::query()
             ->when($branchId, fn ($q) => $q->where('branch_id', $branchId))
             ->whereIn('status', ['new', 'preparing', 'ready'])
-            ->with(['items.orderItem', 'order', 'tableSession.table'])
+            ->with(['items.orderItem.modifiers', 'order', 'tableSession.table'])
             ->orderBy('fired_at')
             ->get()
             ->groupBy('station');
