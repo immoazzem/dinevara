@@ -113,3 +113,28 @@ scoping, settings, tenant switcher; Floor = branches. Future modules
 Ai, Notifications) are created in their phases, not as empty folders.
 Cross-module access goes through models' relationships, actions, gates
 and policies; `withoutTenantScope()` remains explicit and greppable.
+
+
+## ADR-0011 — Queue survival evidence (Phase 1 verification correction)
+
+**Context.** Phase 0 documented that queued jobs pause during a Redis
+outage (ADR-0009). MH's Phase 1 approval required evidence that queued
+work survives an outage and processes after recovery, without claiming
+guaranteed delivery.
+
+**Evidence.** `tests/Feature/RedisQueueSurvivalTest.php` (runs in the CI
+main job against real Redis) proves: (1) a job queued before the outage
+remains in Redis and unprocessed during the outage; (2) dispatching
+during the outage throws loudly instead of silently dropping work;
+(3) after recovery the pre-outage job processes exactly once;
+(4) outbox events recorded during the outage dispatch after recovery.
+
+**Limits.** This proves survival across a connectivity outage where
+Redis retains its data. It does not prove delivery if Redis loses its
+dataset: production Redis must run with AOF persistence enabled, and
+the DB-backed outbox remains the no-loss path for domain events.
+Guaranteed delivery is not claimed.
+
+**Boot checks.** The CI Horizon/Reverb step now fails the job when
+Reverb is not listening or `horizon:status` does not report running;
+the previous ignored-status behaviour was removed.
