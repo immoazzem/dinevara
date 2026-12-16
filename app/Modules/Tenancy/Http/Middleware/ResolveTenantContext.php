@@ -54,6 +54,7 @@ class ResolveTenantContext
             $tenant = $request->user()->memberships()
                 ->withoutTenantScope()
                 ->where('status', 'active')
+                ->orderBy('id')
                 ->with('tenant')
                 ->first()?->tenant;
         }
