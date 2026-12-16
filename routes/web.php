@@ -1,10 +1,13 @@
 <?php
 
+use App\Modules\Billing\Models\Invoice;
 use App\Modules\Floor\Models\Branch;
 use App\Modules\Identity\Livewire\Login;
 use App\Modules\Identity\Livewire\PinSwitch;
 use App\Modules\Identity\RolePermissions;
 use App\Modules\Kitchen\Livewire\KitchenDisplay;
+use App\Modules\Kitchen\Models\KitchenTicket;
+use App\Modules\Pos\Livewire\PosScreen;
 use App\Modules\Tenancy\Livewire\TenantSwitcher;
 use App\Modules\Tenancy\TenantContext;
 use App\Support\RedisHealthCheck;
@@ -92,4 +95,17 @@ Route::middleware(['auth', 'tenant.resolve', 'tenant.member'])->group(function (
     Route::get('/staff/kitchen-display', KitchenDisplay::class)
         ->middleware('can:kitchen.view')
         ->name('staff.kitchen.display');
+    Route::get('/staff/pos-screen', PosScreen::class)
+        ->middleware('can:order.place')
+        ->name('staff.pos.screen');
+    Route::get('/print/receipt/{invoice}', function (Invoice $invoice, TenantContext $context) {
+        abort_unless($invoice->tenant_id === $context->get()?->id, 404);
+
+        return view('print.receipt', ['invoice' => $invoice->load('lines')]);
+    })->middleware('can:billing.view')->name('print.receipt');
+    Route::get('/print/kot/{ticket}', function (KitchenTicket $ticket, TenantContext $context) {
+        abort_unless($ticket->tenant_id === $context->get()?->id, 404);
+
+        return view('print.kot', ['ticket' => $ticket->load('items.orderItem', 'tableSession.table')]);
+    })->middleware('can:kitchen.view')->name('print.kot');
 });
