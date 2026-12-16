@@ -27,7 +27,7 @@ use Livewire\Component;
  * reprinting. All pricing and money math is server-side; monetary
  * input is parsed from decimal strings into integer minor units.
  */
-#[Layout('layouts.staff')]
+#[Layout('layouts.staff-wide')]
 class PosScreen extends Component
 {
     public string $mode = 'dine_in';
@@ -73,6 +73,8 @@ class PosScreen extends Component
     public string $overrideReason = '';
 
     public string $message = '';
+
+    public bool $showCash = false;
 
     public function mount(): void
     {

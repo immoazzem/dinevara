@@ -23,7 +23,7 @@ class SyncFilamentTenantContext
             $tenantParam = $request->route('tenant');
             $tenant = $tenantParam instanceof Tenant
                 ? $tenantParam
-                : Tenant::query()->whereKey($tenantParam)->first();
+                : Tenant::query()->where((new Tenant)->getRouteKeyName(), $tenantParam)->first();
         }
 
         if ($tenant instanceof Tenant) {

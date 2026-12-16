@@ -1,91 +1,196 @@
 // Captures actual application screenshots for the Phase 1 audit.
 // Runs in CI against a seeded local server; no mockups.
+//
+// Visual CI validation: every capture is preceded by assertions. The
+// job FAILS when a page returns an HTTP error, a Laravel exception
+// page appears, a Livewire error dialog appears, a required
+// page-specific component is missing, an unintended login/error
+// screen is captured, or the page overflows horizontally.
 import { chromium } from 'playwright-core';
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 
 const base = process.env.APP_URL ?? 'http://127.0.0.1:8000';
 const out = process.env.SCREENSHOT_DIR ?? 'docs/screenshots';
+const failures = [];
+const hashes = new Map();
+
+function fail(message) {
+  failures.push(message);
+  console.error(`ASSERTION FAILED: ${message}`);
+}
+
+async function assertHealthy(page, label, { expectLogin = false } = {}) {
+  const bodyText = await page.locator('body').innerText().catch(() => '');
+  const errorPatterns = [
+    'Internal Server Error',
+    'QueryException',
+    'Whoops, looks like something went wrong',
+    'This action is unauthorized',
+    '500 | Server Error',
+    '404 | Not Found',
+    'SQLSTATE',
+  ];
+  for (const pattern of errorPatterns) {
+    if (bodyText.includes(pattern)) fail(`${label}: error page detected ("${pattern}") at ${page.url()}`);
+  }
+  if (!expectLogin && page.url().includes('/login')) {
+    fail(`${label}: unintended login screen at ${page.url()}`);
+  }
+  const dialogText = await page.evaluate(() => {
+    const el = document.querySelector('.livewire-error-dialog, [data-livewire-error]');
+    return el ? el.textContent : '';
+  }).catch(() => '');
+  if (dialogText) fail(`${label}: Livewire error dialog: ${dialogText.slice(0, 200)}`);
+}
+
+async function assertNoOverflow(page, label) {
+  const overflow = await page.evaluate(() => {
+    const doc = document.documentElement;
+    return { scrollWidth: doc.scrollWidth, innerWidth: window.innerWidth };
+  });
+  if (overflow.scrollWidth > overflow.innerWidth + 1) {
+    fail(`${label}: horizontal overflow scrollWidth=${overflow.scrollWidth} innerWidth=${overflow.innerWidth} at ${page.url()}`);
+  } else {
+    console.log(`no overflow (${label}): ${overflow.scrollWidth} <= ${overflow.innerWidth}`);
+  }
+}
+
+async function goto(page, path, label, opts = {}) {
+  const response = await page.goto(`${base}${path}`, { waitUntil: 'load' });
+  const status = response ? response.status() : 0;
+  if (status >= 400) fail(`${label}: HTTP ${status} for ${path}`);
+  await page.waitForTimeout(600);
+  await assertHealthy(page, label, opts);
+  return response;
+}
+
+async function requireVisible(page, selector, label) {
+  const locator = typeof selector === 'string' ? page.locator(selector).first() : selector;
+  try {
+    await locator.waitFor({ state: 'visible', timeout: 15000 });
+  } catch {
+    fail(`${label}: required component not visible (${typeof selector === 'string' ? selector : 'locator'}) at ${page.url()}`);
+  }
+}
+
+async function shot(page, name, { fullPage = false } = {}) {
+  await page.waitForTimeout(500);
+  await assertHealthy(page, name);
+  await page.screenshot({ path: `${out}/${name}.png`, fullPage });
+  const hash = createHash('sha256').update(readFileSync(`${out}/${name}.png`)).digest('hex');
+  for (const [other, otherHash] of hashes) {
+    if (otherHash === hash) fail(`${name}.png is byte-identical to ${other}.png`);
+  }
+  hashes.set(name, hash);
+  console.log(`captured ${name}`);
+}
 
 const browser = await chromium.launch();
 const desktop = await browser.newContext({ viewport: { width: 1440, height: 900 } });
 const page = await desktop.newPage();
 
-async function shot(name) {
-  await page.waitForTimeout(800);
-  await page.screenshot({ path: `${out}/${name}.png`, fullPage: true });
-  console.log(`captured ${name}`);
-}
-
 // Staff login (seeded owner).
-await page.goto(`${base}/login`);
+await goto(page, '/login', 'staff login', { expectLogin: true });
 await page.fill('#email', 'owner@dhaka-darbar.test');
 await page.fill('#password', 'password');
 await page.click('button[type="submit"]');
 await page.waitForTimeout(1500);
+if (page.url().includes('/login')) fail('staff login: still on login page after submit');
 
-// POS with an occupied table selected.
-await page.goto(`${base}/staff/pos-screen`);
-await page.waitForTimeout(1200);
+// Desktop POS: select T3, build a populated cart.
+await goto(page, '/staff/pos-screen', 'pos');
+await requireVisible(page, '[data-testid="order-panel"]', 'pos');
 await page.getByRole('button', { name: /T3/ }).first().click();
-await shot('pos-desktop');
-
-// Modifier picker (Mutton Kacchi has extras).
-const dialog = page.locator('#livewire-error');
-if (await dialog.isVisible().catch(() => false)) {
-  const frame = page.frameLocator('#livewire-error iframe');
-  console.log('LIVEWIRE ERROR DIALOG:', await frame.locator('body').innerText().catch(() => 'unreadable'));
-  await page.screenshot({ path: `${out}/livewire-error.png`, fullPage: true });
-  throw new Error('Livewire error dialog present after table selection');
-}
+await page.waitForTimeout(800);
 await page.getByRole('button', { name: /Mutton Kacchi/ }).first().click();
-await shot('pos-modifier-picker');
-await page.getByRole('button', { name: 'Cancel' }).click();
+await requireVisible(page, '[data-testid="modifier-picker"]', 'modifier picker');
+await shot(page, 'pos-modifier-picker');
+await page.locator('[data-testid="modifier-picker"] .pos-chip').first().click();
+await page.getByRole('button', { name: 'Add to order' }).click();
+await page.waitForTimeout(800);
+await page.getByRole('button', { name: /Chicken Biryani/ }).first().click();
+await page.waitForTimeout(800);
+await requireVisible(page, page.getByText('Current order'), 'pos cart');
+await assertNoOverflow(page, 'pos desktop 1440');
+await shot(page, 'pos-desktop');
 
-// Payment screen: open the seeded invoice from Open invoices if present,
-// otherwise the paid receipt list + cash panel are visible on POS.
-await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
-await shot('pos-invoices-cash');
+// Payment screen: issue the invoice for T3's session.
+await page.getByRole('button', { name: 'Issue invoice' }).click();
+await requireVisible(page, '[data-testid="payment-panel"]', 'payment panel');
+await page.locator('[data-testid="payment-panel"]').scrollIntoViewIfNeeded();
+await shot(page, 'pos-payment');
 
-// Kitchen display.
-await page.goto(`${base}/staff/kitchen-display`);
-await shot('kitchen-display-desktop');
+// Split billing controls.
+await requireVisible(page, '[data-testid="split-by-items"]', 'split by items');
+await page.locator('[data-testid="split-by-items"]').scrollIntoViewIfNeeded();
+await shot(page, 'pos-split-billing');
 
-// Receipt and KOT print views (ids from seeded data: invoice 1, ticket 1).
-await page.goto(`${base}/print/receipt/1`);
-await shot('receipt');
-await page.goto(`${base}/print/kot/1`);
-await shot('kot');
+// Cash register management + Z-report.
+await page.getByRole('button', { name: 'Cash register' }).click();
+await requireVisible(page, '[data-testid="cash-register"]', 'cash register');
+await page.locator('[data-testid="cash-register"]').scrollIntoViewIfNeeded();
+await shot(page, 'cash-management');
+// Reconcile: count the drawer and close, so the Z-report capture
+// shows the post-close state (variance + closed session), distinct
+// from the management capture above.
+await page.locator('input[wire\\:model="countedCash"]').fill('1500');
+await page.getByRole('button', { name: 'Close & reconcile' }).click();
+await page.waitForTimeout(1000);
+await requireVisible(page, page.getByText(/variance/i).first(), 'reconciliation variance');
+await requireVisible(page, '[data-testid="z-report"]', 'z-report');
+await page.locator('[data-testid="z-report"]').scrollIntoViewIfNeeded();
+await shot(page, 'cash-zreport');
 
-// Filament admin: menu products and table sessions.
-await page.goto(`${base}/admin/login`);
-await page.waitForLoadState('networkidle');
-console.log(`filament login url: ${page.url()}`);
-if (page.url().includes('/login')) {
-  await page.locator('input[type="email"]:visible').first().waitFor({ state: 'visible', timeout: 20000 });
-  await page.locator('input[type="email"]:visible').first().fill('owner@dhaka-darbar.test');
-  await page.locator('input[type="password"]:visible').first().fill('password');
-  await page.getByRole('button', { name: /sign in/i }).click();
-  await page.waitForTimeout(2000);
+// Kitchen display (desktop).
+await goto(page, '/staff/kitchen-display', 'kitchen display');
+await requireVisible(page, page.getByText(/kitchen/i).first(), 'kitchen display');
+await assertNoOverflow(page, 'kds desktop 1440');
+await shot(page, 'kitchen-display-desktop');
+
+// Paid receipt and KOT print views (seeded ids: invoice 1, ticket 1).
+await goto(page, '/print/receipt/1', 'receipt');
+await requireVisible(page, page.getByText(/receipt|invoice/i).first(), 'receipt');
+await shot(page, 'receipt');
+await goto(page, '/print/kot/1', 'kot');
+await shot(page, 'kot');
+
+// Filament admin on tenant-aware slug routes.
+await goto(page, '/admin/dhaka-darbar/products', 'filament products');
+await requireVisible(page, page.getByText('Mutton Kacchi Biryani').first(), 'filament products list');
+await shot(page, 'filament-menu-admin');
+await goto(page, '/admin/dhaka-darbar/table-sessions', 'filament table sessions');
+await requireVisible(page, page.getByText(/table sessions/i).first(), 'filament table sessions');
+await shot(page, 'filament-table-sessions');
+
+// Mobile + tablet viewports: overflow assertions and populated cart.
+for (const width of [360, 390, 412, 768]) {
+  const ctx = await browser.newContext({ viewport: { width, height: 844 } });
+  const p = await ctx.newPage();
+  await goto(p, '/login', `login ${width}`, { expectLogin: true });
+  await p.fill('#email', 'owner@dhaka-darbar.test');
+  await p.fill('#password', 'password');
+  await p.click('button[type="submit"]');
+  await p.waitForTimeout(1200);
+  await goto(p, '/staff/pos-screen', `pos ${width}`);
+  await requireVisible(p, '[data-testid="order-panel"]', `pos ${width}`);
+  await p.getByRole('button', { name: /T3/ }).first().click();
+  await p.waitForTimeout(600);
+  await p.getByRole('button', { name: /Chicken Biryani/ }).first().click();
+  await p.waitForTimeout(600);
+  await assertNoOverflow(p, `pos ${width}`);
+  if (width === 390) await shot(p, 'pos-mobile');
+  await goto(p, '/staff/kitchen-display', `kds ${width}`);
+  await assertNoOverflow(p, `kds ${width}`);
+  if (width === 390) await shot(p, 'kitchen-display-mobile');
+  await ctx.close();
 }
-await page.goto(`${base}/admin/products`);
-await shot('filament-menu-admin');
-await page.goto(`${base}/admin/table-sessions`);
-await shot('filament-table-sessions');
-
-// Mobile views.
-const mobile = await browser.newContext({ viewport: { width: 390, height: 844 } });
-const mpage = await mobile.newPage();
-await mpage.goto(`${base}/login`);
-await mpage.fill('#email', 'owner@dhaka-darbar.test');
-await mpage.fill('#password', 'password');
-await mpage.click('button[type="submit"]');
-await mpage.waitForTimeout(1500);
-await mpage.goto(`${base}/staff/pos-screen`);
-await mpage.waitForTimeout(1200);
-await mpage.screenshot({ path: `${out}/pos-mobile.png`, fullPage: true });
-console.log('captured pos-mobile');
-await mpage.goto(`${base}/staff/kitchen-display`);
-await mpage.waitForTimeout(800);
-await mpage.screenshot({ path: `${out}/kitchen-display-mobile.png`, fullPage: true });
-console.log('captured kitchen-display-mobile');
 
 await browser.close();
+
+if (failures.length > 0) {
+  console.error(`\nVisual CI validation failed with ${failures.length} assertion(s):`);
+  for (const f of failures) console.error(` - ${f}`);
+  process.exit(1);
+}
+console.log('Visual CI validation passed.');

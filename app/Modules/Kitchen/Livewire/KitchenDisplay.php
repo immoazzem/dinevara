@@ -10,7 +10,7 @@ use Livewire\Attributes\Layout;
 use Livewire\Component;
 
 /** Basic kitchen display: open tickets grouped by station, tap to advance. */
-#[Layout('layouts.staff')]
+#[Layout('layouts.staff-wide')]
 class KitchenDisplay extends Component
 {
     public function advance(int $ticketItemId): void
