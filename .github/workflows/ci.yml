@@ -15,7 +15,7 @@ jobs:
         php: ['8.5', '8.6']
     services:
       postgres:
-        image: pgvector/pgvector:pg17
+        image: ghcr.io/pgvector/pgvector:pg17
         env:
           POSTGRES_DB: dinevara_test
           POSTGRES_USER: dinevara
@@ -27,7 +27,7 @@ jobs:
           --health-cmd "pg_isready -U dinevara"
           --health-interval 5s --health-timeout 5s --health-retries 10
       redis:
-        image: redis:7-alpine
+        image: public.ecr.aws/docker/library/redis:7-alpine
         ports: ['6379:6379']
         options: >-
           --health-cmd "redis-cli ping"
@@ -120,7 +120,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: pgvector/pgvector:pg17
+        image: ghcr.io/pgvector/pgvector:pg17
         env:
           POSTGRES_DB: dinevara_test
           POSTGRES_USER: dinevara
@@ -169,7 +169,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: pgvector/pgvector:pg17
+        image: ghcr.io/pgvector/pgvector:pg17
         env:
           POSTGRES_DB: dinevara_test
           POSTGRES_USER: dinevara
@@ -234,7 +234,7 @@ jobs:
       contents: write
     services:
       postgres:
-        image: pgvector/pgvector:pg17
+        image: ghcr.io/pgvector/pgvector:pg17
         env:
           POSTGRES_DB: dinevara_test
           POSTGRES_USER: dinevara
@@ -244,7 +244,7 @@ jobs:
           --health-cmd "pg_isready -U dinevara"
           --health-interval 5s --health-timeout 5s --health-retries 10
       redis:
-        image: redis:7-alpine
+        image: public.ecr.aws/docker/library/redis:7-alpine
         ports: ['6379:6379']
     env:
       DB_CONNECTION: pgsql
