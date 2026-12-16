@@ -1,4 +1,4 @@
-<div style="background:#fff; border:1px solid #d2d2d7; border-radius:16px; padding:20px;">
+<div style="background:#fff; border:1px solid #d2d2d7; border-radius:16px; padding:20px; box-sizing:border-box;" data-testid="cash-register">
     <h2 style="font-size:17px; font-weight:600;">Cash register</h2>
 
     @if ($message)
@@ -16,7 +16,7 @@
         </div>
 
         <h3 style="font-size:15px; font-weight:600; margin-top:18px;">Cash movement</h3>
-        <div style="display:flex; gap:8px; margin-top:8px;">
+        <div style="display:flex; gap:8px; margin-top:8px; flex-wrap:wrap;">
             @foreach (['in' => 'Cash in', 'out' => 'Cash out', 'drop' => 'Drop', 'payout' => 'Payout'] as $type => $label)
                 <button wire:click="$set('movementType', '{{ $type }}')" style="flex:1; padding:8px; border-radius:999px; border:1px solid {{ $movementType === $type ? '#0071e3' : '#d2d2d7' }}; background:{{ $movementType === $type ? '#0071e3' : '#fff' }}; color:{{ $movementType === $type ? '#fff' : '#1d1d1f' }}; cursor:pointer; font-size:13px;">{{ $label }}</button>
             @endforeach
@@ -31,7 +31,7 @@
     @endif
 
     @if ($zReport)
-        <h3 style="font-size:15px; font-weight:600; margin-top:20px;">Z-report · {{ $zReport['business_date'] }}</h3>
+        <h3 style="font-size:15px; font-weight:600; margin-top:20px;" data-testid="z-report">Z-report · {{ $zReport['business_date'] }}</h3>
         <div style="font-size:14px;">
             <div style="display:flex; justify-content:space-between;"><span>Invoices issued</span><span>{{ $zReport['invoices_issued'] }}</span></div>
             <div style="display:flex; justify-content:space-between;"><span>Subtotal</span><span>{{ $this->money($zReport['gross_subtotal_minor']) }}</span></div>
