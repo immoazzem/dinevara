@@ -34,10 +34,10 @@ class ScreenshotSeeder extends Seeder
         app(TenantContext::class)->setBranch($branch);
 
         $register = CashRegister::create(['tenant_id' => $tenant->id, 'branch_id' => $branch->id, 'name' => 'Counter']);
-        app(CashActions::class)->openRegister($register, 100000);
+        app(CashActions::class)->openRegister($register, 100000, null);
 
         $biryani = Product::query()->where('name_en', 'Chicken Biryani')->firstOrFail();
-        $kacchi = Product::query()->where('name_en', 'Mutton Kacchi')->firstOrFail();
+        $kacchi = Product::query()->where('name_en', 'Mutton Kacchi Biryani')->firstOrFail();
         $egg = Modifier::query()->where('name_en', 'Extra egg')->first();
 
         // Table T3: order fired to kitchen (visible on KDS + KOT).
