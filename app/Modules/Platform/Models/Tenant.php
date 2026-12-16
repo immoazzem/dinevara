@@ -18,6 +18,16 @@ class Tenant extends Model
         'name', 'slug', 'status', 'default_locale', 'timezone', 'currency', 'version',
     ];
 
+    /**
+     * Tenant-aware URLs (Filament panel) use the slug, so an unknown
+     * segment resolves to a 404 instead of a database type error on
+     * the integer primary key.
+     */
+    public function getRouteKeyName(): string
+    {
+        return 'slug';
+    }
+
     protected function casts(): array
     {
         return ['version' => 'integer'];
