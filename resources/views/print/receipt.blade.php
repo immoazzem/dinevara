@@ -33,6 +33,12 @@
     <tr><td>VAT ({{ $invoice->vat_rate_snapshot / 100 }}%{{ $invoice->vat_mode_snapshot === 'inclusive' ? ', included' : '' }})</td><td class="r">{{ \App\Support\Money::of($invoice->vat_minor)->format() }}</td></tr>
     <tr class="grand"><td>Total</td><td class="r">{{ \App\Support\Money::of($invoice->total_minor)->format() }}</td></tr>
     <tr><td>Paid</td><td class="r">{{ \App\Support\Money::of($invoice->paid_minor_cache)->format() }}</td></tr>
+    @foreach ($invoice->allocations as $allocation)
+      <tr><td>{{ ucfirst($allocation->payment->method) }}@if ($allocation->payment->tendered_minor !== null) · tendered {{ \App\Support\Money::of($allocation->payment->tendered_minor)->format() }}@endif</td><td class="r">{{ \App\Support\Money::of($allocation->amount_minor)->format() }}</td></tr>
+      @if ($allocation->payment->change_minor)
+      <tr><td>Change</td><td class="r">{{ \App\Support\Money::of($allocation->payment->change_minor)->format() }}</td></tr>
+      @endif
+    @endforeach
     <tr><td>Balance</td><td class="r">{{ \App\Support\Money::of($invoice->balance_minor_cache)->format() }}</td></tr>
   </table>
   <div class="foot">{{ $invoice->receipt_footer_snapshot ?? 'ধন্যবাদ! আবার আসবেন।' }}</div>

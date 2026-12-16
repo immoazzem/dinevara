@@ -8,7 +8,9 @@ use App\Modules\Floor\Actions\TableSessionActions;
 use App\Modules\Floor\Models\DiningTable;
 use App\Modules\Identity\Models\TenantMembership;
 use App\Modules\Identity\Models\User;
+use App\Modules\Kitchen\Actions\KitchenActions;
 use App\Modules\Ordering\Actions\PlaceOrder;
+use App\Modules\Ordering\Models\Order;
 use App\Modules\Tenancy\TenantSettings;
 use App\Support\Money;
 use Illuminate\Support\Str;
@@ -94,6 +96,18 @@ test('cash payment with change settles the invoice and the session can close', f
     expect($payment->change_minor)->toBe(2000)
         ->and($invoice->fresh()->status)->toBe('paid')
         ->and($invoice->fresh()->balance_minor_cache)->toBe(0);
+
+    // Spec 8.2: payment before serving does not close the table.
+    expect(fn () => app(TableSessionActions::class)->close($session, null))->toThrow(ValidationException::class);
+
+    $order = Order::query()->firstOrFail();
+    foreach ($order->kitchenTickets as $ticket) {
+        foreach ($ticket->items as $ticketItem) {
+            app(KitchenActions::class)->startItem($ticketItem);
+            app(KitchenActions::class)->readyItem($ticketItem->fresh());
+            app(KitchenActions::class)->serveItem($ticketItem->fresh());
+        }
+    }
 
     $closed = app(TableSessionActions::class)->close($session, null);
     expect($closed->status)->toBe('closed');

@@ -2,6 +2,7 @@
 
 namespace App\Modules\Tenancy\Http\Middleware;
 
+use App\Modules\Identity\Models\TenantMembership;
 use App\Modules\Platform\Models\Tenant;
 use App\Modules\Tenancy\TenantContext;
 use Closure;
@@ -61,6 +62,37 @@ class ResolveTenantContext
 
         if ($tenant) {
             $context->set($tenant);
+
+            // Resolve the acting membership (without enforcing it) so
+            // Gate checks also work on requests that only run this
+            // middleware — notably Livewire update requests, which do
+            // not re-run the page route's tenant.member middleware.
+            // Enforcement (403 for non-members) stays in
+            // EnsureTenantMembership on staff page routes.
+            $user = $request->user();
+            if ($user && ! $user->is_platform_admin) {
+                $membership = null;
+                if ($request->hasSession() && $request->session()->has('acting_membership_id')) {
+                    $membership = TenantMembership::query()
+                        ->withoutTenantScope()
+                        ->whereKey($request->session()->get('acting_membership_id'))
+                        ->where('tenant_id', $tenant->id)
+                        ->where('status', 'active')
+                        ->first();
+                }
+                $membership ??= $user->memberships()
+                    ->withoutTenantScope()
+                    ->where('tenant_id', $tenant->id)
+                    ->where('status', 'active')
+                    ->first();
+
+                if ($membership) {
+                    $context->setMembership($membership);
+                    if ($membership->branch_id !== null) {
+                        $context->setBranch($membership->branch);
+                    }
+                }
+            }
         }
 
         return $next($request);

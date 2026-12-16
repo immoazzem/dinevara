@@ -71,6 +71,19 @@ class TableSession extends Model
             ->exists();
     }
 
+    /**
+     * Spec 8.2: fulfilment is terminal when every order is fully served
+     * or commercially finished (completed/cancelled). A session with no
+     * orders is trivially terminal.
+     */
+    public function fulfilmentTerminal(): bool
+    {
+        return ! $this->orders()
+            ->whereNotIn('order_status', ['completed', 'cancelled'])
+            ->where('fulfilment_status', '!=', 'served')
+            ->exists();
+    }
+
     /** @return HasMany<TableSessionEvent, $this> */
     public function events(): HasMany
     {

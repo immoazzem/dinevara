@@ -16,6 +16,26 @@ final class Money
         return new self($minor);
     }
 
+    /**
+     * Parse a cashier-entered decimal string directly into minor units
+     * without ever using floats. Accepts "280", "280.5", "280.55" and
+     * thousands separators ("1,250.50"). Rejects anything else, including
+     * more than two decimal places (no silent rounding of money input).
+     */
+    public static function parseDecimal(string $input): self
+    {
+        $clean = str_replace([',', ' '], '', trim($input));
+
+        if (! preg_match('/^\d{1,12}(\.\d{1,2})?$/', $clean)) {
+            throw new \InvalidArgumentException("Invalid money amount: {$input}");
+        }
+
+        [$whole, $fraction] = array_pad(explode('.', $clean, 2), 2, '0');
+        $minor = (int) $whole * 100 + (int) str_pad($fraction, 2, '0');
+
+        return new self($minor);
+    }
+
     public static function taka(int $taka): self
     {
         return new self($taka * 100);

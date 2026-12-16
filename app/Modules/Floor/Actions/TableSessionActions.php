@@ -116,20 +116,37 @@ class TableSessionActions
      * enforced by the Billing module hook (method_exists check keeps the
      * Floor module independent until Billing lands).
      */
-    public function close(TableSession $session, ?TenantMembership $actor, bool $managerOverride = false): TableSession
+    /**
+     * Spec 8.2: a session closes only when fulfilment is terminal and
+     * invoices are paid/voided. A manager (or owner) may override either
+     * condition explicitly, with a recorded reason.
+     */
+    public function close(TableSession $session, ?TenantMembership $actor, bool $managerOverride = false, ?string $overrideReason = null): TableSession
     {
-        return DB::transaction(function () use ($session, $actor, $managerOverride) {
+        return DB::transaction(function () use ($session, $actor, $managerOverride, $overrideReason) {
             $locked = TableSession::query()->lockForUpdate()->findOrFail($session->id);
 
             if (! $locked->isActive()) {
                 throw ValidationException::withMessages(['session' => 'Session is not active.']);
             }
+
+            if ($managerOverride && ! in_array($actor?->role, ['owner', 'manager'], true)) {
+                throw ValidationException::withMessages(['session' => 'Only a manager or owner may override session close conditions.']);
+            }
+
             if (! $managerOverride && $locked->hasUnpaidInvoices()) {
                 throw ValidationException::withMessages(['session' => 'Session has unpaid invoices; settle or void them first.']);
             }
 
+            if (! $managerOverride && ! $locked->fulfilmentTerminal()) {
+                throw ValidationException::withMessages(['session' => 'Kitchen fulfilment is not complete; the table stays open until everything is served.']);
+            }
+
             $locked->forceFill(['status' => 'closed', 'closed_at' => now(), 'version' => $locked->version + 1])->save();
-            $locked->recordEvent('closed', $locked->table_id, null, $actor?->id, ['manager_override' => $managerOverride]);
+            $locked->recordEvent('closed', $locked->table_id, null, $actor?->id, [
+                'manager_override' => $managerOverride,
+                'override_reason' => $managerOverride ? $overrideReason : null,
+            ]);
             DiningTable::find($locked->table_id)?->refreshStatusCache();
 
             return $locked;

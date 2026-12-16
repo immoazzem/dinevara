@@ -101,7 +101,7 @@ Route::middleware(['auth', 'tenant.resolve', 'tenant.member'])->group(function (
     Route::get('/print/receipt/{invoice}', function (Invoice $invoice, TenantContext $context) {
         abort_unless($invoice->tenant_id === $context->get()?->id, 404);
 
-        return view('print.receipt', ['invoice' => $invoice->load('lines')]);
+        return view('print.receipt', ['invoice' => $invoice->load('lines', 'allocations.payment')]);
     })->middleware('can:billing.view')->name('print.receipt');
     Route::get('/print/kot/{ticket}', function (KitchenTicket $ticket, TenantContext $context) {
         abort_unless($ticket->tenant_id === $context->get()?->id, 404);
