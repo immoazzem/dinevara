@@ -153,13 +153,16 @@ await shot(page, 'cash-zreport');
 await goto(page, '/staff/kitchen-display', 'kitchen display');
 await requireVisible(page, page.getByText(/kitchen/i).first(), 'kitchen display');
 await assertNoOverflow(page, 'kds desktop 1440');
+await requireVisible(page, page.getByText('অতিরিক্ত ডিম').first(), 'kds modifier');
 await shot(page, 'kitchen-display-desktop');
 
 // Paid receipt and KOT print views (seeded ids: invoice 1, ticket 1).
 await goto(page, '/print/receipt/1', 'receipt');
 await requireVisible(page, page.getByText(/receipt|invoice/i).first(), 'receipt');
+await requireVisible(page, page.getByText('Extra egg').first(), 'receipt modifier');
 await shot(page, 'receipt');
 await goto(page, '/print/kot/1', 'kot');
+await requireVisible(page, page.getByText('অতিরিক্ত ডিম').first(), 'kot modifier');
 await shot(page, 'kot');
 
 // Filament admin on tenant-aware slug routes.
