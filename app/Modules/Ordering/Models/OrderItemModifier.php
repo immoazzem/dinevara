@@ -11,7 +11,12 @@ class OrderItemModifier extends Model
 {
     use BelongsToTenant;
 
-    protected $fillable = ['tenant_id', 'order_item_id', 'modifier_id', 'name_snapshot', 'price_delta_minor_snapshot'];
+    protected $fillable = ['tenant_id', 'order_item_id', 'modifier_id', 'name_snapshot', 'name_snapshot_bn', 'price_delta_minor_snapshot'];
+
+    public function displayName(): string
+    {
+        return $this->name_snapshot_bn ?? $this->name_snapshot;
+    }
 
     /** @return BelongsTo<OrderItem, $this> */
     public function orderItem(): BelongsTo
