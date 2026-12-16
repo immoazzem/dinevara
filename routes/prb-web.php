@@ -1,0 +1,95 @@
+<?php
+
+use App\Modules\Floor\Models\Branch;
+use App\Modules\Identity\Livewire\Login;
+use App\Modules\Identity\Livewire\PinSwitch;
+use App\Modules\Identity\RolePermissions;
+use App\Modules\Kitchen\Livewire\KitchenDisplay;
+use App\Modules\Tenancy\Livewire\TenantSwitcher;
+use App\Modules\Tenancy\TenantContext;
+use App\Support\RedisHealthCheck;
+use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Route;
+
+Route::get('/', function () {
+    return view('welcome');
+});
+
+Route::get('/health', function (RedisHealthCheck $redis) {
+    $database = true;
+
+    try {
+        DB::connection()->getPdo();
+    } catch (Throwable) {
+        $database = false;
+    }
+
+    return response()->json([
+        'app' => 'dinevara',
+        'database' => $database,
+        'redis' => $redis->healthy(),
+    ], $database ? 200 : 503);
+});
+
+Route::get('/login', Login::class)->name('login')->middleware('guest');
+
+Route::post('/logout', function (Request $request) {
+    Auth::logout();
+    $request->session()->invalidate();
+    $request->session()->regenerateToken();
+
+    return redirect()->route('login');
+})->name('logout')->middleware('auth');
+
+Route::middleware(['auth', 'tenant.resolve', 'tenant.member'])->group(function () {
+    Route::get('/tenant/dashboard', function (TenantContext $context) {
+        return response()->json([
+            'tenant' => $context->get()?->slug,
+            'branches' => Branch::query()->pluck('slug'),
+        ]);
+    });
+
+    Route::get('/staff', function (TenantContext $context) {
+        $membership = $context->membership();
+
+        return response()->json([
+            'tenant' => $context->get()?->slug,
+            'acting_role' => $membership?->role,
+            'acting_branch' => $context->branch()?->slug,
+            'branches' => Branch::query()->pluck('slug'),
+            'abilities' => $membership ? RolePermissions::abilitiesFor($membership->role) : [],
+        ]);
+    })->name('staff.dashboard');
+
+    Route::get('/staff/pin-switch', PinSwitch::class)->name('staff.pin-switch');
+    Route::get('/staff/switch-tenant', TenantSwitcher::class)->name('staff.switch-tenant');
+
+    // Capability surfaces demonstrating the role matrix. Each is guarded by
+    // the matching gate; Phase 1+ replaces these JSON stubs with real UI.
+    $capabilities = [
+        'settings' => 'tenant.settings.view',
+        'team' => 'staff.view',
+        'menu' => 'menu.view',
+        'pos' => 'order.place',
+        'kitchen' => 'kitchen.view',
+        'billing' => 'billing.view',
+        'reports' => 'reports.view',
+    ];
+
+    foreach ($capabilities as $path => $ability) {
+        Route::get("/staff/{$path}", fn () => response()->json(['surface' => $path, 'ability' => $ability]))
+            ->middleware("can:{$ability}")
+            ->name("staff.{$path}");
+    }
+
+    Route::get('/staff/branches/{branch}/pos', function (Branch $branch) {
+        return response()->json(['surface' => 'branch-pos', 'branch' => $branch->slug]);
+    })->middleware('can:order.place')->name('staff.branch-pos');
+
+    // Phase 1 real surfaces.
+    Route::get('/staff/kitchen-display', KitchenDisplay::class)
+        ->middleware('can:kitchen.view')
+        ->name('staff.kitchen.display');
+});
