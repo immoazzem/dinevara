@@ -37,6 +37,7 @@ class AdminPanelProvider extends PanelProvider
             ->colors([
                 'primary' => Color::Blue,
             ])
+            ->discoverResources(in: app_path('Modules/Menu/Filament/Resources'), for: 'App\Modules\Menu\Filament\Resources')
             ->discoverResources(in: app_path('Modules/Floor/Filament/Resources'), for: 'App\Modules\Floor\Filament\Resources')
             ->discoverResources(in: app_path('Modules/Identity/Filament/Resources'), for: 'App\Modules\Identity\Filament\Resources')
             ->discoverResources(in: app_path('Modules/Tenancy/Filament/Resources'), for: 'App\Modules\Tenancy\Filament\Resources')
