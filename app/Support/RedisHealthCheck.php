@@ -1,1 +1,24 @@
-PD9waHAKCm5hbWVzcGFjZSBBcHBcU3VwcG9ydDsKCnVzZSBJbGx1bWluYXRlXFN1cHBvcnRcRmFjYWRlc1xSZWRpczsKdXNlIFRocm93YWJsZTsKCi8qKgogKiBSZWRpcyBpcyBhbiBhY2NlbGVyYXRvciBpbiBEaW5ldmFyYSwgbmV2ZXIgYSBzaW5nbGUgcG9pbnQgb2YgZmFpbHVyZToKICogY29yZSBQT1Mgd3JpdGVzIGdvIHRvIFBvc3RncmVTUUwsIHF1ZXVlcyBwYXVzZSBzYWZlbHksIGFuZCByZWFsdGltZQogKiBmYWxscyBiYWNrIHRvIHBvbGxpbmcuIFRoaXMgY2hlY2sgbXVzdCBuZXZlciB0aHJvdy4KICovCmNsYXNzIFJlZGlzSGVhbHRoQ2hlY2sKewogICAgcHVibGljIGZ1bmN0aW9uIGhlYWx0aHkoKTogYm9vbAogICAgewogICAgICAgIHRyeSB7CiAgICAgICAgICAgIHJldHVybiBSZWRpczo6Y29ubmVjdGlvbigpLT5waW5nKCkgPT09IHRydWUKICAgICAgICAgICAgICAgIHx8IHN0cnRvdXBwZXIoKHN0cmluZykgUmVkaXM6OmNvbm5lY3Rpb24oKS0+cGluZygpKSA9PT0gJ1BPTkcnOwogICAgICAgIH0gY2F0Y2ggKFRocm93YWJsZSkgewogICAgICAgICAgICByZXR1cm4gZmFsc2U7CiAgICAgICAgfQogICAgfQp9Cg==
+<?php
+
+namespace App\Support;
+
+use Illuminate\Support\Facades\Redis;
+use Throwable;
+
+/**
+ * Redis is an accelerator in Dinevara, never a single point of failure:
+ * core POS writes go to PostgreSQL, queues pause safely, and realtime
+ * falls back to polling. This check must never throw.
+ */
+class RedisHealthCheck
+{
+    public function healthy(): bool
+    {
+        try {
+            return Redis::connection()->ping() === true
+                || strtoupper((string) Redis::connection()->ping()) === 'PONG';
+        } catch (Throwable) {
+            return false;
+        }
+    }
+}

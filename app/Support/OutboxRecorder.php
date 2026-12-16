@@ -1,1 +1,27 @@
-PD9waHAKCm5hbWVzcGFjZSBBcHBcU3VwcG9ydDsKCnVzZSBBcHBcTW9kZWxzXERvbWFpbkV2ZW50T3V0Ym94Owp1c2UgQXBwXFRlbmFuY3lcVGVuYW50Q29udGV4dDsKCi8qKgogKiBXcml0ZXMgZG9tYWluIGV2ZW50cyBpbnRvIHRoZSBvdXRib3ggaW5zaWRlIHRoZSBjYWxsZXIncyB0cmFuc2FjdGlvbi4KICogVGhlIHJlbGF5IGRpc3BhdGNoZXMgdGhlbSBvbmx5IGFmdGVyIHRoZSB0cmFuc2FjdGlvbiBjb21taXRzLCBzbwogKiBsaXN0ZW5lcnMgbmV2ZXIgb2JzZXJ2ZSByb2xsZWQtYmFjayB3b3JrLgogKi8KY2xhc3MgT3V0Ym94UmVjb3JkZXIKewogICAgcHVibGljIGZ1bmN0aW9uIHJlY29yZChzdHJpbmcgJGV2ZW50VHlwZSwgP3N0cmluZyAkYWdncmVnYXRlVHlwZSA9IG51bGwsIGludHxzdHJpbmd8bnVsbCAkYWdncmVnYXRlSWQgPSBudWxsLCBhcnJheSAkcGF5bG9hZCA9IFtdKTogRG9tYWluRXZlbnRPdXRib3gKICAgIHsKICAgICAgICByZXR1cm4gRG9tYWluRXZlbnRPdXRib3g6OmNyZWF0ZShbCiAgICAgICAgICAgICd0ZW5hbnRfaWQnID0+IGFwcChUZW5hbnRDb250ZXh0OjpjbGFzcyktPmlkKCksCiAgICAgICAgICAgICdldmVudF90eXBlJyA9PiAkZXZlbnRUeXBlLAogICAgICAgICAgICAnYWdncmVnYXRlX3R5cGUnID0+ICRhZ2dyZWdhdGVUeXBlLAogICAgICAgICAgICAnYWdncmVnYXRlX2lkJyA9PiAkYWdncmVnYXRlSWQgIT09IG51bGwgPyAoc3RyaW5nKSAkYWdncmVnYXRlSWQgOiBudWxsLAogICAgICAgICAgICAncGF5bG9hZCcgPT4gJHBheWxvYWQsCiAgICAgICAgICAgICdzdGF0dXMnID0+ICdwZW5kaW5nJywKICAgICAgICAgICAgJ2F2YWlsYWJsZV9hdCcgPT4gbm93KCksCiAgICAgICAgXSk7CiAgICB9Cn0K
+<?php
+
+namespace App\Support;
+
+use App\Models\DomainEventOutbox;
+use App\Tenancy\TenantContext;
+
+/**
+ * Writes domain events into the outbox inside the caller's transaction.
+ * The relay dispatches them only after the transaction commits, so
+ * listeners never observe rolled-back work.
+ */
+class OutboxRecorder
+{
+    public function record(string $eventType, ?string $aggregateType = null, int|string|null $aggregateId = null, array $payload = []): DomainEventOutbox
+    {
+        return DomainEventOutbox::create([
+            'tenant_id' => app(TenantContext::class)->id(),
+            'event_type' => $eventType,
+            'aggregate_type' => $aggregateType,
+            'aggregate_id' => $aggregateId !== null ? (string) $aggregateId : null,
+            'payload' => $payload,
+            'status' => 'pending',
+            'available_at' => now(),
+        ]);
+    }
+}
