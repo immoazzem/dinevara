@@ -18,9 +18,12 @@ test('core tenant writes succeed while redis is unreachable', function () {
     Config::set('database.redis.cache.port', 6399);
     Config::set('cache.default', 'array');
     Config::set('queue.default', 'sync');
-    // Drop any already-resolved Redis connections so the dead port applies
-    // even when a real Redis is running (as in CI's main test job).
+    // Drop any already-resolved Redis connections AND the manager itself:
+    // RedisManager snapshots its config at construction, so purging alone
+    // keeps the old port when a real Redis is running (CI's main test job).
     app('redis')->purge();
+    app()->forgetInstance('redis');
+    \Illuminate\Support\Facades\Facade::clearResolvedInstance('redis');
 
     expect(app(RedisHealthCheck::class)->healthy())->toBeFalse();
 
