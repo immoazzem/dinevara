@@ -8,6 +8,10 @@ use App\Modules\Identity\Models\TenantMembership;
 use App\Modules\Identity\Models\User;
 use App\Modules\Identity\Policies\TenantMembershipPolicy;
 use App\Modules\Identity\RolePermissions;
+use App\Modules\Menu\Models\Category;
+use App\Modules\Menu\Models\Product;
+use App\Modules\Menu\Policies\CategoryPolicy;
+use App\Modules\Menu\Policies\ProductPolicy;
 use App\Modules\Platform\Models\Tenant;
 use App\Modules\Platform\Policies\TenantPolicy;
 use App\Modules\Tenancy\Models\TenantSetting;
@@ -30,6 +34,8 @@ class AppServiceProvider extends ServiceProvider
         Gate::policy(Branch::class, BranchPolicy::class);
         Gate::policy(TenantMembership::class, TenantMembershipPolicy::class);
         Gate::policy(TenantSetting::class, TenantSettingPolicy::class);
+        Gate::policy(Category::class, CategoryPolicy::class);
+        Gate::policy(Product::class, ProductPolicy::class);
 
         foreach (array_keys(RolePermissions::MATRIX) as $ability) {
             Gate::define($ability, function (User $user) use ($ability) {

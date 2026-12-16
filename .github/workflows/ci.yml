@@ -82,6 +82,25 @@ jobs:
         run: vendor/bin/phpstan analyse --no-progress
       - name: Migration smoke test
         run: php artisan migrate --seed --force
+      - name: Horizon and Reverb boot check (fails CI if either cannot start)
+        run: |
+          php artisan reverb:start --host=127.0.0.1 --port=18080 > reverb.log 2>&1 &
+          REVERB_PID=$!
+          php artisan horizon > horizon.log 2>&1 &
+          HORIZON_PID=$!
+          sleep 6
+          # Reverb must accept TCP connections; curl exit 7 / code 000 = not listening.
+          CODE=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/ || echo 000)
+          if [ "$CODE" = "000" ]; then echo "Reverb is not listening"; cat reverb.log; exit 1; fi
+          grep -qi "starting server\|listening" reverb.log || { echo "Reverb startup line missing"; cat reverb.log; exit 1; }
+          kill $REVERB_PID
+          # Horizon must report itself running; any failure fails the step.
+          php artisan horizon:status
+          kill $HORIZON_PID
+          echo "Horizon and Reverb boot checks passed"
+
+      - name: Migration smoke test
+        run: php artisan migrate --seed --force
       - name: Horizon and Reverb boot check
         run: |
           php artisan filament:assets

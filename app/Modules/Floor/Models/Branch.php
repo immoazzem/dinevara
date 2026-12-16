@@ -9,6 +9,10 @@ use Illuminate\Database\Eloquent\Factories\HasFactory;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 
+/**
+ * @property string|null $timezone
+ * @property string|null $business_day_cutoff
+ */
 class Branch extends Model
 {
     use BelongsToTenant, HasFactory;
