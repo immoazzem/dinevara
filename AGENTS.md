@@ -9,7 +9,7 @@ It serves one restaurant or many SaaS tenants from the same codebase.
 - PHP: latest stable patch only (8.6 target, 8.5 fallback; CI matrix + `composer audit`)
 - Laravel 13 · Livewire 4 · Alpine 3 · Tailwind CSS 4 · Filament 5 (admin/CMS only)
 - PostgreSQL 17 + pgvector · Redis · Laravel Reverb · Horizon
-- Pest 4 · Larastan · Pint
+- Pest 5 · Larastan · Pint
 
 ## Commands
 
