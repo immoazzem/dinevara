@@ -1,8 +1,8 @@
 <?php
 
-use App\Models\Branch;
-use App\Models\Tenant;
-use App\Models\User;
+use App\Modules\Floor\Models\Branch;
+use App\Modules\Identity\Models\User;
+use App\Modules\Platform\Models\Tenant;
 use Database\Seeders\FoundationSeeder;
 
 test('foundation seed creates two isolated demo tenants with approved defaults', function () {

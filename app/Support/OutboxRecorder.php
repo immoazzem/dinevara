@@ -2,8 +2,8 @@
 
 namespace App\Support;
 
-use App\Models\DomainEventOutbox;
-use App\Tenancy\TenantContext;
+use App\Modules\Tenancy\TenantContext;
+use App\Support\Models\DomainEventOutbox;
 
 /**
  * Writes domain events into the outbox inside the caller's transaction.

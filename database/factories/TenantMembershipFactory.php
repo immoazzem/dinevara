@@ -2,9 +2,9 @@
 
 namespace Database\Factories;
 
-use App\Models\Tenant;
-use App\Models\TenantMembership;
-use App\Models\User;
+use App\Modules\Identity\Models\TenantMembership;
+use App\Modules\Identity\Models\User;
+use App\Modules\Platform\Models\Tenant;
 use Illuminate\Database\Eloquent\Factories\Factory;
 
 /**
@@ -12,6 +12,8 @@ use Illuminate\Database\Eloquent\Factories\Factory;
  */
 class TenantMembershipFactory extends Factory
 {
+    protected $model = TenantMembership::class;
+
     public function definition(): array
     {
         return [

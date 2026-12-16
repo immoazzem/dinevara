@@ -1,0 +1,48 @@
+<?php
+
+namespace App\Modules\Identity;
+
+use App\Modules\Identity\Models\TenantMembership;
+
+/**
+ * The Phase 0 role matrix (specification section 10), enforced through
+ * Laravel gates. Each ability lists the membership roles allowed to use it.
+ * Branch assignment further restricts branch-scoped abilities.
+ */
+class RolePermissions
+{
+    /** @var array<string, list<string>> */
+    public const MATRIX = [
+        'tenant.settings.view' => ['owner', 'manager'],
+        'tenant.settings.manage' => ['owner'],
+        'staff.view' => ['owner', 'manager'],
+        'staff.manage' => ['owner', 'manager'],
+        'menu.view' => ['owner', 'manager', 'cashier', 'waiter', 'kitchen'],
+        'menu.edit' => ['owner', 'manager'],
+        'menu.86' => ['owner', 'manager', 'kitchen'],
+        'floor.session' => ['owner', 'manager', 'cashier', 'waiter'],
+        'order.place' => ['owner', 'manager', 'cashier', 'waiter'],
+        'billing.view' => ['owner', 'manager', 'cashier', 'accountant'],
+        'billing.charge' => ['owner', 'manager', 'cashier'],
+        'kitchen.view' => ['owner', 'manager', 'kitchen'],
+        'reports.view' => ['owner', 'manager', 'accountant'],
+    ];
+
+    public static function allows(?TenantMembership $membership, string $ability): bool
+    {
+        if ($membership === null || $membership->status !== 'active') {
+            return false;
+        }
+
+        return in_array($membership->role, self::MATRIX[$ability] ?? [], true);
+    }
+
+    /** @return list<string> */
+    public static function abilitiesFor(string $role): array
+    {
+        return array_keys(array_filter(
+            self::MATRIX,
+            fn (array $roles) => in_array($role, $roles, true),
+        ));
+    }
+}

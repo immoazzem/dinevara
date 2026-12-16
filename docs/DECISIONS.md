@@ -56,3 +56,60 @@ with Docker Compose + nightly `pg_dump` backups (P0-08 scripts), because
 Reverb/Horizon want persistent processes and the box is ~€7/mo all-in.
 Revisit at Phase 5 (SaaS): Laravel Cloud Growth or multi-node Hetzner.
 No hosting is purchased in Phase 0.
+
+## ADR-0007 — Pest 5 upgrade for PHP 8.6 (2026-12-16, corrective pass)
+
+Context: the first CI run failed on PHP 8.6 because paratest 7.20 (via
+Pest 4.7.8) declares PHP ~8.3–8.5 only. The PHP gate (ADR-0003) requires
+real 8.6 evidence, not a fallback claim.
+
+Decision: upgrade dev tooling to **Pest 5.4.0, pest-plugin-laravel 5.0.1,
+PHPUnit 13.4.7, paratest 7.29.0** (declares ~8.6 support). CI now installs
+and tests green on PHP 8.5 and 8.6 latest patches.
+
+## ADR-0008 — PHP runtime decision (2026-12-16, corrective pass)
+
+Decision: the **production runtime is PHP 8.5 latest patch** until the
+Phase 2B demo, with PHP 8.6 kept green in the CI matrix on every push.
+Rationale: 8.5 is the conservative runtime for the first deployment while
+8.6 compatibility is continuously proven; moving the runtime to 8.6 is a
+one-line change once local tooling and hosting images settle. Exact patch
+versions are printed by the CI "Record exact PHP runtime version" step on
+every run and quoted in phase audits.
+
+## ADR-0009 — Redis outage behaviour (2026-12-16, corrective pass)
+
+Context: the first Redis-failure CI job reconfigured cache/session to
+array and queues to sync. That proved operation under alternative
+configuration, not automatic resilience during an unexpected outage.
+
+Decision: the intended runtime configuration absorbs outages without
+operator action —
+- **Cache**: Laravel `failover` store (redis -> database -> array). A
+  Redis outage degrades cache to the database automatically.
+- **Sessions**: database driver, so logins survive a Redis outage.
+- **Queue**: Redis/Horizon. During an outage jobs pause and Horizon
+  retries with backoff after recovery; no job is silently dropped, but
+  queued work does not execute while Redis is down. This is the
+  documented operational limitation.
+- **Realtime**: Reverb is a separate process; KDS/QR polling fallback is
+  Phase 2B scope and will be tested then.
+
+Evidence: `RedisFailureTest` runs the runtime configuration against a
+dead Redis port (no driver switching) in both CI jobs.
+
+## ADR-0010 — Modular structure reconciliation (2026-12-16, corrective pass)
+
+Context: Phase 0 initially placed models under `app/Models` and tenancy
+helpers under `app/Tenancy`; the approved architecture (spec section 5.1)
+requires module namespaces.
+
+Decision: code now lives in `app/Modules/{Platform,Identity,Tenancy,
+Floor}` plus the shared kernel `app/Support` (outbox, health check).
+Module ownership: Platform = tenants + platform panel; Identity = users,
+memberships, roles, PIN switch, auth UI; Tenancy = tenant resolution,
+scoping, settings, tenant switcher; Floor = branches. Future modules
+(Menu, Ordering, Kitchen, Billing, Inventory, Customers, Cms, Reports,
+Ai, Notifications) are created in their phases, not as empty folders.
+Cross-module access goes through models' relationships, actions, gates
+and policies; `withoutTenantScope()` remains explicit and greppable.

@@ -11,7 +11,7 @@ records snapshot names/rates at issue time and are never edited afterwards.
 | `tenants` | Restaurant tenants: slug, status, locale (bn), timezone, currency |
 | `branches` | Tenant branches; unique slug per tenant; `business_day_cutoff` (04:00) |
 | `users` | Global staff identities + `is_platform_admin` |
-| `tenant_memberships` | User↔tenant link with role + status; unique per pair |
+| `tenant_memberships (incl. pin_hash for PIN fast-switch)` | User↔tenant link with role + status; unique per pair |
 | `tenant_settings` | Owner-configurable settings (tenant or branch scope), JSON values |
 | `domain_event_outbox` | Domain events written in-transaction, relayed after commit |
 

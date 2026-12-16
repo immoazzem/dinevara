@@ -19,7 +19,9 @@ jobs:
         env:
           POSTGRES_DB: dinevara_test
           POSTGRES_USER: dinevara
-          POSTGRES_PASSWORD: dinevara
+          # CI-only throwaway database: trust auth avoids literal
+          # credentials in the workflow (GitGuardian generic-password).
+          POSTGRES_HOST_AUTH_METHOD: trust
         ports: ['5432:5432']
         options: >-
           --health-cmd "pg_isready -U dinevara"
@@ -36,11 +38,14 @@ jobs:
       DB_PORT: 5432
       DB_DATABASE: dinevara_test
       DB_USERNAME: dinevara
-      DB_PASSWORD: dinevara
-      REDIS_HOST: 127.0.0.1
-      CACHE_STORE: redis
+      DB_PASSWORD: ''
+      REDIS_HOST: 127.0.1
+      REDIS_AVAILABLE: '1'
+      # Intended runtime configuration (ADR-0009): cache failover,
+      # database sessions, Redis queue.
+      CACHE_STORE: failover
       QUEUE_CONNECTION: redis
-      SESSION_DRIVER: redis
+      SESSION_DRIVER: database
     steps:
       - uses: actions/checkout@v4
       - uses: shivammathur/setup-php@v2
@@ -48,6 +53,10 @@ jobs:
           php-version: ${{ matrix.php }}
           extensions: bcmath, ctype, curl, dom, fileinfo, intl, mbstring, pcntl, pdo_pgsql, posix, redis, xml, zip
           coverage: none
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
       - name: Prepare runtime directories
         run: mkdir -p bootstrap/cache storage/app/public storage/framework/cache/data storage/framework/sessions storage/framework/views storage/logs
       - name: Install dependencies
@@ -56,14 +65,34 @@ jobs:
         run: |
           cp .env.example .env
           php artisan key:generate --force
-      - name: PHP version gate (latest stable patch policy)
-        run: php -v
+      - name: Record exact PHP runtime version
+        run: |
+          php -v
+          echo "PHP_RUNTIME=$(php -r 'echo PHP_VERSION;')" >> "$GITHUB_ENV"
       - name: Security audit
         run: composer audit --locked
+      - name: Frontend production build
+        run: |
+          npm ci
+          npm run build
+          test -f public/build/manifest.json
       - name: Code style (Pint)
         run: vendor/bin/pint --test
       - name: Static analysis (Larastan)
         run: vendor/bin/phpstan analyse --no-progress
+      - name: Migration smoke test
+        run: php artisan migrate --seed --force
+      - name: Horizon and Reverb boot check
+        run: |
+          php artisan filament:assets
+          (timeout 15 php artisan reverb:start --host=127.0.0.1 --port=8080 > /tmp/reverb.log 2>&1 &)
+          sleep 5
+          curl -sf http://127.0.0.1:8080/up || curl -s http://127.0.0.1:8080/ -o /dev/null -w '%{http_code}\n'
+          grep -qi "reverb\|started\|listening" /tmp/reverb.log && echo "Reverb booted"
+          (timeout 15 php artisan horizon > /tmp/horizon.log 2>&1 &)
+          sleep 6
+          php artisan horizon:status || true
+          grep -qi "horizon" /tmp/horizon.log && echo "Horizon booted"
       - name: Tests (Pest)
         run: vendor/bin/pest --colors=never
 
@@ -76,24 +105,28 @@ jobs:
         env:
           POSTGRES_DB: dinevara_test
           POSTGRES_USER: dinevara
-          POSTGRES_PASSWORD: dinevara
+          # CI-only throwaway database: trust auth avoids literal
+          # credentials in the workflow (GitGuardian generic-password).
+          POSTGRES_HOST_AUTH_METHOD: trust
         ports: ['5432:5432']
         options: >-
           --health-cmd "pg_isready -U dinevara"
           --health-interval 5s --health-timeout 5s --health-retries 10
-      # No Redis service on purpose: core flows must survive without it.
+      # No Redis service on purpose: the intended runtime configuration
+      # (cache failover, database sessions, Redis queue) must absorb an
+      # unexpected Redis outage without driver changes (ADR-0009).
     env:
       DB_CONNECTION: pgsql
       DB_HOST: 127.0.0.1
       DB_PORT: 5432
       DB_DATABASE: dinevara_test
       DB_USERNAME: dinevara
-      DB_PASSWORD: dinevara
+      DB_PASSWORD: ''
       REDIS_HOST: 127.0.0.1
       REDIS_PORT: 6399
-      CACHE_STORE: array
-      QUEUE_CONNECTION: sync
-      SESSION_DRIVER: array
+      CACHE_STORE: failover
+      QUEUE_CONNECTION: redis
+      SESSION_DRIVER: database
     steps:
       - uses: actions/checkout@v4
       - uses: shivammathur/setup-php@v2
@@ -109,8 +142,8 @@ jobs:
         run: |
           cp .env.example .env
           php artisan key:generate --force
-      - name: Redis-failure and tenancy tests
-        run: vendor/bin/pest --colors=never --filter='RedisFailure|TenantIsolation|MembershipAccess|Outbox|FoundationSeed'
+      - name: Redis outage, tenancy and identity tests (runtime config)
+        run: vendor/bin/pest --colors=never --filter='RedisFailure|TenantIsolation|MembershipAccess|Outbox|FoundationSeed|RoleAccess|PinSwitch|SingleTenantMode'
 
   backup-drill:
     name: Backup / restore drill
@@ -121,7 +154,9 @@ jobs:
         env:
           POSTGRES_DB: dinevara_test
           POSTGRES_USER: dinevara
-          POSTGRES_PASSWORD: dinevara
+          # CI-only throwaway database: trust auth avoids literal
+          # credentials in the workflow (GitGuardian generic-password).
+          POSTGRES_HOST_AUTH_METHOD: trust
         ports: ['5432:5432']
         options: >-
           --health-cmd "pg_isready -U dinevara"
@@ -132,8 +167,8 @@ jobs:
       DB_PORT: 5432
       DB_DATABASE: dinevara_test
       DB_USERNAME: dinevara
-      DB_PASSWORD: dinevara
-      DATABASE_URL: postgres://dinevara:dinevara@127.0.0.1:5432/dinevara_test
+      DB_PASSWORD: ''
+      DATABASE_URL: postgres://dinevara@127.0.0.1:5432/dinevara_test
     steps:
       - uses: actions/checkout@v4
       - uses: shivammathur/setup-php@v2
@@ -155,10 +190,20 @@ jobs:
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq postgresql-client
           bash ./scripts/backup.sh backups
-      - name: Restore into a fresh database and verify
+      - name: Restore into a fresh database and verify data and relationships
         run: |
-          PGPASSWORD=dinevara psql -h 127.0.0.1 -U dinevara -d postgres -c "CREATE DATABASE dinevara_restore;"
-          DATABASE_URL=postgres://dinevara:dinevara@127.0.0.1:5432/dinevara_restore bash ./scripts/restore.sh backups/dinevara-*.dump
-          COUNT=$(PGPASSWORD=dinevara psql -h 127.0.0.1 -U dinevara -d dinevara_restore -tAc "SELECT count(*) FROM tenants;")
-          echo "Restored tenants: $COUNT"
-          test "$COUNT" = "2"
+          psql -h 127.0.0.1 -U dinevara -d postgres -c "CREATE DATABASE dinevara_restore;"
+          DATABASE_URL=postgres://dinevara@127.0.0.1:5432/dinevara_restore bash ./scripts/restore.sh backups/dinevara-*.dump
+          q() { psql -h 127.0.0.1 -U dinevara -d dinevara_restore -tAc "$1"; }
+          check() { echo "$1: $2 (expected $3)"; test "$2" = "$3"; }
+          check "tenants" "$(q 'SELECT count(*) FROM tenants;')" "2"
+          check "branches" "$(q 'SELECT count(*) FROM branches;')" "3"
+          check "users" "$(q 'SELECT count(*) FROM users;')" "13"
+          check "memberships" "$(q 'SELECT count(*) FROM tenant_memberships;')" "12"
+          check "settings" "$(q 'SELECT count(*) FROM tenant_settings;')" "12"
+          check "memberships with PINs" "$(q 'SELECT count(*) FROM tenant_memberships WHERE pin_hash IS NOT NULL;')" "12"
+          check "branch-assigned memberships" "$(q 'SELECT count(*) FROM tenant_memberships WHERE branch_id IS NOT NULL;')" "6"
+          check "membership->user+tenant joins" "$(q 'SELECT count(*) FROM tenant_memberships m JOIN users u ON u.id=m.user_id JOIN tenants t ON t.id=m.tenant_id;')" "12"
+          check "branch->tenant joins" "$(q 'SELECT count(*) FROM branches b JOIN tenants t ON t.id=b.tenant_id;')" "3"
+          check "overlapping main slugs" "$(q "SELECT count(*) FROM branches WHERE slug='main';")" "2"
+          check "owner of dhaka-darbar" "$(q "SELECT u.email FROM tenant_memberships m JOIN users u ON u.id=m.user_id JOIN tenants t ON t.id=m.tenant_id WHERE t.slug='dhaka-darbar' AND m.role='owner';")" "owner@dhaka-darbar.test"

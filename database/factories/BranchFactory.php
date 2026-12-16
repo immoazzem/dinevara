@@ -2,8 +2,8 @@
 
 namespace Database\Factories;
 
-use App\Models\Branch;
-use App\Models\Tenant;
+use App\Modules\Floor\Models\Branch;
+use App\Modules\Platform\Models\Tenant;
 use Illuminate\Database\Eloquent\Factories\Factory;
 use Illuminate\Support\Str;
 
@@ -12,6 +12,8 @@ use Illuminate\Support\Str;
  */
 class BranchFactory extends Factory
 {
+    protected $model = Branch::class;
+
     public function definition(): array
     {
         $name = fake()->city().' Branch';
