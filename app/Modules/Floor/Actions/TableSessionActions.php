@@ -1,0 +1,173 @@
+<?php
+
+namespace App\Modules\Floor\Actions;
+
+use App\Modules\Floor\Models\DiningTable;
+use App\Modules\Floor\Models\TableSession;
+use App\Modules\Identity\Models\TenantMembership;
+use App\Support\BusinessDate;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
+
+/**
+ * Table session lifecycle (spec 8.2): open -> bill_requested -> settling
+ * -> closed, cancelled for no-order sessions. One active session per
+ * table, enforced transactionally with row locks. Transfers and merges
+ * are explained by append-only events, never by rewriting history.
+ */
+class TableSessionActions
+{
+    public function open(DiningTable $table, int $guestCount, ?TenantMembership $actor, string $source = 'staff'): TableSession
+    {
+        return DB::transaction(function () use ($table, $guestCount, $actor, $source) {
+            $locked = DiningTable::query()->lockForUpdate()->findOrFail($table->id);
+
+            if ($locked->activeSession()) {
+                throw ValidationException::withMessages(['table_id' => "Table {$locked->name} already has an active session."]);
+            }
+
+            $session = TableSession::create([
+                'tenant_id' => $locked->tenant_id,
+                'branch_id' => $locked->branch_id,
+                'table_id' => $locked->id,
+                'business_date' => BusinessDate::forBranch($locked->branch()->firstOrFail()),
+                'status' => 'open',
+                'guest_count' => max(1, $guestCount),
+                'opened_by_membership_id' => $actor?->id,
+                'opened_at' => now(),
+                'source' => $source,
+            ]);
+            $session->recordEvent('opened', null, $locked->id, $actor?->id);
+            $locked->refreshStatusCache();
+
+            return $session;
+        });
+    }
+
+    public function transfer(TableSession $session, DiningTable $to, ?TenantMembership $actor): TableSession
+    {
+        return DB::transaction(function () use ($session, $to, $actor) {
+            $locked = TableSession::query()->lockForUpdate()->findOrFail($session->id);
+            $target = DiningTable::query()->lockForUpdate()->findOrFail($to->id);
+
+            if (! $locked->isActive()) {
+                throw ValidationException::withMessages(['session' => 'Only an active session can transfer.']);
+            }
+            if ($target->branch_id !== $locked->branch_id) {
+                throw ValidationException::withMessages(['table_id' => 'Transfer target must be in the same branch.']);
+            }
+            if ($target->activeSession()) {
+                throw ValidationException::withMessages(['table_id' => "Table {$target->name} is occupied."]);
+            }
+
+            $from = $locked->table_id;
+            $locked->forceFill(['table_id' => $target->id, 'version' => $locked->version + 1])->save();
+            $locked->recordEvent('transferred', $from, $target->id, $actor?->id);
+            DiningTable::find($from)?->refreshStatusCache();
+            $target->refreshStatusCache();
+
+            return $locked;
+        });
+    }
+
+    /**
+     * Merge $source into $target: orders move to the target session and the
+     * source closes with a merged_out event (orders relation arrives with
+     * the Ordering module; the move is applied there via the same event).
+     */
+    public function merge(TableSession $source, TableSession $target, ?TenantMembership $actor): TableSession
+    {
+        return DB::transaction(function () use ($source, $target, $actor) {
+            $src = TableSession::query()->lockForUpdate()->findOrFail($source->id);
+            $dst = TableSession::query()->lockForUpdate()->findOrFail($target->id);
+
+            if (! $src->isActive() || ! $dst->isActive() || $src->id === $dst->id) {
+                throw ValidationException::withMessages(['session' => 'Both sessions must be active and different to merge.']);
+            }
+            if ($src->branch_id !== $dst->branch_id) {
+                throw ValidationException::withMessages(['session' => 'Sessions must be in the same branch to merge.']);
+            }
+
+            if (method_exists($src, 'orders')) {
+                $src->orders()->update(['table_session_id' => $dst->id]);
+            }
+
+            $dst->forceFill(['guest_count' => $dst->guest_count + $src->guest_count, 'version' => $dst->version + 1])->save();
+            $dst->recordEvent('merged_in', $src->table_id, $dst->table_id, $actor?->id, ['source_session_id' => $src->id]);
+
+            $src->forceFill(['status' => 'closed', 'closed_at' => now(), 'version' => $src->version + 1])->save();
+            $src->recordEvent('merged_out', $src->table_id, $dst->table_id, $actor?->id, ['target_session_id' => $dst->id]);
+            DiningTable::find($src->table_id)?->refreshStatusCache();
+
+            return $dst;
+        });
+    }
+
+    public function requestBill(TableSession $session, ?TenantMembership $actor): TableSession
+    {
+        return $this->transition($session, 'bill_requested', ['open'], 'bill_requested', $actor);
+    }
+
+    public function beginSettling(TableSession $session, ?TenantMembership $actor): TableSession
+    {
+        return $this->transition($session, 'settling', ['open', 'bill_requested'], 'settling', $actor);
+    }
+
+    /**
+     * Close only when settlement is complete. Unpaid-invoice guard is
+     * enforced by the Billing module hook (method_exists check keeps the
+     * Floor module independent until Billing lands).
+     */
+    public function close(TableSession $session, ?TenantMembership $actor, bool $managerOverride = false): TableSession
+    {
+        return DB::transaction(function () use ($session, $actor, $managerOverride) {
+            $locked = TableSession::query()->lockForUpdate()->findOrFail($session->id);
+
+            if (! $locked->isActive()) {
+                throw ValidationException::withMessages(['session' => 'Session is not active.']);
+            }
+            if (! $managerOverride && method_exists($locked, 'hasUnpaidInvoices') && $locked->hasUnpaidInvoices()) {
+                throw ValidationException::withMessages(['session' => 'Session has unpaid invoices; settle or void them first.']);
+            }
+
+            $locked->forceFill(['status' => 'closed', 'closed_at' => now(), 'version' => $locked->version + 1])->save();
+            $locked->recordEvent('closed', $locked->table_id, null, $actor?->id, ['manager_override' => $managerOverride]);
+            DiningTable::find($locked->table_id)?->refreshStatusCache();
+
+            return $locked;
+        });
+    }
+
+    public function cancel(TableSession $session, ?TenantMembership $actor): TableSession
+    {
+        return DB::transaction(function () use ($session, $actor) {
+            $locked = TableSession::query()->lockForUpdate()->findOrFail($session->id);
+
+            if (method_exists($locked, 'orders') && $locked->orders()->exists()) {
+                throw ValidationException::withMessages(['session' => 'A session with orders cannot be cancelled; close it instead.']);
+            }
+
+            $locked->forceFill(['status' => 'cancelled', 'closed_at' => now(), 'version' => $locked->version + 1])->save();
+            $locked->recordEvent('cancelled', $locked->table_id, null, $actor?->id);
+            DiningTable::find($locked->table_id)?->refreshStatusCache();
+
+            return $locked;
+        });
+    }
+
+    private function transition(TableSession $session, string $to, array $from, string $event, ?TenantMembership $actor): TableSession
+    {
+        return DB::transaction(function () use ($session, $to, $from, $event, $actor) {
+            $locked = TableSession::query()->lockForUpdate()->findOrFail($session->id);
+
+            if (! in_array($locked->status, $from, true)) {
+                throw ValidationException::withMessages(['session' => "Cannot move a {$locked->status} session to {$to}."]);
+            }
+
+            $locked->forceFill(['status' => $to, 'version' => $locked->version + 1])->save();
+            $locked->recordEvent($event, $locked->table_id, $locked->table_id, $actor?->id);
+
+            return $locked;
+        });
+    }
+}
