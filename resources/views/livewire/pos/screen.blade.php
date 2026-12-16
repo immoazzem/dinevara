@@ -183,7 +183,7 @@
                             <div style="font-size:13px; color:#6e6e73;">Split by items — assign each item to Guest 1 or 2:</div>
                             @foreach ($sessionItems as $item)
                                 <div class="pos-row">
-                                    <span style="font-size:14px;">{{ $item->product_name_bn }} × {{ $item->qty }}</span>
+                                    <span style="font-size:14px;">{{ $item->name_snapshot_bn }} × {{ $item->qty }}</span>
                                     <span style="display:flex; gap:6px;">
                                         <button wire:click="$set('itemGuests.{{ $item->id }}', 1)" class="pos-btn small {{ ($itemGuests[$item->id] ?? 1) === 1 ? 'active' : '' }}">Guest 1</button>
                                         <button wire:click="$set('itemGuests.{{ $item->id }}', 2)" class="pos-btn small {{ ($itemGuests[$item->id] ?? 1) === 2 ? 'active' : '' }}">Guest 2</button>
@@ -201,7 +201,7 @@
                     <h3 class="pos-h3">Invoice #{{ $invoice->invoice_no }}</h3>
                     @foreach ($invoice->lines as $line)
                         <div style="display:flex; justify-content:space-between; font-size:14px; padding:4px 0;">
-                            <span>{{ $line->description }} × {{ $line->qty }}</span><span>{{ $this->money($line->line_total_minor) }}</span>
+                            <span>{{ $line->description_snapshot }} × {{ $line->qty }}</span><span>{{ $this->money($line->line_total_minor) }}</span>
                         </div>
                     @endforeach
                     <div style="font-size:14px; margin-top:8px;">
