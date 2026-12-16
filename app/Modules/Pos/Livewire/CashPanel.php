@@ -33,6 +33,18 @@ class CashPanel extends Component
 
     public ?int $lastVarianceMinor = null;
 
+    public function hydrate(): void
+    {
+        $context = app(TenantContext::class);
+        if (! $context->branch()) {
+            $branch = $context->membership()?->branch()->first()
+                ?? $context->get()?->branches()->orderBy('id')->first();
+            if ($branch) {
+                $context->setBranch($branch);
+            }
+        }
+    }
+
     public function openRegister(): void
     {
         $branch = app(TenantContext::class)->branch();
