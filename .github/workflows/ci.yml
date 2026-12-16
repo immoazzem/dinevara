@@ -15,7 +15,7 @@ jobs:
         php: ['8.5', '8.6']
     services:
       postgres:
-        image: ghcr.io/pgvector/pgvector:pg17
+        image: public.ecr.aws/docker/library/postgres:17
         env:
           POSTGRES_DB: dinevara_test
           POSTGRES_USER: dinevara
@@ -120,7 +120,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: ghcr.io/pgvector/pgvector:pg17
+        image: public.ecr.aws/docker/library/postgres:17
         env:
           POSTGRES_DB: dinevara_test
           POSTGRES_USER: dinevara
@@ -169,7 +169,7 @@ jobs:
     runs-on: ubuntu-latest
     services:
       postgres:
-        image: ghcr.io/pgvector/pgvector:pg17
+        image: public.ecr.aws/docker/library/postgres:17
         env:
           POSTGRES_DB: dinevara_test
           POSTGRES_USER: dinevara
@@ -234,7 +234,7 @@ jobs:
       contents: write
     services:
       postgres:
-        image: ghcr.io/pgvector/pgvector:pg17
+        image: public.ecr.aws/docker/library/postgres:17
         env:
           POSTGRES_DB: dinevara_test
           POSTGRES_USER: dinevara
