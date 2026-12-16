@@ -105,13 +105,16 @@ await page.getByRole('button', { name: /T3/ }).first().click();
 await page.waitForTimeout(800);
 await page.getByRole('button', { name: /Mutton Kacchi/ }).first().click();
 await requireVisible(page, '[data-testid="modifier-picker"]', 'modifier picker');
+await page.locator('[data-testid="modifier-picker"]').scrollIntoViewIfNeeded();
 await shot(page, 'pos-modifier-picker');
 await page.locator('[data-testid="modifier-picker"] .pos-chip').first().click();
 await page.getByRole('button', { name: 'Add to order' }).click();
 await page.waitForTimeout(800);
-await page.getByRole('button', { name: /Chicken Biryani/ }).first().click();
+await page.getByRole('button', { name: /Butter Naan/ }).first().click();
 await page.waitForTimeout(800);
 await requireVisible(page, page.getByText('Current order'), 'pos cart');
+await page.locator('[data-testid="order-panel"]').scrollIntoViewIfNeeded();
+await page.evaluate(() => window.scrollTo(0, 0));
 await assertNoOverflow(page, 'pos desktop 1440');
 await shot(page, 'pos-desktop');
 
@@ -119,10 +122,14 @@ await shot(page, 'pos-desktop');
 await page.getByRole('button', { name: 'Issue invoice' }).click();
 await requireVisible(page, '[data-testid="payment-panel"]', 'payment panel');
 await page.locator('[data-testid="payment-panel"]').scrollIntoViewIfNeeded();
+await page.locator('input[placeholder="Tendered amount"]').fill('1200');
 await shot(page, 'pos-payment');
 
 // Split billing controls.
 await requireVisible(page, '[data-testid="split-by-items"]', 'split by items');
+// Assign the second item to Guest 2 so the capture shows a real split.
+await page.locator('[data-testid="split-by-items"] button', { hasText: 'Guest 2' }).last().click();
+await page.waitForTimeout(500);
 await page.locator('[data-testid="split-by-items"]').scrollIntoViewIfNeeded();
 await shot(page, 'pos-split-billing');
 
@@ -176,10 +183,13 @@ for (const width of [360, 390, 412, 768]) {
   await requireVisible(p, '[data-testid="order-panel"]', `pos ${width}`);
   await p.getByRole('button', { name: /T3/ }).first().click();
   await p.waitForTimeout(600);
-  await p.getByRole('button', { name: /Chicken Biryani/ }).first().click();
+  await p.getByRole('button', { name: /Butter Naan/ }).first().click();
   await p.waitForTimeout(600);
   await assertNoOverflow(p, `pos ${width}`);
-  if (width === 390) await shot(p, 'pos-mobile');
+  if (width === 390) {
+    await p.locator('[data-testid="order-panel"]').scrollIntoViewIfNeeded();
+    await shot(p, 'pos-mobile');
+  }
   await goto(p, '/staff/kitchen-display', `kds ${width}`);
   await assertNoOverflow(p, `kds ${width}`);
   if (width === 390) await shot(p, 'kitchen-display-mobile');
