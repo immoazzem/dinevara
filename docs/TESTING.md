@@ -1,6 +1,6 @@
 # Testing
 
-Pest 4 on PHPUnit. Feature tests use `RefreshDatabase`.
+Pest 5 4 on PHPUnit. Feature tests use `RefreshDatabase`.
 
 ## Suites
 
