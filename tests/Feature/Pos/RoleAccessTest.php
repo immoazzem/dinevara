@@ -5,6 +5,12 @@ use App\Modules\Identity\Models\User;
 use App\Modules\Platform\Models\Tenant;
 use App\Modules\Tenancy\TenantContext;
 
+beforeEach(function () {
+    // Staff pages render the Vite-built layout; role checks must not
+    // depend on a frontend build existing in the test environment.
+    $this->withoutVite();
+});
+
 function roleUser(string $role): User
 {
     $tenant = Tenant::factory()->create();
