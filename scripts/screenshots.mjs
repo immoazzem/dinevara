@@ -57,9 +57,9 @@ await shot('kot');
 
 // Filament admin: menu products and table sessions.
 await page.goto(`${base}/admin/login`);
-await page.fill('#data\\.email', 'owner@dhaka-darbar.test').catch(async () => {
-  await page.locator('input[type="email"]').first().fill('owner@dhaka-darbar.test');
-});
+await page.waitForLoadState('networkidle');
+await page.locator('input[type="email"]:visible').first().waitFor({ state: 'visible', timeout: 20000 });
+await page.locator('input[type="email"]:visible').first().fill('owner@dhaka-darbar.test');
 await page.locator('input[type="password"]').first().fill('password');
 await page.getByRole('button', { name: /sign in/i }).click();
 await page.waitForTimeout(2000);
