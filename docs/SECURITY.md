@@ -4,15 +4,23 @@
 
 Tenant scoping is enforced in the model layer (`BelongsToTenant`) and at the
 HTTP boundary (`tenant.resolve` + `tenant.member` middleware). Isolation is
-tested with two tenants sharing slugs and settings keys. Platform admins
-bypass membership but still require a resolved tenant.
+tested with two tenants sharing slugs and settings keys, including tenant
+switching and Filament panel access. Platform admins bypass membership
+but still require a resolved tenant; the platform panel is separate and
+platform-admin only (hidden in single-tenant mode).
 
 ## Auth
 
-Laravel session auth for staff; memberships carry roles
-(owner/manager/cashier/waiter/kitchen/accountant). Customers get
-tenant-scoped accounts in Phase 2C. Passwords are hashed (bcrypt/argon via
-Laravel defaults); demo seed passwords exist only in local/testing seeds.
+Staff sign in with email/password (Livewire login, session auth).
+Authorization is the spec section 10 role matrix enforced through gates
+and policies, plus branch assignment: a membership pinned to one branch
+cannot act on another. PIN fast-switch re-authenticates the acting
+membership on shared terminals; PINs are stored hashed (`pin_hash`),
+failed attempts are logged, and every switch writes an audit event to
+the domain-event outbox. Customers get tenant-scoped accounts in
+Phase 2C. Passwords are hashed (Laravel defaults); demo seed passwords
+and PINs exist only in local/testing seeds and must never be used in
+production.
 
 ## Secrets & data
 
@@ -21,5 +29,6 @@ PHP runs the latest stable patch; CI runs `composer audit` on every push.
 
 ## Backups
 
-Phase 0 baseline: nightly `pg_dump` + restore drill documented in the
-Phase 0 audit; object-storage backups and PITR arrive with hosting (P0-10).
+Phase 0 baseline: nightly `pg_dump` + restore drill verified in CI
+(restored counts and relationships asserted); object-storage backups and
+PITR arrive with hosting (P0-10).
