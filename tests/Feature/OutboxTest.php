@@ -1,10 +1,10 @@
 <?php
 
-use App\Events\DomainEventDispatched;
-use App\Models\DomainEventOutbox;
-use App\Models\Tenant;
+use App\Modules\Platform\Models\Tenant;
+use App\Modules\Tenancy\TenantContext;
+use App\Support\Events\DomainEventDispatched;
+use App\Support\Models\DomainEventOutbox;
 use App\Support\OutboxRecorder;
-use App\Tenancy\TenantContext;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Event;
 
