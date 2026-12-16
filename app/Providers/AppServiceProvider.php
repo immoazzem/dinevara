@@ -2,25 +2,43 @@
 
 namespace App\Providers;
 
-use App\Tenancy\TenantContext;
+use App\Modules\Floor\Models\Branch;
+use App\Modules\Floor\Policies\BranchPolicy;
+use App\Modules\Identity\Models\TenantMembership;
+use App\Modules\Identity\Models\User;
+use App\Modules\Identity\Policies\TenantMembershipPolicy;
+use App\Modules\Identity\RolePermissions;
+use App\Modules\Platform\Models\Tenant;
+use App\Modules\Platform\Policies\TenantPolicy;
+use App\Modules\Tenancy\Models\TenantSetting;
+use App\Modules\Tenancy\Policies\TenantSettingPolicy;
+use App\Modules\Tenancy\TenantContext;
+use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\ServiceProvider;
 
 class AppServiceProvider extends ServiceProvider
 {
-    /**
-     * Register any application services.
-     */
     public function register(): void
     {
         // Scoped: a fresh tenant context per request / queue job.
         $this->app->scoped(TenantContext::class);
     }
 
-    /**
-     * Bootstrap any application services.
-     */
     public function boot(): void
     {
-        //
+        Gate::policy(Tenant::class, TenantPolicy::class);
+        Gate::policy(Branch::class, BranchPolicy::class);
+        Gate::policy(TenantMembership::class, TenantMembershipPolicy::class);
+        Gate::policy(TenantSetting::class, TenantSettingPolicy::class);
+
+        foreach (array_keys(RolePermissions::MATRIX) as $ability) {
+            Gate::define($ability, function (User $user) use ($ability) {
+                if ($user->is_platform_admin) {
+                    return true;
+                }
+
+                return RolePermissions::allows(app(TenantContext::class)->membership(), $ability);
+            });
+        }
     }
 }
