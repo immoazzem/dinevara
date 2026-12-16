@@ -201,7 +201,7 @@
                     <h3 class="pos-h3">Invoice #{{ $invoice->invoice_no }}</h3>
                     @foreach ($invoice->lines as $line)
                         <div style="display:flex; justify-content:space-between; font-size:14px; padding:4px 0;">
-                            <span>{{ $line->description_snapshot }} × {{ $line->qty }}</span><span>{{ $this->money($line->line_total_minor) }}</span>
+                            <span>{{ $line->description_snapshot }} × {{ $line->qty }}@foreach ($line->modifiers_snapshot ?? [] as $modifier)<br><span style="color:#6e6e73; font-size:13px;">+ {{ $modifier['name_bn'] ?? $modifier['name_en'] }} · {{ $this->money($modifier['price_delta_minor']) }}</span>@endforeach</span><span>{{ $this->money($line->line_total_minor) }}</span>
                         </div>
                     @endforeach
                     <div style="font-size:14px; margin-top:8px;">
