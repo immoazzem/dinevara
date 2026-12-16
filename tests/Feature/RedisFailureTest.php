@@ -5,6 +5,7 @@ use App\Models\Tenant;
 use App\Support\RedisHealthCheck;
 use App\Tenancy\TenantContext;
 use Illuminate\Support\Facades\Config;
+use Illuminate\Support\Facades\Facade;
 
 /**
  * v3.1 requirement: Redis failure is actually tested, not assumed.
@@ -23,7 +24,7 @@ test('core tenant writes succeed while redis is unreachable', function () {
     // keeps the old port when a real Redis is running (CI's main test job).
     app('redis')->purge();
     app()->forgetInstance('redis');
-    \Illuminate\Support\Facades\Facade::clearResolvedInstance('redis');
+    Facade::clearResolvedInstance('redis');
 
     expect(app(RedisHealthCheck::class)->healthy())->toBeFalse();
 
