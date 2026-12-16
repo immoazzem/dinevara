@@ -19,6 +19,7 @@ use App\Modules\Tenancy\Models\TenantSetting;
 use App\Modules\Tenancy\Policies\TenantSettingPolicy;
 use App\Modules\Tenancy\TenantContext;
 use Illuminate\Support\Facades\Gate;
+use Illuminate\Support\Facades\Route;
 use Illuminate\Support\ServiceProvider;
 use Livewire\Livewire;
 
@@ -33,6 +34,14 @@ class AppServiceProvider extends ServiceProvider
     public function boot(): void
     {
         Livewire::component('pos.cash-panel', CashPanel::class);
+
+        // Livewire update requests must resolve tenant context (and the
+        // acting membership) or Gate checks on staff components fail
+        // with 403 after the first interaction.
+        Livewire::setUpdateRoute(function ($handle) {
+            return Route::post('/livewire/update', $handle)
+                ->middleware(['web', 'tenant.resolve']);
+        });
 
         Gate::policy(Tenant::class, TenantPolicy::class);
         Gate::policy(Branch::class, BranchPolicy::class);
