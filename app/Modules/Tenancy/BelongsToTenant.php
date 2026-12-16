@@ -2,8 +2,10 @@
 
 namespace App\Modules\Tenancy;
 
+use App\Modules\Platform\Models\Tenant;
 use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
 
 /**
  * Tenant isolation for tenant-owned models.
@@ -37,5 +39,11 @@ trait BelongsToTenant
     public function scopeWithoutTenantScope(Builder $query): Builder
     {
         return $query->withoutGlobalScope('tenant');
+    }
+
+    /** Filament tenancy resolves ownership through this relationship. */
+    public function tenant(): BelongsTo
+    {
+        return $this->belongsTo(Tenant::class);
     }
 }
