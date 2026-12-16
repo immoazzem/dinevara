@@ -280,7 +280,9 @@ jobs:
           cp .env.example .env
           php artisan key:generate --force
       - name: Migrate and seed screenshot data
-        run: php artisan migrate:fresh --seed --seeder=ScreenshotSeeder --force
+        run: |
+          php artisan migrate:fresh --seed --seeder=ScreenshotSeeder --force
+          php artisan filament:assets
       - name: Install Playwright Chromium
         run: |
           npm install --no-save playwright-core
@@ -288,7 +290,7 @@ jobs:
       - name: Serve and capture screenshots
         run: |
           php artisan serve --host=127.0.0.1 --port=8000 &
-          for i in $(seq 1 30); do curl -sf http://127.0.0.1:8000/health && break; sleep 1; done
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:8000/up && break; sleep 1; done
           node scripts/screenshots.mjs
       - name: Print Laravel log on failure
         if: failure()
