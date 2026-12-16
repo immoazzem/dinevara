@@ -1,6 +1,6 @@
 # Current State
 
-Updated: 2026-12-17 (Phase 1 complete; audit submitted for review)
+Updated: 2026-12-17 (Phase 1 corrective pass complete — revised Phase 1 audit submitted, awaiting MH approval for Phase 2A after conditional acceptance)
 
 ## Versions (verified)
 
@@ -25,7 +25,11 @@ Updated: 2026-12-17 (Phase 1 complete; audit submitted for review)
   discounts, splits, allocations, refunds) — merged PR #4
 - [x] P1-06 Cash (registers, sessions, movements, reconciliation, Z-report) — PR #4
 - [x] P1-07 POS (Livewire POS, printable receipt/KOT, Apple-inspired design) — PR #5
-- [x] P1-08 Phase audit (`docs/PHASE-1-AUDIT.md`) — submitted for MH review (screenshots pending install approval)
+- [x] P1-08 Phase audit (`docs/PHASE-1-AUDIT.md`) — conditionally accepted 2026-12-17
+- [x] Phase 1 corrective pass: POS modifier picker, no-float money parsing,
+  session lifecycle (spec 8.2), stable payment idempotency + concurrent
+  PostgreSQL tests, cash management UI, POS completeness, CI screenshots,
+  revised audit. Phase 2A remains blocked until MH approves the revised audit.
 
 ## Next task
 
