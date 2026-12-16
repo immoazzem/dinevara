@@ -19,7 +19,9 @@ jobs:
         env:
           POSTGRES_DB: dinevara_test
           POSTGRES_USER: dinevara
-          POSTGRES_PASSWORD: dinevara
+          # CI-only throwaway database: trust auth avoids literal
+          # credentials in the workflow (GitGuardian generic-password).
+          POSTGRES_HOST_AUTH_METHOD: trust
         ports: ['5432:5432']
         options: >-
           --health-cmd "pg_isready -U dinevara"
@@ -36,7 +38,7 @@ jobs:
       DB_PORT: 5432
       DB_DATABASE: dinevara_test
       DB_USERNAME: dinevara
-      DB_PASSWORD: dinevara
+      DB_PASSWORD: ''
       REDIS_HOST: 127.0.1
       REDIS_AVAILABLE: '1'
       # Intended runtime configuration (ADR-0009): cache failover,
@@ -103,7 +105,9 @@ jobs:
         env:
           POSTGRES_DB: dinevara_test
           POSTGRES_USER: dinevara
-          POSTGRES_PASSWORD: dinevara
+          # CI-only throwaway database: trust auth avoids literal
+          # credentials in the workflow (GitGuardian generic-password).
+          POSTGRES_HOST_AUTH_METHOD: trust
         ports: ['5432:5432']
         options: >-
           --health-cmd "pg_isready -U dinevara"
@@ -117,7 +121,7 @@ jobs:
       DB_PORT: 5432
       DB_DATABASE: dinevara_test
       DB_USERNAME: dinevara
-      DB_PASSWORD: dinevara
+      DB_PASSWORD: ''
       REDIS_HOST: 127.0.0.1
       REDIS_PORT: 6399
       CACHE_STORE: failover
@@ -150,7 +154,9 @@ jobs:
         env:
           POSTGRES_DB: dinevara_test
           POSTGRES_USER: dinevara
-          POSTGRES_PASSWORD: dinevara
+          # CI-only throwaway database: trust auth avoids literal
+          # credentials in the workflow (GitGuardian generic-password).
+          POSTGRES_HOST_AUTH_METHOD: trust
         ports: ['5432:5432']
         options: >-
           --health-cmd "pg_isready -U dinevara"
@@ -161,8 +167,8 @@ jobs:
       DB_PORT: 5432
       DB_DATABASE: dinevara_test
       DB_USERNAME: dinevara
-      DB_PASSWORD: dinevara
-      DATABASE_URL: postgres://dinevara:dinevara@127.0.0.1:5432/dinevara_test
+      DB_PASSWORD: ''
+      DATABASE_URL: postgres://dinevara@127.0.0.1:5432/dinevara_test
     steps:
       - uses: actions/checkout@v4
       - uses: shivammathur/setup-php@v2
@@ -186,9 +192,9 @@ jobs:
           bash ./scripts/backup.sh backups
       - name: Restore into a fresh database and verify data and relationships
         run: |
-          PGPASSWORD=dinevara psql -h 127.0.0.1 -U dinevara -d postgres -c "CREATE DATABASE dinevara_restore;"
-          DATABASE_URL=postgres://dinevara:dinevara@127.0.0.1:5432/dinevara_restore bash ./scripts/restore.sh backups/dinevara-*.dump
-          q() { PGPASSWORD=dinevara psql -h 127.0.0.1 -U dinevara -d dinevara_restore -tAc "$1"; }
+          psql -h 127.0.0.1 -U dinevara -d postgres -c "CREATE DATABASE dinevara_restore;"
+          DATABASE_URL=postgres://dinevara@127.0.0.1:5432/dinevara_restore bash ./scripts/restore.sh backups/dinevara-*.dump
+          q() { psql -h 127.0.0.1 -U dinevara -d dinevara_restore -tAc "$1"; }
           check() { echo "$1: $2 (expected $3)"; test "$2" = "$3"; }
           check "tenants" "$(q 'SELECT count(*) FROM tenants;')" "2"
           check "branches" "$(q 'SELECT count(*) FROM branches;')" "3"
