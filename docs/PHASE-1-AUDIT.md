@@ -10,13 +10,17 @@ Pull requests:
 - PR #3 (P1-03, P1-04): https://github.com/immoazzem/dinevara/pull/3 — merged `cca6da5`
 - PR #4 (P1-05, P1-06): https://github.com/immoazzem/dinevara/pull/4 — merged `4cca73e`
 - PR #5 (P1-07): https://github.com/immoazzem/dinevara/pull/5 — merged `bb21f55`
-- PR #6 (P1-08 audit): https://github.com/immoazzem/dinevara/pull/6
+- PR #6 (P1-08 audit): https://github.com/immoazzem/dinevara/pull/6 — merged `210fb9d`
+- PR #7 (corrective pass 1): https://github.com/immoazzem/dinevara/pull/7 — merged `fd4109d`
+- PR #8 (revised audit): https://github.com/immoazzem/dinevara/pull/8 — merged `0b34d42`
+- Visual corrective pass: [PR #9](https://github.com/immoazzem/dinevara/pull/9) — merged `156c983`; [PR #10](https://github.com/immoazzem/dinevara/pull/10) (evidence fixes) — merged `9984f04`
 CI evidence (main branch, all green):
 - After PR #2: run #61 https://github.com/immoazzem/dinevara/actions/runs/49845315993
 - After PR #3: run #81 https://github.com/immoazzem/dinevara/actions/runs/49858478604
 - After PR #4: run #83 https://github.com/immoazzem/dinevara/actions/runs/49861721768
 - After PR #5: run #87 https://github.com/immoazzem/dinevara/actions/runs/49871569584
-Latest implementation commit: `bb21f55` (PR #5 merge)
+- Latest successful CI run (visual corrective pass, main): run #115 https://github.com/immoazzem/dinevara/actions/runs/49929946341 (PHP 8.5, PHP 8.6, Redis resilience, backup drill, Playwright screenshots — all green)
+Test totals at this submission: 102 tests (373 assertions) across the PHP 8.5/8.6 matrix, including the genuine concurrent PostgreSQL payment tests and the Filament menu-admin regression tests. (Earlier figures of 85 tests / 297 assertions described the original PR #2–#6 delivery and are superseded.)
 
 ## Verification corrections (pre-Phase-1)
 
@@ -65,7 +69,7 @@ rounding at defined points only.
 
 ## Test evidence
 
-- Local full suite: 85 tests passed (297 assertions) with real Redis;
+- Local full suite at original delivery: 85 tests passed (297 assertions) with real Redis (superseded by the totals above);
   CI is the evidence of record per PR.
 - Suites: Menu, Floor sessions, Ordering (idempotency, snapshots,
   version guards, voids, merge-moves-orders), Kitchen roll-up, Billing
@@ -158,21 +162,78 @@ ordered eight corrections. All eight are implemented in PR #7
 | Cash | POS cash panel (open, movements, close, Z-report) | — |
 | Tenancy/roles | Filament admin/platform panels | — |
 
+## Visual corrective pass (2026-12-17, after ChatGPT screenshot review)
+
+ChatGPT's independent review of the first corrective pass found real
+defects behind green CI. This pass fixed them; backend corrections
+from PR #7 are unchanged.
+
+1. **Filament administration fixed.** The menu resources existed but
+   were never discovered by the admin panel, and tenant-less URLs
+   (`/admin/products`) bound the path segment as the tenant id,
+   producing PostgreSQL 500 pages. Fixes: Menu resources are now
+   discovered; tenants use slug route keys
+   (`/admin/dhaka-darbar/products`), so unknown segments return 404,
+   never a database 500; the Filament tenant-context bridge resolves
+   tenants by slug; `BelongsToTenant` provides the `tenant()`
+   relationship Filament tenancy requires. Regression tests:
+   `FilamentMenuAdminTest` (products + table sessions render 200 with
+   real rows; tenant-less URLs 404).
+2. **Visual CI validation.** The Playwright job now fails when a page
+   returns an HTTP error, a Laravel exception page appears, a
+   Livewire error dialog appears, a required page component is
+   missing, an unintended login screen is captured, a screenshot is
+   byte-identical to another, or horizontal overflow is detected.
+3. **Mobile responsiveness.** Root cause of the 604px-wide mobile
+   screenshot: the staff layout capped content at `max-w-md` while
+   the POS grid forced a 380px column. POS and kitchen display now
+   use a wide layout; the order panel is sticky (bottom sheet on
+   mobile, right rail on desktop); overflow is asserted at 360px,
+   390px, 412px, 768px and 1440px in CI.
+4. **POS design.** Desktop uses the full width: menu grid left,
+   sticky order/billing/payment rail right; cash management sits
+   behind a "Cash register" toggle instead of extending the ordering
+   screen. The restrained Apple-inspired direction is preserved.
+5. **Distinct screenshot evidence.** Every capture shows a different
+   state (populated cart, modifier picker, payment panel with issued
+   invoice, split billing, cash management, Z-report, working
+   Filament screens, KDS, receipt, KOT); the job rejects duplicate
+   images by hash.
+6. **Diagnostic protection.** The previous debug-exception
+   screenshots are replaced; the job rejects exception pages, so
+   request/session details cannot be published as evidence again.
+7. **Visual inspection.** Every published screenshot was opened and
+   inspected before this submission (see Screenshots section).
+
+Remaining limitations (unchanged from the corrective pass):
+- Split-by-items supports two guests in the POS UI (the billing
+  engine itself supports arbitrary item groups).
+- Screenshot evidence is captured at 1440×900 desktop and 390×844
+  mobile; other viewports are overflow-asserted but not pictured.
+- Print views are verified as rendered HTML (80mm layout), not on
+  physical thermal hardware.
+
 ## Screenshots
 
 Captured by the CI Playwright job from the seeded application
-(branch `screenshots/phase-1`, folder `docs/screenshots/`):
+(branch `screenshots/phase-1`, folder `docs/screenshots/`). Every
+image below was visually inspected before submission; the job
+rejects error pages, login screens, duplicate images and horizontal
+overflow, so these show working interfaces only:
 
-- POS (desktop): https://github.com/immoazzem/dinevara/blob/screenshots/phase-1/docs/screenshots/pos-desktop.png
+- POS desktop, populated cart: https://github.com/immoazzem/dinevara/blob/screenshots/phase-1/docs/screenshots/pos-desktop.png
 - Modifier picker: https://github.com/immoazzem/dinevara/blob/screenshots/phase-1/docs/screenshots/pos-modifier-picker.png
-- Invoices + cash panel: https://github.com/immoazzem/dinevara/blob/screenshots/phase-1/docs/screenshots/pos-invoices-cash.png
+- Payment screen with issued invoice: https://github.com/immoazzem/dinevara/blob/screenshots/phase-1/docs/screenshots/pos-payment.png
+- Split billing: https://github.com/immoazzem/dinevara/blob/screenshots/phase-1/docs/screenshots/pos-split-billing.png
+- Cash register management: https://github.com/immoazzem/dinevara/blob/screenshots/phase-1/docs/screenshots/cash-management.png
+- Cash reconciliation / Z-report: https://github.com/immoazzem/dinevara/blob/screenshots/phase-1/docs/screenshots/cash-zreport.png
+- POS mobile, populated cart: https://github.com/immoazzem/dinevara/blob/screenshots/phase-1/docs/screenshots/pos-mobile.png
 - Kitchen display (desktop): https://github.com/immoazzem/dinevara/blob/screenshots/phase-1/docs/screenshots/kitchen-display-desktop.png
-- Receipt: https://github.com/immoazzem/dinevara/blob/screenshots/phase-1/docs/screenshots/receipt.png
-- KOT: https://github.com/immoazzem/dinevara/blob/screenshots/phase-1/docs/screenshots/kot.png
-- Filament menu admin: https://github.com/immoazzem/dinevara/blob/screenshots/phase-1/docs/screenshots/filament-menu-admin.png
-- Table sessions: https://github.com/immoazzem/dinevara/blob/screenshots/phase-1/docs/screenshots/filament-table-sessions.png
-- POS (mobile): https://github.com/immoazzem/dinevara/blob/screenshots/phase-1/docs/screenshots/pos-mobile.png
 - Kitchen display (mobile): https://github.com/immoazzem/dinevara/blob/screenshots/phase-1/docs/screenshots/kitchen-display-mobile.png
+- Filament product management: https://github.com/immoazzem/dinevara/blob/screenshots/phase-1/docs/screenshots/filament-menu-admin.png
+- Filament table sessions: https://github.com/immoazzem/dinevara/blob/screenshots/phase-1/docs/screenshots/filament-table-sessions.png
+- Paid receipt: https://github.com/immoazzem/dinevara/blob/screenshots/phase-1/docs/screenshots/receipt.png
+- KOT: https://github.com/immoazzem/dinevara/blob/screenshots/phase-1/docs/screenshots/kot.png
 
 ## Phase 2A readiness
 
