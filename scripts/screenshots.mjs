@@ -131,6 +131,13 @@ await page.getByRole('button', { name: 'Cash register' }).click();
 await requireVisible(page, '[data-testid="cash-register"]', 'cash register');
 await page.locator('[data-testid="cash-register"]').scrollIntoViewIfNeeded();
 await shot(page, 'cash-management');
+// Reconcile: count the drawer and close, so the Z-report capture
+// shows the post-close state (variance + closed session), distinct
+// from the management capture above.
+await page.locator('input[wire\\:model="countedCash"]').fill('1500');
+await page.getByRole('button', { name: 'Close & reconcile' }).click();
+await page.waitForTimeout(1000);
+await requireVisible(page, page.getByText(/variance/i).first(), 'reconciliation variance');
 await requireVisible(page, '[data-testid="z-report"]', 'z-report');
 await page.locator('[data-testid="z-report"]').scrollIntoViewIfNeeded();
 await shot(page, 'cash-zreport');
