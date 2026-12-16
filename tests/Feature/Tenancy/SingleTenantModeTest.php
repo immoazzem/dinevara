@@ -8,6 +8,11 @@ use Database\Seeders\FoundationSeeder;
 use Livewire\Livewire;
 
 beforeEach(function () {
+    // Config mutations from earlier tests in the same worker process must
+    // not leak: always start from multi-tenant defaults.
+    config(['tenancy.mode' => 'multi', 'tenancy.single_tenant_slug' => null]);
+    session()->flush();
+
     $this->seed(FoundationSeeder::class);
 });
 
