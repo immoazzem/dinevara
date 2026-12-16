@@ -1,0 +1,113 @@
+<?php
+
+namespace App\Modules\Billing\Models;
+
+use App\Modules\Floor\Models\Branch;
+use App\Modules\Floor\Models\TableSession;
+use App\Modules\Ordering\Models\Order;
+use App\Modules\Tenancy\BelongsToTenant;
+use Illuminate\Database\Eloquent\Model;
+use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\Eloquent\Relations\HasMany;
+
+/**
+ * @property string $status
+ * @property int $total_minor
+ * @property int $paid_minor_cache
+ * @property int $balance_minor_cache
+ * @property int $version
+ * @property int $invoice_no
+ */
+class Invoice extends Model
+{
+    use BelongsToTenant;
+
+    protected $fillable = [
+        'tenant_id', 'branch_id', 'table_session_id', 'order_id', 'business_date',
+        'invoice_no', 'status', 'subtotal_minor', 'discount_minor', 'service_charge_minor',
+        'vat_minor', 'total_minor', 'paid_minor_cache', 'balance_minor_cache', 'issued_at',
+        'voided_at', 'void_reason', 'tenant_name_snapshot', 'branch_name_snapshot',
+        'currency_snapshot', 'vat_rate_snapshot', 'vat_mode_snapshot',
+        'service_charge_rate_snapshot', 'customer_label_snapshot', 'receipt_footer_snapshot',
+    ];
+
+    protected function casts(): array
+    {
+        return ['business_date' => 'date', 'issued_at' => 'datetime', 'voided_at' => 'datetime'];
+    }
+
+    /** @return BelongsTo<Branch, $this> */
+    public function branch(): BelongsTo
+    {
+        return $this->belongsTo(Branch::class);
+    }
+
+    /** @return BelongsTo<TableSession, $this> */
+    public function tableSession(): BelongsTo
+    {
+        return $this->belongsTo(TableSession::class);
+    }
+
+    /** @return BelongsTo<Order, $this> */
+    public function order(): BelongsTo
+    {
+        return $this->belongsTo(Order::class);
+    }
+
+    /** @return HasMany<InvoiceLine, $this> */
+    public function lines(): HasMany
+    {
+        return $this->hasMany(InvoiceLine::class);
+    }
+
+    /** @return HasMany<PaymentAllocation, $this> */
+    public function allocations(): HasMany
+    {
+        return $this->hasMany(PaymentAllocation::class);
+    }
+
+    /** @return HasMany<Refund, $this> */
+    public function refunds(): HasMany
+    {
+        return $this->hasMany(Refund::class);
+    }
+
+    /**
+     * Paid/balance caches derive from allocations minus paid refund
+     * reversals and must reconcile to the same totals (spec 8.5).
+     */
+    public function refreshPaymentCache(): void
+    {
+        $allocated = (int) $this->allocations()->sum('amount_minor');
+        $refunded = (int) $this->refunds()->where('status', 'paid')->sum('amount_minor');
+        $paid = max(0, $allocated - $refunded);
+        $balance = max(0, $this->total_minor - $paid);
+
+        $status = $this->status;
+        if (! in_array($status, ['voided'], true)) {
+            $status = match (true) {
+                $refunded > 0 && $paid === 0 => 'refunded',
+                $refunded > 0 => 'partially_refunded',
+                $balance === 0 => 'paid',
+                $paid > 0 => 'partially_paid',
+                default => 'issued',
+            };
+        }
+
+        $this->forceFill([
+            'paid_minor_cache' => $paid,
+            'balance_minor_cache' => $balance,
+            'status' => $status,
+            'version' => $this->version + 1,
+        ])->save();
+
+        $this->order()->first()?->forceFill([
+            'payment_status_cache' => match ($status) {
+                'paid' => 'paid',
+                'partially_paid', 'partially_refunded' => 'partially_paid',
+                'refunded' => 'refunded',
+                default => 'unpaid',
+            },
+        ])->save();
+    }
+}

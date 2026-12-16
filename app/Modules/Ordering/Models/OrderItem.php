@@ -2,6 +2,7 @@
 
 namespace App\Modules\Ordering\Models;
 
+use App\Modules\Billing\Models\InvoiceLine;
 use App\Modules\Menu\Models\Product;
 use App\Modules\Tenancy\BelongsToTenant;
 use Illuminate\Database\Eloquent\Model;
@@ -39,6 +40,12 @@ class OrderItem extends Model
     public function product(): BelongsTo
     {
         return $this->belongsTo(Product::class);
+    }
+
+    /** @return HasMany<InvoiceLine, $this> */
+    public function invoiceLines(): HasMany
+    {
+        return $this->hasMany(InvoiceLine::class);
     }
 
     /** @return HasMany<OrderItemModifier, $this> */
