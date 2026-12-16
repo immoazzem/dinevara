@@ -3,29 +3,35 @@
 namespace App\Modules\Pos\Livewire;
 
 use App\Modules\Billing\Actions\BillingActions;
-use App\Modules\Billing\Actions\CashActions;
-use App\Modules\Billing\Models\CashRegister;
-use App\Modules\Billing\Models\CashRegisterSession;
 use App\Modules\Billing\Models\Invoice;
 use App\Modules\Floor\Actions\TableSessionActions;
 use App\Modules\Floor\Models\DiningTable;
 use App\Modules\Floor\Models\TableSession;
+use App\Modules\Menu\Models\Modifier;
+use App\Modules\Menu\Models\Product;
 use App\Modules\Menu\Services\MenuService;
 use App\Modules\Ordering\Actions\PlaceOrder;
+use App\Modules\Ordering\Models\Order;
+use App\Modules\Ordering\Models\OrderItem;
 use App\Modules\Tenancy\TenantContext;
 use App\Support\Money;
 use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
 use Livewire\Attributes\Layout;
 use Livewire\Component;
 
 /**
- * Touch-friendly POS (P1-07): pick a table, build the order from the
- * branch menu, fire to kitchen, bill and take payment. All pricing is
- * server-side via MenuService/PlaceOrder/BillingActions.
+ * Touch-friendly POS (P1-07, corrective pass): dine-in and takeaway
+ * ordering with a modifier picker, billing with discounts and splits,
+ * stable payment idempotency keys, invoice reopening and receipt
+ * reprinting. All pricing and money math is server-side; monetary
+ * input is parsed from decimal strings into integer minor units.
  */
 #[Layout('layouts.staff')]
 class PosScreen extends Component
 {
+    public string $mode = 'dine_in';
+
     public ?int $tableId = null;
 
     public ?int $sessionId = null;
@@ -39,15 +45,39 @@ class PosScreen extends Component
 
     public ?int $invoiceId = null;
 
+    // Modifier picker state.
+    public ?int $pickerProductId = null;
+
+    public ?int $pickerLineIndex = null;
+
+    /** @var array<int, array<int>> group id => selected modifier ids */
+    public array $pickerSelection = [];
+
+    public string $pickerError = '';
+
+    // Billing inputs (decimal strings, parsed to integers server-side).
+    public string $discountPercent = '';
+
+    public int $splitCount = 2;
+
+    /** @var array<int, int> order item id => guest number (1 or 2) */
+    public array $itemGuests = [];
+
+    // Payment state. The key is stable across retries of one attempt.
     public string $payMethod = 'cash';
 
     public string $tendered = '';
+
+    public string $paymentKey = '';
+
+    public string $overrideReason = '';
 
     public string $message = '';
 
     public function mount(): void
     {
         $this->idempotencyKey = (string) Str::uuid();
+        $this->paymentKey = (string) Str::uuid();
 
         $context = app(TenantContext::class);
         if (! $context->branch()) {
@@ -58,6 +88,19 @@ class PosScreen extends Component
                 $context->setBranch($branch);
             }
         }
+    }
+
+    public function setMode(string $mode): void
+    {
+        $this->mode = $mode === 'takeaway' ? 'takeaway' : 'dine_in';
+        $this->cart = [];
+        $this->invoiceId = null;
+        $this->lastOrderId = null;
+        if ($this->mode === 'takeaway') {
+            $this->tableId = null;
+            $this->sessionId = null;
+        }
+        $this->message = '';
     }
 
     public function selectTable(int $tableId): void
@@ -76,16 +119,79 @@ class PosScreen extends Component
         $this->message = '';
     }
 
+    // ---- Modifier picker ----
+
     public function addProduct(int $productId): void
     {
-        foreach ($this->cart as $i => $line) {
-            if ($line['product_id'] === $productId && $line['modifiers'] === []) {
-                $this->cart[$i]['qty']++;
+        $product = Product::query()->with('modifierGroups.modifiers', 'category.modifierGroups.modifiers')->findOrFail($productId);
+        $groups = $this->groupsFor($product);
 
-                return;
-            }
+        if ($groups->isEmpty()) {
+            $this->pushLine($productId, []);
+
+            return;
         }
-        $this->cart[] = ['product_id' => $productId, 'qty' => 1, 'modifiers' => []];
+
+        $this->pickerProductId = $productId;
+        $this->pickerLineIndex = null;
+        $this->pickerSelection = [];
+        $this->pickerError = '';
+    }
+
+    public function editLine(int $index): void
+    {
+        $line = $this->cart[$index] ?? null;
+        if (! $line) {
+            return;
+        }
+        $this->pickerProductId = $line['product_id'];
+        $this->pickerLineIndex = $index;
+        $this->pickerSelection = $this->selectionByGroup($line['modifiers']);
+        $this->pickerError = '';
+    }
+
+    public function toggleModifier(int $groupId, int $modifierId): void
+    {
+        $selected = $this->pickerSelection[$groupId] ?? [];
+        if (in_array($modifierId, $selected, true)) {
+            $selected = array_values(array_diff($selected, [$modifierId]));
+        } else {
+            $selected[] = $modifierId;
+        }
+        $this->pickerSelection[$groupId] = $selected;
+        $this->pickerError = '';
+    }
+
+    public function confirmPicker(): void
+    {
+        $branch = app(TenantContext::class)->branch();
+        $modifierIds = collect($this->pickerSelection)->flatten()->map(fn ($id) => (int) $id)->all();
+
+        try {
+            app(MenuService::class)->priceLine($branch, $this->pickerProductId, 1, $modifierIds);
+        } catch (ValidationException $e) {
+            $this->pickerError = collect($e->errors())->flatten()->first() ?? 'Invalid modifier selection.';
+
+            return;
+        }
+
+        if ($this->pickerLineIndex !== null) {
+            $this->cart[$this->pickerLineIndex]['modifiers'] = $modifierIds;
+        } else {
+            $this->pushLine($this->pickerProductId, $modifierIds);
+        }
+
+        $this->pickerProductId = null;
+        $this->pickerLineIndex = null;
+        $this->pickerSelection = [];
+    }
+
+    public function cancelPicker(): void
+    {
+        $this->pickerProductId = null;
+        $this->pickerLineIndex = null;
+        $this->pickerSelection = [];
+        $this->pickerError = '';
     }
 
     public function changeQty(int $index, int $delta): void
@@ -97,10 +203,20 @@ class PosScreen extends Component
         }
     }
 
+    public function removeLine(int $index): void
+    {
+        unset($this->cart[$index]);
+        $this->cart = array_values($this->cart);
+    }
+
+    // ---- Ordering ----
+
     public function placeOrder(): void
     {
         $branch = app(TenantContext::class)->branch();
-        $session = $this->sessionId ? TableSession::query()->find($this->sessionId) : null;
+        $session = $this->mode === 'dine_in' && $this->sessionId
+            ? TableSession::query()->find($this->sessionId)
+            : null;
 
         $order = app(PlaceOrder::class)->execute(
             $branch,
@@ -116,51 +232,210 @@ class PosScreen extends Component
         $this->message = 'Order #'.$order->id.' fired to kitchen.';
     }
 
+    // ---- Billing ----
+
     public function bill(): void
+    {
+        $discountBp = $this->discountBp();
+        if ($this->mode === 'takeaway') {
+            $order = Order::query()->findOrFail($this->lastOrderId);
+            $invoice = app(BillingActions::class)->issueForOrder($order, $discountBp);
+        } else {
+            $session = TableSession::query()->findOrFail($this->sessionId);
+            app(TableSessionActions::class)->requestBill($session, app(TenantContext::class)->membership());
+            $invoice = app(BillingActions::class)->issueForSession($session->fresh(), $discountBp);
+        }
+        $this->selectInvoice($invoice->id);
+        $this->message = 'Invoice #'.$invoice->invoice_no.' issued: '.$this->money($invoice->total_minor);
+    }
+
+    public function splitEvenly(): void
     {
         $session = TableSession::query()->findOrFail($this->sessionId);
         app(TableSessionActions::class)->requestBill($session, app(TenantContext::class)->membership());
-        $invoice = app(BillingActions::class)->issueForSession($session->fresh());
-        $this->invoiceId = $invoice->id;
-        $this->message = 'Invoice #'.$invoice->invoice_no.' issued: '.$this->money($invoice->total_minor);
+        $invoices = app(BillingActions::class)->splitEvenly($session->fresh(), max(2, $this->splitCount), $this->discountBp());
+        $this->selectInvoice($invoices[0]->id);
+        $this->message = 'Split into '.count($invoices).' invoices. Pay each below.';
     }
+
+    public function splitByItems(): void
+    {
+        $session = TableSession::query()->findOrFail($this->sessionId);
+        $groups = [1 => [], 2 => []];
+        foreach ($this->itemGuests as $itemId => $guest) {
+            $groups[(int) $guest][] = (int) $itemId;
+        }
+        if ($groups[1] === [] || $groups[2] === []) {
+            $this->message = 'Assign items to both guests before splitting.';
+
+            return;
+        }
+        app(TableSessionActions::class)->requestBill($session, app(TenantContext::class)->membership());
+        $invoices = app(BillingActions::class)->splitByItems($session->fresh(), array_values($groups), $this->discountBp());
+        $this->selectInvoice($invoices[0]->id);
+        $this->message = 'Split by items into '.count($invoices).' invoices.';
+    }
+
+    public function selectInvoice(int $invoiceId): void
+    {
+        $this->invoiceId = $invoiceId;
+        // A new logical payment attempt gets a fresh key; retries of the
+        // same attempt (double-tap, network retry) reuse it.
+        $this->paymentKey = (string) Str::uuid();
+        $this->tendered = '';
+
+        // Reopening an invoice (e.g. after navigation/refresh) restores
+        // its table context so payment and close rules apply correctly.
+        $invoice = Invoice::query()->find($invoiceId);
+        if ($invoice?->table_session_id) {
+            $this->sessionId = $invoice->table_session_id;
+            $this->tableId = $invoice->tableSession?->table_id;
+            $this->mode = 'dine_in';
+        }
+    }
+
+    // ---- Payment & close (spec 8.2) ----
 
     public function pay(): void
     {
         $branch = app(TenantContext::class)->branch();
         $invoice = Invoice::query()->findOrFail($this->invoiceId);
-        $tendered = $this->payMethod === 'cash' && $this->tendered !== ''
-            ? (int) round(((float) $this->tendered) * 100)
-            : null;
+        $tendered = null;
+        if ($this->payMethod === 'cash' && $this->tendered !== '') {
+            try {
+                $tendered = Money::parseDecimal($this->tendered)->minor;
+            } catch (\InvalidArgumentException) {
+                $this->message = 'Enter the tendered amount as a number, e.g. 500 or 500.50.';
 
-        app(BillingActions::class)->recordPayment(
+                return;
+            }
+        }
+
+        $payment = app(BillingActions::class)->recordPayment(
             $branch,
             $this->payMethod,
             $invoice->balance_minor_cache,
             [$invoice->id => $invoice->balance_minor_cache],
-            (string) Str::uuid(),
+            $this->paymentKey,
             app(TenantContext::class)->membership(),
             $tendered,
         );
 
-        app(TableSessionActions::class)->close(
-            TableSession::query()->findOrFail($this->sessionId),
-            app(TenantContext::class)->membership(),
-        );
+        // Attempt settled: the next payment is a new logical attempt.
+        $this->paymentKey = (string) Str::uuid();
+        $this->tendered = '';
 
-        $this->message = 'Paid. Table closed.';
+        $change = $payment->change_minor > 0 ? ' Change: '.$this->money($payment->change_minor).'.' : '';
+
+        if ($this->mode === 'takeaway') {
+            $this->message = 'Paid.'.$change;
+            $this->invoiceId = null;
+
+            return;
+        }
+
+        $session = TableSession::query()->findOrFail($this->sessionId);
+        if ($session->hasUnpaidInvoices()) {
+            $this->message = 'Payment recorded.'.$change.' Other invoices on this table are still open.';
+
+            return;
+        }
+        if (! $session->fulfilmentTerminal()) {
+            // Spec 8.2: payment before serving is fine, but the table
+            // stays open until the kitchen finishes.
+            $this->message = 'Paid.'.$change.' Kitchen is still working — table stays open until everything is served.';
+
+            return;
+        }
+
+        app(TableSessionActions::class)->close($session, app(TenantContext::class)->membership());
+        $this->message = 'Paid.'.$change.' Table closed.';
         $this->sessionId = null;
         $this->tableId = null;
         $this->invoiceId = null;
     }
 
-    public function openRegister(): void
+    public function closeTable(): void
     {
-        $branch = app(TenantContext::class)->branch();
-        $register = CashRegister::query()->where('branch_id', $branch->id)->first()
-            ?? CashRegister::create(['tenant_id' => $branch->tenant_id, 'branch_id' => $branch->id, 'name' => 'Counter']);
-        app(CashActions::class)->openRegister($register, 100000, app(TenantContext::class)->membership());
-        $this->message = 'Cash register opened with ৳1,000 float.';
+        $session = TableSession::query()->findOrFail($this->sessionId);
+        try {
+            app(TableSessionActions::class)->close($session, app(TenantContext::class)->membership());
+            $this->message = 'Table closed.';
+            $this->sessionId = null;
+            $this->tableId = null;
+            $this->invoiceId = null;
+        } catch (ValidationException $e) {
+            $this->message = collect($e->errors())->flatten()->first() ?? 'Table cannot be closed yet.';
+        }
+    }
+
+    public function overrideClose(): void
+    {
+        $session = TableSession::query()->findOrFail($this->sessionId);
+        try {
+            app(TableSessionActions::class)->close(
+                $session,
+                app(TenantContext::class)->membership(),
+                managerOverride: true,
+                overrideReason: $this->overrideReason !== '' ? $this->overrideReason : 'Manager override at POS',
+            );
+            $this->message = 'Table closed by manager override.';
+            $this->sessionId = null;
+            $this->tableId = null;
+            $this->invoiceId = null;
+        } catch (ValidationException $e) {
+            $this->message = collect($e->errors())->flatten()->first() ?? 'Override not allowed.';
+        }
+    }
+
+    // ---- Helpers ----
+
+    private function pushLine(int $productId, array $modifierIds): void
+    {
+        sort($modifierIds);
+        foreach ($this->cart as $i => $line) {
+            $existing = $line['modifiers'];
+            sort($existing);
+            if ($line['product_id'] === $productId && $existing === $modifierIds) {
+                $this->cart[$i]['qty']++;
+
+                return;
+            }
+        }
+        $this->cart[] = ['product_id' => $productId, 'qty' => 1, 'modifiers' => $modifierIds];
+    }
+
+    private function groupsFor(Product $product)
+    {
+        $categoryGroups = $product->category ? $product->category->modifierGroups : collect();
+
+        return $product->modifierGroups->concat($categoryGroups)
+            ->unique('id')
+            ->values();
+    }
+
+    /** @return array<int, array<int>> */
+    private function selectionByGroup(array $modifierIds): array
+    {
+        $selection = [];
+        foreach (Modifier::query()->whereIn('id', $modifierIds)->get() as $modifier) {
+            $selection[$modifier->modifier_group_id][] = $modifier->id;
+        }
+
+        return $selection;
+    }
+
+    private function discountBp(): int
+    {
+        if (trim($this->discountPercent) === '') {
+            return 0;
+        }
+        try {
+            // Percent with up to 2 decimals maps exactly to basis points.
+            return Money::parseDecimal($this->discountPercent)->minor;
+        } catch (\InvalidArgumentException) {
+            return 0;
+        }
     }
 
     public function cartTotalMinor(): int
@@ -187,26 +462,60 @@ class PosScreen extends Component
             ? DiningTable::query()->where('branch_id', $branch->id)->orderBy('name')->get()
             : collect();
         $menu = $branch ? app(MenuService::class)->menuForBranch($branch) : collect();
-        $registerOpen = $branch
-            ? CashRegisterSession::query()->where('branch_id', $branch->id)->where('status', 'open')->exists()
-            : false;
         $invoice = $this->invoiceId ? Invoice::query()->with('lines')->find($this->invoiceId) : null;
+        $session = $this->sessionId ? TableSession::query()->find($this->sessionId) : null;
+
         $cartLines = [];
         if ($branch) {
             $menuService = app(MenuService::class);
             foreach ($this->cart as $i => $line) {
                 $priced = $menuService->priceLine($branch, $line['product_id'], $line['qty'], $line['modifiers']);
-                $cartLines[] = ['index' => $i, 'product' => $priced['product'], 'qty' => $line['qty'], 'total' => $priced['line_total_minor']];
+                $cartLines[] = [
+                    'index' => $i,
+                    'product' => $priced['product'],
+                    'qty' => $line['qty'],
+                    'modifiers' => $priced['modifiers'],
+                    'total' => $priced['line_total_minor'],
+                ];
             }
         }
+
+        $pickerGroups = collect();
+        $pickerProduct = null;
+        if ($this->pickerProductId) {
+            $pickerProduct = Product::query()->with('modifierGroups.modifiers', 'category.modifierGroups.modifiers')->find($this->pickerProductId);
+            if ($pickerProduct) {
+                $pickerGroups = $this->groupsFor($pickerProduct);
+            }
+        }
+
+        $openInvoices = $branch
+            ? Invoice::query()->where('branch_id', $branch->id)->whereIn('status', ['issued', 'partially_paid'])->latest('id')->limit(10)->get()
+            : collect();
+        $recentPaid = $branch
+            ? Invoice::query()->where('branch_id', $branch->id)->whereIn('status', ['paid', 'partially_refunded', 'refunded'])->latest('id')->limit(5)->get()
+            : collect();
+        $sessionItems = $session
+            ? OrderItem::query()
+                ->whereHas('order', fn ($q) => $q->where('table_session_id', $session->id)->where('order_status', '!=', 'cancelled'))
+                ->where('fulfilment_status', '!=', 'voided')
+                ->get()
+            : collect();
+        $membership = app(TenantContext::class)->membership();
 
         return view('livewire.pos.screen', [
             'tables' => $tables,
             'menu' => $menu,
-            'registerOpen' => $registerOpen,
             'invoice' => $invoice,
+            'session' => $session,
             'cartLines' => $cartLines,
             'cartTotal' => $this->cartTotalMinor(),
+            'pickerProduct' => $pickerProduct,
+            'pickerGroups' => $pickerGroups,
+            'openInvoices' => $openInvoices,
+            'recentPaid' => $recentPaid,
+            'sessionItems' => $sessionItems,
+            'canOverride' => in_array($membership?->role, ['owner', 'manager'], true),
         ]);
     }
 }
