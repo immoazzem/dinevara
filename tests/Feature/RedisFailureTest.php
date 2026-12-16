@@ -15,8 +15,12 @@ test('core tenant writes succeed while redis is unreachable', function () {
     // Point Redis at a dead port and switch cache/queue to safe fallbacks,
     // mirroring the production degrade path (polling + paused queues).
     Config::set('database.redis.default.port', 6399);
+    Config::set('database.redis.cache.port', 6399);
     Config::set('cache.default', 'array');
     Config::set('queue.default', 'sync');
+    // Drop any already-resolved Redis connections so the dead port applies
+    // even when a real Redis is running (as in CI's main test job).
+    app('redis')->purge();
 
     expect(app(RedisHealthCheck::class)->healthy())->toBeFalse();
 
