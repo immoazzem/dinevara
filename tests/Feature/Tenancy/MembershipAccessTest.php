@@ -1,9 +1,9 @@
 <?php
 
-use App\Models\Branch;
-use App\Models\Tenant;
-use App\Models\TenantMembership;
-use App\Models\User;
+use App\Modules\Floor\Models\Branch;
+use App\Modules\Identity\Models\TenantMembership;
+use App\Modules\Identity\Models\User;
+use App\Modules\Platform\Models\Tenant;
 
 test('a member can reach the tenant dashboard and sees only own branches', function () {
     $tenant = Tenant::factory()->create(['slug' => 'dhaka-darbar']);

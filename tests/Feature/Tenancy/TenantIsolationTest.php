@@ -1,8 +1,8 @@
 <?php
 
-use App\Models\Branch;
-use App\Models\Tenant;
-use App\Tenancy\TenantContext;
+use App\Modules\Floor\Models\Branch;
+use App\Modules\Platform\Models\Tenant;
+use App\Modules\Tenancy\TenantContext;
 
 test('branches are isolated per tenant even with overlapping slugs', function () {
     $tenantA = Tenant::factory()->create(['slug' => 'tenant-a']);
