@@ -3,6 +3,7 @@
 namespace App\Modules\Floor\Models;
 
 use App\Modules\Identity\Models\TenantMembership;
+use App\Modules\Ordering\Models\Order;
 use App\Modules\Tenancy\BelongsToTenant;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
@@ -47,6 +48,22 @@ class TableSession extends Model
     public function openedBy(): BelongsTo
     {
         return $this->belongsTo(TenantMembership::class, 'opened_by_membership_id');
+    }
+
+    /** @return HasMany<Order, $this> */
+    public function orders(): HasMany
+    {
+        return $this->hasMany(Order::class);
+    }
+
+    /**
+     * Billing arrives in P1-05; until then no invoices can exist, so a
+     * session never has unpaid invoices. P1-05 replaces this with the
+     * real invoice-balance check.
+     */
+    public function hasUnpaidInvoices(): bool
+    {
+        return false;
     }
 
     /** @return HasMany<TableSessionEvent, $this> */

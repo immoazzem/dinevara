@@ -88,9 +88,7 @@ class TableSessionActions
                 throw ValidationException::withMessages(['session' => 'Sessions must be in the same branch to merge.']);
             }
 
-            if (method_exists($src, 'orders')) {
-                $src->orders()->update(['table_session_id' => $dst->id]);
-            }
+            $src->orders()->update(['table_session_id' => $dst->id]);
 
             $dst->forceFill(['guest_count' => $dst->guest_count + $src->guest_count, 'version' => $dst->version + 1])->save();
             $dst->recordEvent('merged_in', $src->table_id, $dst->table_id, $actor?->id, ['source_session_id' => $src->id]);
@@ -126,7 +124,7 @@ class TableSessionActions
             if (! $locked->isActive()) {
                 throw ValidationException::withMessages(['session' => 'Session is not active.']);
             }
-            if (! $managerOverride && method_exists($locked, 'hasUnpaidInvoices') && $locked->hasUnpaidInvoices()) {
+            if (! $managerOverride && $locked->hasUnpaidInvoices()) {
                 throw ValidationException::withMessages(['session' => 'Session has unpaid invoices; settle or void them first.']);
             }
 
@@ -143,7 +141,7 @@ class TableSessionActions
         return DB::transaction(function () use ($session, $actor) {
             $locked = TableSession::query()->lockForUpdate()->findOrFail($session->id);
 
-            if (method_exists($locked, 'orders') && $locked->orders()->exists()) {
+            if ($locked->orders()->exists()) {
                 throw ValidationException::withMessages(['session' => 'A session with orders cannot be cancelled; close it instead.']);
             }
 

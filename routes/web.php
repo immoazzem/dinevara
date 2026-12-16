@@ -4,6 +4,7 @@ use App\Modules\Floor\Models\Branch;
 use App\Modules\Identity\Livewire\Login;
 use App\Modules\Identity\Livewire\PinSwitch;
 use App\Modules\Identity\RolePermissions;
+use App\Modules\Kitchen\Livewire\KitchenDisplay;
 use App\Modules\Tenancy\Livewire\TenantSwitcher;
 use App\Modules\Tenancy\TenantContext;
 use App\Support\RedisHealthCheck;
@@ -86,4 +87,9 @@ Route::middleware(['auth', 'tenant.resolve', 'tenant.member'])->group(function (
     Route::get('/staff/branches/{branch}/pos', function (Branch $branch) {
         return response()->json(['surface' => 'branch-pos', 'branch' => $branch->slug]);
     })->middleware('can:order.place')->name('staff.branch-pos');
+
+    // Phase 1 real surfaces.
+    Route::get('/staff/kitchen-display', KitchenDisplay::class)
+        ->middleware('can:kitchen.view')
+        ->name('staff.kitchen.display');
 });
