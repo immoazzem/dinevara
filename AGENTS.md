@@ -25,6 +25,7 @@ docker compose up -d              # local PostgreSQL + Redis
 
 ## Rules
 
+- The product and repository name is **Dinevara** — keep it always; never rename.
 - Read `docs/CURRENT-STATE.md` first; update it in every task.
 - Never bypass tenant scoping. Cross-tenant reads use `withoutTenantScope()` explicitly.
 - Money is integer minor units (poisha). Issued financial history is never edited; use reversals.
