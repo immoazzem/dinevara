@@ -78,12 +78,24 @@ class PosScreen extends Component
     {
         $this->idempotencyKey = (string) Str::uuid();
         $this->paymentKey = (string) Str::uuid();
+        $this->resolveBranch();
+    }
 
+    public function hydrate(): void
+    {
+        // Livewire update requests do not re-run mount(); without this
+        // the branch context is lost and the menu renders empty after
+        // the first interaction.
+        $this->resolveBranch();
+    }
+
+    private function resolveBranch(): void
+    {
         $context = app(TenantContext::class);
         if (! $context->branch()) {
             $membership = $context->membership();
             $branch = $membership?->branch()->first()
-                ?? $context->get()?->branches()->first();
+                ?? $context->get()?->branches()->orderBy('id')->first();
             if ($branch) {
                 $context->setBranch($branch);
             }
