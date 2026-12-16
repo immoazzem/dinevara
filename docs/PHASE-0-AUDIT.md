@@ -2,8 +2,10 @@
 
 Date: 2026-12-16 · Repository: github.com/immoazzem/dinevara (private) ·
 Specification: `docs/SPECIFICATION.md` (Dinevara v3.1, approved 2026-12-16) ·
-Pull request: <!-- PR_LINK --> · Latest commit: <!-- COMMIT_SHA --> ·
-CI evidence: <!-- CI_LINK -->
+Pull request: https://github.com/immoazzem/dinevara/pull/1 (merged) ·
+Merge commit: e856e2967e8eee299298c4128246fd2b189baa9b ·
+CI evidence: run #55 https://github.com/immoazzem/dinevara/actions/runs/49817225732
+(PR CI run #54 also green: https://github.com/immoazzem/dinevara/actions/runs/49816588059)
 
 This revision answers the conditional acceptance of the first audit. It
 reconciles every item against the **original** P0-01…P0-10 definitions in
@@ -117,8 +119,12 @@ Reverb 1.15.0, Predis 3.8.1; Pest 5.4.0, PHPUnit 13.4.7, paratest
 - **P0-06 second-agent dry-run** was satisfied by ChatGPT's independent
   review rather than a scripted agent protocol run.
 - Local scaffolding PHP is a static 8.5.8 build; CI verifies real
-  8.5/8.6 latest patches. `composer.lock` resolved on 8.5; 8.6 proven
-  by CI.
+  8.5.13/8.6.0. `composer.lock` resolved on 8.5; 8.6 proven by CI.
+- GitGuardian flagged a "Generic Password" in an early PR commit of
+  ci.yml (the throwaway CI test-database password). The workflow now
+  uses trust auth with no literal credentials; the historical commit
+  remains flagged in GitGuardian until dismissed as a false positive
+  in the GitGuardian workspace. It was never a real credential.
 - Reverb/Horizon boot is verified in CI; realtime features arrive in
   Phase 2B. No production deployment exists; no hosting purchased.
 
