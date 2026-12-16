@@ -99,7 +99,11 @@ return [
 
         'failover' => [
             'driver' => 'failover',
+            // Runtime resilience: Redis first, then database, then array.
+            // A Redis outage degrades cache automatically instead of
+            // failing requests (see docs/DECISIONS.md ADR-0009).
             'stores' => [
+                'redis',
                 'database',
                 'array',
             ],
