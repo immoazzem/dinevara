@@ -29,6 +29,13 @@ await page.getByRole('button', { name: /T3/ }).first().click();
 await shot('pos-desktop');
 
 // Modifier picker (Mutton Kacchi has extras).
+const dialog = page.locator('#livewire-error');
+if (await dialog.isVisible().catch(() => false)) {
+  const frame = page.frameLocator('#livewire-error iframe');
+  console.log('LIVEWIRE ERROR DIALOG:', await frame.locator('body').innerText().catch(() => 'unreadable'));
+  await page.screenshot({ path: `${out}/livewire-error.png`, fullPage: true });
+  throw new Error('Livewire error dialog present after table selection');
+}
 await page.getByRole('button', { name: /Mutton Kacchi/ }).first().click();
 await shot('pos-modifier-picker');
 await page.getByRole('button', { name: 'Cancel' }).click();
