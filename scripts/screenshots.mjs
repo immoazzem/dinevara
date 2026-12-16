@@ -106,7 +106,7 @@ await page.waitForTimeout(800);
 await page.getByRole('button', { name: /Mutton Kacchi/ }).first().click();
 await requireVisible(page, '[data-testid="modifier-picker"]', 'modifier picker');
 await shot(page, 'pos-modifier-picker');
-await page.getByRole('button', { name: /Extra egg/i }).first().click();
+await page.locator('[data-testid="modifier-picker"] .pos-chip').first().click();
 await page.getByRole('button', { name: 'Add to order' }).click();
 await page.waitForTimeout(800);
 await page.getByRole('button', { name: /Chicken Biryani/ }).first().click();
