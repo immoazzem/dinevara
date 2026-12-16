@@ -25,5 +25,6 @@ test('livewire update requests resolve tenant membership (no 403 after first int
     ]);
 
     $response->assertOk();
-    expect($response->getContent())->toContain('Current order');
+    expect($response->getContent())->toContain('Current order')
+        ->and($response->getContent())->toContain('Mutton Kacchi Biryani'); // menu survives the update (branch context restored)
 });
