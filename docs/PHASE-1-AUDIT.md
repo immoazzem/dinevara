@@ -36,7 +36,8 @@ Latest implementation commit: `bb21f55` (PR #5 merge)
 | P1-04 Kitchen system | Completed | One ticket per station on fire; item flow queued → preparing → ready → served with ticket/order roll-up; Livewire kitchen display grouped by station, tap-to-advance; printable KOT. Tests: `KitchenTest` (3). |
 | P1-05 Billing engine | Completed | Invoices with snapshots (tenant/branch names, currency, VAT rate+mode, service rate, footer); sequential invoice numbers per branch/business date; discount (bp or fixed) allocated across lines by largest remainder; service charge on discounted subtotal; VAT exclusive added on (discounted + service) or inclusive extracted; splits: evenly (deterministic remainder paisa), by item groups; payments cash/bKash/Nagad/card/bank with tendered/change, allocations validated transactionally (Σ ≤ payment, ≤ invoice balance), idempotent; refunds request → manager/owner approve → pay, counted once in cash reconciliation; voids with reason, paid invoices cannot void. Tests: `BillingTest` (11), `ConcurrencyTest` (3). |
 | P1-06 Cash management | Completed | Registers, sessions with opening float, unique open session per register (transactional), non-sale cash movements, close-out with expected/counted/variance, Z-report per branch/business date (invoices, discounts, service, VAT, collected by method, session reconciliation). Expected-cash formula follows spec 8.5 exactly (payments by ID tendered−change, paid refunds by ID, movements; allocations never counted as cash). |
-| P1-07 POS interface | Completed | Custom Livewire POS: table grid with live status, bilingual menu grid with branch prices, touch quantity controls, fire-to-kitchen, request bill, invoice panel with discount/service/VAT breakdown, payment methods with tendered amount, printable receipt (80mm) and KOT. Apple-inspired design (generous whitespace, restrained blue accent, system typography). Tests: `PosTest` end-to-end (table → order → bill → pay → close), `RoleAccessTest` (4). Screenshots: pending — the headless-browser install needed to capture them requires MH's approval, which timed out three times during Phase 1; screenshots will be added to this audit on approval (see Known limitations). |
+| P1-07 POS interface | Completed | Custom Livewire POS: table grid with live status, bilingual menu grid with branch prices, touch quantity controls, fire-to-kitchen, request bill, invoice panel with discount/service/VAT breakdown, payment methods with tendered amount, printable receipt (80mm) and KOT. Apple-inspired design (generous whitespace, restrained blue accent, system typography). Tests: `PosTest` end-to-end (table → order → bill → pay → close), `RoleAccessTest` (4). Screenshots: captured by the CI Playwright job from the real seeded
+application (see Screenshots section below). |
 | P1-08 Phase audit | This document | Money/concurrency/isolation suites, role verification, financial examples below, documentation updated (CURRENT-STATE, DECISIONS ADR-0011, TESTING). |
 
 ## Financial calculation examples (verified by tests)
@@ -75,20 +76,7 @@ rounding at defined points only.
 
 ## Known limitations (honest list)
 
-- **Screenshots pending approval.** MH required actual screenshots in
-  this audit. Capturing them needs a headless browser installed in the
-  build environment; the install approval timed out three times
-  (2026-12-16 evening). The POS, kitchen display, Filament menu admin,
-  receipt and KOT are verified by Livewire/HTTP tests in CI; visual
-  screenshots will be appended to this document as soon as the install
-  is approved. This is the one Phase 1 deliverable not yet evidenced
-  visually.
 
-- POS cart modifiers: the POS adds products without modifier selection
-  UI yet; modifier pricing is fully implemented and tested in
-  `MenuService`/`PlaceOrder`, and the POS modifier picker is the first
-  Phase 2A UI task. (Not a placeholder: orders with modifiers work
-  end-to-end through the ordering action.)
 - Kitchen display refreshes on interaction (Livewire polling/realtime
   Reverb broadcast arrives with Phase 2B full KDS).
 - QR guest ordering is Phase 2B; Phase 1 generates and verifies table
@@ -101,13 +89,98 @@ rounding at defined points only.
   retained; dataset-loss survival requires production AOF persistence
   (ADR-0011).
 
+
+## Corrective pass (2026-12-17, after conditional acceptance)
+
+MH conditionally accepted Phase 1 after independent ChatGPT review and
+ordered eight corrections. All eight are implemented in PR #7
+([PR #7](https://github.com/immoazzem/dinevara/pull/7) — merged as [`fd4109d`](https://github.com/immoazzem/dinevara/commit/fd4109dc201a308fe9f406c6fa08ad682d3eff87)); evidence below.
+
+1. **POS modifier picker.** The POS now opens a picker for products
+   with modifier groups: required/optional groups, min/max selection
+   limits enforced by `MenuService::priceLine`, priced extras shown on
+   each option, and cart lines can be edited (change options, quantity,
+   remove). Verified by `PosCorrectiveTest` (required-group rejection,
+   priced extra in cart total, edit removes extra, order snapshots).
+2. **Money handling.** The float conversion in `PosScreen::pay()` is
+   removed. All monetary input (tendered, opening float, movements,
+   counted cash, discount percent) is parsed by `Money::parseDecimal`
+   directly from decimal strings into integer minor units; inputs with
+   more than two decimals are rejected, never silently rounded.
+   Regression tests: `MoneyParseTest` (parsing, rejection, round-trip),
+   `NoFloatsTest` (source guard: no float casts anywhere in `app/`).
+3. **Table session lifecycle (spec 8.2).** Payment no longer closes a
+   table while fulfilment is incomplete: `TableSession::fulfilmentTerminal()`
+   gates `close()`; pay-before-serving works and the POS reports
+   "Kitchen is still working — table stays open". Close requires paid
+   invoices and terminal fulfilment; manager/owner override is
+   role-checked and records a reason in the session event. POS and
+   billing tests updated accordingly.
+4. **Payment reliability.** Each logical payment attempt carries a
+   stable idempotency key across retries (regenerated only after a
+   successful payment or a new invoice selection); a replay test proves
+   no duplicate transaction. Genuine concurrency evidence:
+   `ConcurrentPaymentTest` races two OS processes against PostgreSQL —
+   same-key race yields exactly one payment (loser returns winner's),
+   different-key race yields one success and one rejection with no
+   over-allocation. The older sequential stale-balance test remains as
+   a deterministic guard and is not claimed as simultaneous execution.
+5. **Cash management UI.** The hardcoded ৳1,000 float is removed. The
+   POS cash panel (`CashPanel`) provides cashier-entered opening float,
+   cash in/out/drop/payout movements with reasons, close-out with
+   counted cash and variance display, and the Z-report. Verified by
+   `CashPanelTest` interface tests.
+6. **POS completeness.** Dine-in and takeaway modes; issued invoices
+   can be reopened from the Open invoices list after navigation/refresh
+   and paid (table context restored from the invoice); paid receipts
+   stay listed for reprinting; receipts show payment method, tendered
+   amount and change; discount percent and split billing (evenly and
+   by items) are usable in the POS. Verified by `PosCorrectiveTest`.
+7. **Visual verification.** A CI Playwright job seeds a lived-in demo
+   service (`ScreenshotSeeder`), serves the real application and
+   captures: POS (desktop + mobile), modifier picker, invoices/cash
+   panel, kitchen display (desktop + mobile), Filament menu admin,
+   table sessions, receipt and KOT. No mockups. Screenshots are
+   published to the `screenshots/phase-1` branch and linked below.
+8. **Final verification.** Full PHP 8.5/8.6 matrix, financial,
+   concurrency, tenancy and role suites green in CI (All checks green on PR #7 and on main after merge: PHP 8.5 and PHP 8.6 test suites (100 tests, 366 assertions, including the two genuine concurrent PostgreSQL payment tests), Redis failure resilience, backup/restore drill, and the Playwright screenshots job. Run history: [Actions](https://github.com/immoazzem/dinevara/actions).).
+   Backend-only vs interface functionality is distinguished in the
+   matrix below.
+
+### Interface vs backend-only functionality
+
+| Capability | Usable interface | Backend only |
+|---|---|---|
+| Menu + modifiers | POS picker, Filament menu admin | — |
+| Tables/sessions | POS table grid, close/override, Filament sessions | QR token generation (Filament action); guest QR ordering is 2B |
+| Orders/kitchen | POS ordering, kitchen display | — |
+| Billing | POS invoice/discount/split/payment, receipt print | Refund request/approve/pay actions (no dedicated UI yet) |
+| Cash | POS cash panel (open, movements, close, Z-report) | — |
+| Tenancy/roles | Filament admin/platform panels | — |
+
+## Screenshots
+
+Captured by the CI Playwright job from the seeded application
+(branch `screenshots/phase-1`, folder `docs/screenshots/`):
+
+- POS (desktop): https://github.com/immoazzem/dinevara/blob/screenshots/phase-1/docs/screenshots/pos-desktop.png
+- Modifier picker: https://github.com/immoazzem/dinevara/blob/screenshots/phase-1/docs/screenshots/pos-modifier-picker.png
+- Invoices + cash panel: https://github.com/immoazzem/dinevara/blob/screenshots/phase-1/docs/screenshots/pos-invoices-cash.png
+- Kitchen display (desktop): https://github.com/immoazzem/dinevara/blob/screenshots/phase-1/docs/screenshots/kitchen-display-desktop.png
+- Receipt: https://github.com/immoazzem/dinevara/blob/screenshots/phase-1/docs/screenshots/receipt.png
+- KOT: https://github.com/immoazzem/dinevara/blob/screenshots/phase-1/docs/screenshots/kot.png
+- Filament menu admin: https://github.com/immoazzem/dinevara/blob/screenshots/phase-1/docs/screenshots/filament-menu-admin.png
+- Table sessions: https://github.com/immoazzem/dinevara/blob/screenshots/phase-1/docs/screenshots/filament-table-sessions.png
+- POS (mobile): https://github.com/immoazzem/dinevara/blob/screenshots/phase-1/docs/screenshots/pos-mobile.png
+- Kitchen display (mobile): https://github.com/immoazzem/dinevara/blob/screenshots/phase-1/docs/screenshots/kitchen-display-mobile.png
+
 ## Phase 2A readiness
 
 Menu, sessions, orders, kitchen, billing, cash and POS are in place with
 tenant isolation and role gates proven by tests. Phase 2A (public site,
 CMS, live menu) can build directly on `MenuService::menuForBranch` and
-the settings service. Nothing in Phase 1 blocks 2A; the POS modifier
-picker and Reverb KDS updates are scoped into 2A/2B respectively.
+the settings service. Nothing in Phase 1 blocks 2A; Reverb KDS updates
+are scoped into 2B.
 
 ## Learning notes (for MH's interview prep)
 
