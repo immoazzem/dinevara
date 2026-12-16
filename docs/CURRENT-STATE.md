@@ -1,6 +1,6 @@
 # Current State
 
-Updated: 2026-12-16 (Phase 1 implementation complete; audit in preparation)
+Updated: 2026-12-17 (Phase 1 complete; audit submitted for review)
 
 ## Versions (verified)
 
@@ -25,7 +25,7 @@ Updated: 2026-12-16 (Phase 1 implementation complete; audit in preparation)
   discounts, splits, allocations, refunds) — merged PR #4
 - [x] P1-06 Cash (registers, sessions, movements, reconciliation, Z-report) — PR #4
 - [x] P1-07 POS (Livewire POS, printable receipt/KOT, Apple-inspired design) — PR #5
-- [ ] P1-08 Phase audit (`docs/PHASE-1-AUDIT.md`) — in preparation
+- [x] P1-08 Phase audit (`docs/PHASE-1-AUDIT.md`) — submitted for MH review (screenshots pending install approval)
 
 ## Next task
 
