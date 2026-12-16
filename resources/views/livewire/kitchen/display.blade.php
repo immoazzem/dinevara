@@ -17,6 +17,9 @@
                                 style="text-align:left; border:1px solid #e5e5ea; border-radius:12px; padding:12px 14px; background:{{ $item->status === 'ready' ? '#eaf7ee' : ($item->status === 'preparing' ? '#fff4e0' : '#f5f5f7') }}; cursor:pointer; font-size:15px;">
                                 {{ $item->qty }} × {{ $item->orderItem->name_snapshot_bn }}
                                 <span style="float:right; color:#6e6e73; font-size:13px;">{{ $item->status }}</span>
+                                @foreach ($item->orderItem->modifiers as $modifier)
+                                    <div style="color:#b25000; font-size:14px; font-weight:600; margin-top:4px;">+ {{ $modifier->displayName() }}</div>
+                                @endforeach
                                 @if ($item->orderItem->note)
                                     <div style="color:#6e6e73; font-size:13px; margin-top:4px;">{{ $item->orderItem->note }}</div>
                                 @endif
