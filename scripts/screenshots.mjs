@@ -58,11 +58,14 @@ await shot('kot');
 // Filament admin: menu products and table sessions.
 await page.goto(`${base}/admin/login`);
 await page.waitForLoadState('networkidle');
-await page.locator('input[type="email"]:visible').first().waitFor({ state: 'visible', timeout: 20000 });
-await page.locator('input[type="email"]:visible').first().fill('owner@dhaka-darbar.test');
-await page.locator('input[type="password"]').first().fill('password');
-await page.getByRole('button', { name: /sign in/i }).click();
-await page.waitForTimeout(2000);
+console.log(`filament login url: ${page.url()}`);
+if (page.url().includes('/login')) {
+  await page.locator('input[type="email"]:visible').first().waitFor({ state: 'visible', timeout: 20000 });
+  await page.locator('input[type="email"]:visible').first().fill('owner@dhaka-darbar.test');
+  await page.locator('input[type="password"]:visible').first().fill('password');
+  await page.getByRole('button', { name: /sign in/i }).click();
+  await page.waitForTimeout(2000);
+}
 await page.goto(`${base}/admin/products`);
 await shot('filament-menu-admin');
 await page.goto(`${base}/admin/table-sessions`);
