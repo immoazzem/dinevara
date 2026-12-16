@@ -226,3 +226,81 @@ jobs:
           check "branch->tenant joins" "$(q 'SELECT count(*) FROM branches b JOIN tenants t ON t.id=b.tenant_id;')" "3"
           check "overlapping main slugs" "$(q "SELECT count(*) FROM branches WHERE slug='main';")" "2"
           check "owner of dhaka-darbar" "$(q "SELECT u.email FROM tenant_memberships m JOIN users u ON u.id=m.user_id JOIN tenants t ON t.id=m.tenant_id WHERE t.slug='dhaka-darbar' AND m.role='owner';")" "owner@dhaka-darbar.test"
+
+  screenshots:
+    name: Application screenshots (Playwright)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    services:
+      postgres:
+        image: pgvector/pgvector:pg17
+        env:
+          POSTGRES_DB: dinevara_test
+          POSTGRES_USER: dinevara
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U dinevara"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports: ['6379:6379']
+    env:
+      DB_CONNECTION: pgsql
+      DB_HOST: 127.0.0.1
+      DB_PORT: 5432
+      DB_DATABASE: dinevara_test
+      DB_USERNAME: dinevara
+      DB_PASSWORD: ''
+      DATABASE_URL: postgres://dinevara@127.0.0.1:5432/dinevara_test
+      CACHE_STORE: failover
+      QUEUE_CONNECTION: redis
+      REDIS_CLIENT: predis
+      APP_URL: http://127.0.0.1:8000
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.5'
+          extensions: bcmath, ctype, curl, dom, fileinfo, intl, mbstring, pcntl, pdo_pgsql, posix, xml, zip
+          coverage: none
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Prepare runtime directories
+        run: mkdir -p bootstrap/cache storage/app/public storage/framework/cache/data storage/framework/sessions storage/framework/views storage/logs docs/screenshots
+      - name: Install dependencies and build frontend
+        run: |
+          composer install --no-interaction --prefer-dist
+          npm ci
+          npm run build
+      - name: Prepare .env and application key
+        run: |
+          cp .env.example .env
+          php artisan key:generate --force
+      - name: Migrate and seed screenshot data
+        run: php artisan migrate:fresh --seed --seeder=ScreenshotSeeder --force
+      - name: Install Playwright Chromium
+        run: |
+          npm install --no-save playwright-core
+          npx playwright-core install --with-deps chromium-headless-shell
+      - name: Serve and capture screenshots
+        run: |
+          php artisan serve --host=127.0.0.1 --port=8000 &
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:8000/health && break; sleep 1; done
+          node scripts/screenshots.mjs
+      - name: Upload screenshots artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: phase-1-screenshots
+          path: docs/screenshots/*.png
+      - name: Publish screenshots to screenshots branch
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B screenshots/phase-1
+          git add docs/screenshots
+          git commit -m "Phase 1: application screenshots (CI Playwright)" || echo "no screenshot changes"
+          git push --force origin screenshots/phase-1
