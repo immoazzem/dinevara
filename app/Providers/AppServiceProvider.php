@@ -14,11 +14,13 @@ use App\Modules\Menu\Policies\CategoryPolicy;
 use App\Modules\Menu\Policies\ProductPolicy;
 use App\Modules\Platform\Models\Tenant;
 use App\Modules\Platform\Policies\TenantPolicy;
+use App\Modules\Pos\Livewire\CashPanel;
 use App\Modules\Tenancy\Models\TenantSetting;
 use App\Modules\Tenancy\Policies\TenantSettingPolicy;
 use App\Modules\Tenancy\TenantContext;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\ServiceProvider;
+use Livewire\Livewire;
 
 class AppServiceProvider extends ServiceProvider
 {
@@ -30,6 +32,8 @@ class AppServiceProvider extends ServiceProvider
 
     public function boot(): void
     {
+        Livewire::component('pos.cash-panel', CashPanel::class);
+
         Gate::policy(Tenant::class, TenantPolicy::class);
         Gate::policy(Branch::class, BranchPolicy::class);
         Gate::policy(TenantMembership::class, TenantMembershipPolicy::class);
