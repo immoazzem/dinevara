@@ -2,6 +2,7 @@
 
 namespace App\Modules\Floor\Models;
 
+use App\Modules\Billing\Models\Invoice;
 use App\Modules\Identity\Models\TenantMembership;
 use App\Modules\Ordering\Models\Order;
 use App\Modules\Tenancy\BelongsToTenant;
@@ -56,14 +57,18 @@ class TableSession extends Model
         return $this->hasMany(Order::class);
     }
 
-    /**
-     * Billing arrives in P1-05; until then no invoices can exist, so a
-     * session never has unpaid invoices. P1-05 replaces this with the
-     * real invoice-balance check.
-     */
+    /** @return HasMany<Invoice, $this> */
+    public function invoices(): HasMany
+    {
+        return $this->hasMany(Invoice::class);
+    }
+
     public function hasUnpaidInvoices(): bool
     {
-        return false;
+        return $this->invoices()
+            ->where('status', '!=', 'voided')
+            ->where('balance_minor_cache', '>', 0)
+            ->exists();
     }
 
     /** @return HasMany<TableSessionEvent, $this> */
