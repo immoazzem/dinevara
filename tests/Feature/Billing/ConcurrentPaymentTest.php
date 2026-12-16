@@ -74,12 +74,21 @@ test('two simultaneous submissions with the same idempotency key create one paym
 
     $key = (string) Str::uuid();
     $args = [$tenant->id, $branch->id, $invoice->id, 28000, $key];
-    $outputs = racePayments(concurrentPayScript(), $args, $args);
 
-    expect(Payment::query()->where('idempotency_key', $key)->count())->toBe(1)
-        ->and($invoice->fresh()->paid_minor_cache)->toBe(28000)
-        ->and($invoice->fresh()->status)->toBe('paid')
-        ->and(collect($outputs)->filter(fn ($o) => str_starts_with($o, 'OK')))->toHaveCount(2); // loser returns winner's payment
+    // RefreshDatabase wraps the test in a transaction; the racing
+    // processes can only see committed data, so commit the setup and
+    // clean up by deleting the tenant (FK cascades) afterwards.
+    DB::commit();
+    try {
+        $outputs = racePayments(concurrentPayScript(), $args, $args);
+
+        expect(Payment::query()->where('idempotency_key', $key)->count())->toBe(1)
+            ->and($invoice->fresh()->paid_minor_cache)->toBe(28000)
+            ->and($invoice->fresh()->status)->toBe('paid')
+            ->and(collect($outputs)->filter(fn ($o) => str_starts_with($o, 'OK')))->toHaveCount(2); // loser returns winner's payment
+    } finally {
+        $tenant->delete();
+    }
 });
 
 test('two simultaneous full payments with different keys cannot over-allocate', function () {
@@ -93,17 +102,22 @@ test('two simultaneous full payments with different keys cannot over-allocate', 
     app(PlaceOrder::class)->execute($branch, [['product_id' => $biryani->id, 'qty' => 1]], (string) Str::uuid(), $session);
     $invoice = app(BillingActions::class)->issueForSession($session);
 
-    $outputs = racePayments(
-        concurrentPayScript(),
-        [$tenant->id, $branch->id, $invoice->id, 28000, (string) Str::uuid()],
-        [$tenant->id, $branch->id, $invoice->id, 28000, (string) Str::uuid()],
-    );
+    DB::commit();
+    try {
+        $outputs = racePayments(
+            concurrentPayScript(),
+            [$tenant->id, $branch->id, $invoice->id, 28000, (string) Str::uuid()],
+            [$tenant->id, $branch->id, $invoice->id, 28000, (string) Str::uuid()],
+        );
 
-    $ok = collect($outputs)->filter(fn ($o) => str_starts_with($o, 'OK'));
-    $rejected = collect($outputs)->filter(fn ($o) => str_starts_with($o, 'REJECTED'));
+        $ok = collect($outputs)->filter(fn ($o) => str_starts_with($o, 'OK'));
+        $rejected = collect($outputs)->filter(fn ($o) => str_starts_with($o, 'REJECTED'));
 
-    expect($ok)->toHaveCount(1)
-        ->and($rejected)->toHaveCount(1)
-        ->and(Payment::query()->count())->toBe(1)
-        ->and($invoice->fresh()->paid_minor_cache)->toBe(28000);
+        expect($ok)->toHaveCount(1)
+            ->and($rejected)->toHaveCount(1)
+            ->and(Payment::query()->count())->toBe(1)
+            ->and($invoice->fresh()->paid_minor_cache)->toBe(28000);
+    } finally {
+        $tenant->delete();
+    }
 });
