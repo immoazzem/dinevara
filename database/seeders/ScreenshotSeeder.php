@@ -52,10 +52,10 @@ class ScreenshotSeeder extends Seeder
         $t5 = DiningTable::query()->where('branch_id', $branch->id)->where('name', 'T5')->firstOrFail();
         $session5 = app(TableSessionActions::class)->open($t5, 2, null);
         app(PlaceOrder::class)->execute($branch, [
-            ['product_id' => $biryani->id, 'qty' => 1, 'modifiers' => []],
+            ['product_id' => $kacchi->id, 'qty' => 1, 'modifiers' => $egg ? [$egg->id] : [], 'note' => 'Less spicy'],
         ], (string) Str::uuid(), $session5);
         app(TableSessionActions::class)->requestBill($session5, null);
         $invoice = app(BillingActions::class)->issueForSession($session5->fresh());
-        app(BillingActions::class)->recordPayment($branch, 'cash', $invoice->total_minor, [$invoice->id => $invoice->total_minor], (string) Str::uuid(), null, 50000);
+        app(BillingActions::class)->recordPayment($branch, 'cash', $invoice->total_minor, [$invoice->id => $invoice->total_minor], (string) Str::uuid(), null, 60000);
     }
 }
