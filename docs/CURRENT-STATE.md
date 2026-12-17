@@ -1,6 +1,6 @@
 # Current State
 
-Updated: 2026-12-17 (Phase 1 officially accepted by MH; splitEvenly one-paisa balancing correction in PR; Phase 2A approved and in progress)
+Updated: 2026-12-17 (Phase 2A complete and submitted for MH approval — PRs #16–#20 merged, main CI green at 132 tests / 570 assertions; Phase 2B blocked pending approval)
 
 ## Versions (verified)
 
@@ -39,12 +39,12 @@ Updated: 2026-12-17 (Phase 1 officially accepted by MH; splitEvenly one-paisa ba
   on KDS and printed KOT, modifier snapshots (EN/BN + price) on invoices
   and receipts, snapshot preservation tests — merged PR #12 (`fb72761`)
   + final audit PR #13 (`c0ca364`); 106 tests / 387 assertions, main CI
-  run #120 green. Phase 2A remains blocked until MH's final approval.
+  run #120 green. MH gave final Phase 1 approval on 2026-12-17 and approved Phase 2A.
 
 ## Next task
 
-MH reviews the Phase 1 audit (`docs/PHASE-1-AUDIT.md`) with ChatGPT and
-approves or requests changes. Phase 2A (public site/CMS) stays blocked
+Phase 2A (public site/CMS) is approved and in progress; Phase 2B stays
+blocked until MH approves the Phase 2A audit.
 until MH explicitly approves. No hosting purchase or production
 deployment without MH's explicit approval.
 
