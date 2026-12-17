@@ -14,14 +14,15 @@ Pull requests:
 - PR #7 (corrective pass 1): https://github.com/immoazzem/dinevara/pull/7 — merged `fd4109d`
 - PR #8 (revised audit): https://github.com/immoazzem/dinevara/pull/8 — merged `0b34d42`
 - Visual corrective pass: [PR #9](https://github.com/immoazzem/dinevara/pull/9) — merged `156c983`; [PR #10](https://github.com/immoazzem/dinevara/pull/10) (evidence fixes) — merged `9984f04`; [PR #11](https://github.com/immoazzem/dinevara/pull/11) (corrected audit) — merged `c84b665`
-- Modifier display corrective: [PR #12](https://github.com/immoazzem/dinevara/pull/12) — merged `fb72761`
+- Modifier display corrective: [PR #12](https://github.com/immoazzem/dinevara/pull/12) — merged `fb72761`; [PR #13](https://github.com/immoazzem/dinevara/pull/13) (audit) — merged `c0ca364`
+- Billing corrective: [PR #14](https://github.com/immoazzem/dinevara/pull/14) — merged `a9c17a0`
 CI evidence (main branch, all green):
 - After PR #2: run #61 https://github.com/immoazzem/dinevara/actions/runs/49845315993
 - After PR #3: run #81 https://github.com/immoazzem/dinevara/actions/runs/49858478604
 - After PR #4: run #83 https://github.com/immoazzem/dinevara/actions/runs/49861721768
 - After PR #5: run #87 https://github.com/immoazzem/dinevara/actions/runs/49871569584
-- Latest successful CI run (modifier display corrective, main): run #120 https://github.com/immoazzem/dinevara/actions/runs/49941282034 (PHP 8.5, PHP 8.6, Redis resilience, backup drill, Playwright screenshots — all green)
-Test totals at this submission: 106 tests (387 assertions) across the PHP 8.5/8.6 matrix, including the genuine concurrent PostgreSQL payment tests and the Filament menu-admin regression tests. (Earlier figures of 85 tests / 297 assertions described the original PR #2–#6 delivery and are superseded.)
+- Latest successful CI run (billing corrective, main): run #127 https://github.com/immoazzem/dinevara/actions/runs/49978240812 (PHP 8.5, PHP 8.6, Redis resilience, backup drill, Playwright screenshots — all green; PHP 8.5 job reports 116 tests / 458 assertions)
+Test totals at this submission: 116 tests (458 assertions) across the PHP 8.5/8.6 matrix, including the genuine concurrent PostgreSQL payment and issuance tests and the Filament menu-admin regression tests. (Run #120 reported 108 tests / 395 assertions before this corrective; earlier figures of 85 tests / 297 assertions described the original PR #2–#6 delivery and are superseded.)
 
 ## Verification corrections (pre-Phase-1)
 
@@ -241,6 +242,49 @@ prepares. Fixes:
    paid receipt now carries Extra egg; the Playwright job asserts
    the modifier text on the KDS, KOT and receipt captures.
 
+## Billing corrective (2026-12-17, financial correctness)
+
+ChatGPT's review accepted the modifier correction but found that
+split invoices did not reconcile: `splitEvenly()` copied the full
+subtotal, discount, service charge and VAT onto every share
+invoice, and `splitByItems()` applied a fixed discount once per
+group. Fixes:
+
+1. **Even splits allocate every component.** Each line total is
+   allocated across the parts (largest-remainder, integer paisa);
+   each part's subtotal is the sum of its line shares. Discount,
+   service charge and VAT are then allocated proportionally
+   (discount by subtotal share, service by discounted share, VAT
+   by taxable share; inclusive VAT by share total). Every invoice
+   reconciles independently — subtotal − discount + service +
+   VAT = total (VAT inside the total in inclusive mode) — line
+   discounts and line VATs sum to the invoice components, and all
+   shares sum exactly to the original bill.
+2. **Item splits apply the discount once.** The discount (fixed
+   or percentage) is computed on the whole bill and allocated
+   across groups by group subtotal; service and VAT follow the
+   same allocation. Duplicate, missing and empty groups are
+   rejected before anything is written.
+3. **Z-reports reconcile after splitting.** The Z-report sums
+   invoice components; with shares carrying their own components,
+   split bills now count the original subtotal, discounts, service
+   charges and VAT exactly once (regression-tested).
+4. **Concurrent issuance is safe.** Issuance now locks the
+   session/order and item rows inside the transaction and rechecks
+   already-invoiced status under the lock, so two simultaneous
+   requests cannot bill the same items twice. Verified by a
+   genuine two-process PostgreSQL race test
+   (`ConcurrentIssuanceTest`): one issuance succeeds, the other is
+   rejected, exactly one invoice exists.
+5. **Regression tests** (`SplitBillingTest`, 7 tests): even-split
+   component allocation, inclusive VAT, deterministic odd-paisa
+   rounding, fixed-discount-once item splits, group validation,
+   Z-report reconciliation, split receipts showing only their
+   share.
+6. **Evidence:** screenshots now execute a real split-by-items
+   flow — split assignment, payment of a split invoice, the split
+   receipt, and the Z-report after both split invoices are paid.
+
 ## Screenshots
 
 Captured by the CI Playwright job from the seeded application
@@ -252,6 +296,7 @@ overflow, so these show working interfaces only:
 - POS desktop, populated cart: https://github.com/immoazzem/dinevara/blob/screenshots/phase-1/docs/screenshots/pos-desktop.png
 - Modifier picker: https://github.com/immoazzem/dinevara/blob/screenshots/phase-1/docs/screenshots/pos-modifier-picker.png
 - Payment screen with issued invoice: https://github.com/immoazzem/dinevara/blob/screenshots/phase-1/docs/screenshots/pos-payment.png
+- Split invoice receipt: https://github.com/immoazzem/dinevara/blob/screenshots/phase-1/docs/screenshots/split-receipt.png
 - Split billing: https://github.com/immoazzem/dinevara/blob/screenshots/phase-1/docs/screenshots/pos-split-billing.png
 - Cash register management: https://github.com/immoazzem/dinevara/blob/screenshots/phase-1/docs/screenshots/cash-management.png
 - Cash reconciliation / Z-report: https://github.com/immoazzem/dinevara/blob/screenshots/phase-1/docs/screenshots/cash-zreport.png
