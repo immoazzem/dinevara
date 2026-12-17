@@ -1,6 +1,6 @@
 # Current State
 
-Updated: 2026-12-17 (Phase 1 billing corrective complete — corrected evidence submitted for MH final approval; Phase 2A not started after conditional acceptance)
+Updated: 2026-12-17 (Phase 1 officially accepted by MH; splitEvenly one-paisa balancing correction in PR; Phase 2A approved and in progress)
 
 ## Versions (verified)
 
