@@ -1,6 +1,7 @@
 <?php
 
 use App\Modules\Billing\Models\Invoice;
+use App\Modules\Cms\Http\PublicSiteController;
 use App\Modules\Floor\Models\Branch;
 use App\Modules\Identity\Livewire\Login;
 use App\Modules\Identity\Livewire\PinSwitch;
@@ -37,6 +38,13 @@ Route::get('/health', function (RedisHealthCheck $redis) {
 });
 
 Route::get('/login', Login::class)->name('login')->middleware('guest');
+
+// Public restaurant website (Phase 2A): Bengali-first, live POS menu.
+Route::prefix('r/{tenant}')->name('public.')->group(function () {
+    Route::get('/', [PublicSiteController::class, 'home'])->name('home');
+    Route::get('/menu', [PublicSiteController::class, 'menuPage'])->name('menu');
+    Route::get('/menu/{product}', [PublicSiteController::class, 'item'])->name('item');
+});
 
 Route::post('/logout', function (Request $request) {
     Auth::logout();
