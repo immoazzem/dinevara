@@ -33,7 +33,13 @@ class MediaService
             throw ValidationException::withMessages(['file' => 'Image must be at most 8 MB.']);
         }
 
-        $extension = strtolower($file->getClientOriginalExtension() ?: 'jpg');
+        // Extension comes from the validated (server-detected) image
+        // type, never from the client-supplied file name.
+        $extension = match ($file->getMimeType()) {
+            'image/png' => 'png',
+            'image/webp' => 'webp',
+            default => 'jpg',
+        };
         $path = 'media/'.$tenant->id.'/'.Str::uuid().'.'.$extension;
         Storage::disk('public')->put($path, file_get_contents($file->getRealPath()));
 
