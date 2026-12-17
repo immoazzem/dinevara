@@ -35,6 +35,10 @@ class MediaResource extends Resource
                 ->image()
                 ->acceptedFileTypes(['image/jpeg', 'image/png', 'image/webp'])
                 ->maxSize(8192)
+                // Keep the UploadedFile so MediaService can validate
+                // and store it through the tenant media pipeline
+                // instead of Filament storing a bare path.
+                ->storeFiles(false)
                 ->required()
                 ->visibleOn('create'),
             TextInput::make('alt_bn')->label('Alt text (বাংলা)')->maxLength(255),
