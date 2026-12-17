@@ -85,20 +85,30 @@ class BillingActions
             $branch = $session->branch()->firstOrFail();
             $totals = $this->computeTotals($items, $discountBp, $discountMinor);
 
-            // Allocate every line total across the parts (largest
-            // remainder, equal weights); each part's subtotal is the
-            // sum of its line shares, so lines and header reconcile.
+            // Balanced line allocation: part subtotal targets come
+            // from allocating the whole subtotal once (spread at most
+            // one paisa). Each line is then allocated against the
+            // parts' remaining target capacity, so remainder paisa
+            // from one line are compensated by the next instead of
+            // accumulating (e.g. 280+350 split 3 ways gives exactly
+            // 210.00 per guest, not 210.01/210.00/209.99).
+            $targets = array_map(
+                fn (Money $m) => $m->minor,
+                Money::of($totals['subtotal'])->allocate(array_fill(0, $parts, 1)),
+            );
+            $remaining = $targets;
             $lineShares = [];
             $partSubtotals = array_fill(0, $parts, 0);
             foreach ($items->values() as $i => $item) {
-                $shares = Money::of($item->line_total_minor)->allocate(array_fill(0, $parts, 1));
+                $shares = Money::of($item->line_total_minor)->allocate($remaining);
                 foreach ($shares as $p => $share) {
                     $lineShares[$i][$p] = $share->minor;
                     $partSubtotals[$p] += $share->minor;
+                    $remaining[$p] -= $share->minor;
                 }
             }
 
-            $partTotals = $this->allocateTotals($partSubtotals, $totals);
+            $partTotals = $this->balanceEvenShares($this->allocateTotals($partSubtotals, $totals), $totals['vat']);
 
             $invoices = [];
             foreach ($partTotals as $p => $partTotal) {
@@ -420,6 +430,60 @@ class BillingActions
         }
 
         return $result;
+    }
+
+    /**
+     * Guarantee that even-split payable shares differ by at most one
+     * paisa. Component allocations can each be off by a paisa in
+     * opposite directions, so shift single paisa between the largest
+     * and smallest shares (VAT first, then service, then discount in
+     * reverse) until the spread is at most one. Every shift preserves
+     * the component totals and per-invoice reconciliation.
+     *
+     * @param  array<int, array{subtotal: int, discount: int, service: int, vat: int, total: int}>  $shares
+     * @return array<int, array{subtotal: int, discount: int, service: int, vat: int, total: int}>
+     */
+    private function balanceEvenShares(array $shares, int $vatTotal): array
+    {
+        $inclusive = $this->settings->vatMode() === 'inclusive';
+
+        for ($guard = 0; $guard < 1000; $guard++) {
+            $totals = array_column($shares, 'total');
+            $max = array_search(max($totals), $totals, true);
+            $min = array_search(min($totals), $totals, true);
+            if ($max === $min || $totals[$max] - $totals[$min] <= 1) {
+                break;
+            }
+
+            if (! $inclusive && $shares[$max]['vat'] > 0) {
+                $shares[$max]['vat']--;
+                $shares[$min]['vat']++;
+            } elseif ($shares[$max]['service'] > 0) {
+                $shares[$max]['service']--;
+                $shares[$min]['service']++;
+            } elseif ($shares[$min]['discount'] > 0) {
+                $shares[$max]['discount']++;
+                $shares[$min]['discount']--;
+            } else {
+                break;
+            }
+
+            foreach ([$max, $min] as $i) {
+                $shares[$i]['total'] = $shares[$i]['subtotal'] - $shares[$i]['discount'] + $shares[$i]['service']
+                    + ($inclusive ? 0 : $shares[$i]['vat']);
+            }
+        }
+
+        if ($inclusive) {
+            // VAT sits inside the total; re-allocate it against the
+            // final balanced totals.
+            $vats = Money::of($vatTotal)->allocate(array_column($shares, 'total'));
+            foreach ($shares as $i => $share) {
+                $shares[$i]['vat'] = $vats[$i]->minor;
+            }
+        }
+
+        return $shares;
     }
 
     private function itemAlreadyInvoiced(OrderItem $item): bool
