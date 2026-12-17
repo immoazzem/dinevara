@@ -285,6 +285,18 @@ group. Fixes:
    flow — split assignment, payment of a split invoice, the split
    receipt, and the Z-report after both split invoices are paid.
 
+### Addendum — even-split one-paisa balancing (2026-12-17)
+
+MH's final review found that allocating each line independently
+accumulated remainder paisa across lines (280.00 + 350.00 split
+three ways produced 210.01 / 210.00 / 209.99). `splitEvenly()` now
+allocates lines against remaining per-part subtotal targets and
+balances final payable shares so they differ by at most one paisa,
+while component totals, per-invoice reconciliation and historical
+snapshots are preserved. Regression tests cover the reported
+example plus exclusive/inclusive VAT with discount and service
+charge.
+
 ## Screenshots
 
 Captured by the CI Playwright job from the seeded application
