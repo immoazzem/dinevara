@@ -45,7 +45,8 @@ test('invoice lines and receipt show modifier details with prices', function () 
     $invoice = app(BillingActions::class)->issueForOrder($order);
 
     $line = $invoice->lines->first();
-    expect($line->modifiers_snapshot)->toBe([
+    // toEqual: jsonb storage does not preserve key order.
+    expect($line->modifiers_snapshot)->toEqual([
         ['name_en' => 'Extra egg', 'name_bn' => 'অতিরিক্ত ডিম', 'price_delta_minor' => 3000],
     ])->and($invoice->subtotal_minor)->toBe(31000); // 28000 + 3000
 
