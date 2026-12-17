@@ -26,7 +26,7 @@ class ScreenshotSeeder extends Seeder
 {
     public function run(): void
     {
-        $this->call([FoundationSeeder::class, MenuSeeder::class, FloorSeeder::class]);
+        $this->call([FoundationSeeder::class, MenuSeeder::class, FloorSeeder::class, CmsDemoSeeder::class]);
 
         $tenant = Tenant::query()->where('slug', 'dhaka-darbar')->firstOrFail();
         $branch = Branch::query()->where('tenant_id', $tenant->id)->where('slug', 'main')->firstOrFail();
