@@ -18,6 +18,9 @@
   <div class="sub">Order #{{ $ticket->order_id }} · {{ $ticket->tableSession?->table?->name ?? 'Takeaway' }} · {{ $ticket->fired_at?->format('h:i A') }}</div>
   @foreach ($ticket->items as $item)
     <div class="item">{{ $item->qty }} × {{ $item->orderItem->name_snapshot_bn }}
+      @foreach ($item->orderItem->modifiers as $modifier)
+        <div class="note" style="font-weight:700;">+ {{ $modifier->displayName() }}</div>
+      @endforeach
       @if ($item->orderItem->note)<div class="note">{{ $item->orderItem->note }}</div>@endif
     </div>
   @endforeach

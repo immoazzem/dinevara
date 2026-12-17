@@ -24,6 +24,9 @@
   <table>
     @foreach ($invoice->lines as $line)
       <tr><td>{{ $line->qty }} × {{ $line->description_snapshot }}</td><td class="r">{{ \App\Support\Money::of($line->line_total_minor)->format() }}</td></tr>
+      @foreach ($line->modifiers_snapshot ?? [] as $modifier)
+        <tr><td style="padding-left:14px; color:#3a3a3c;">+ {{ $modifier['name_en'] }}</td><td class="r" style="color:#3a3a3c;">{{ \App\Support\Money::of($modifier['price_delta_minor'])->format() }}</td></tr>
+      @endforeach
     @endforeach
   </table>
   <table class="totals">

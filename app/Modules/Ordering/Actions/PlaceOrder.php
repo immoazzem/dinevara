@@ -103,6 +103,7 @@ class PlaceOrder
                             'tenant_id' => $branch->tenant_id,
                             'modifier_id' => $modifier->id,
                             'name_snapshot' => $modifier->name_en,
+                            'name_snapshot_bn' => $modifier->name_bn,
                             'price_delta_minor_snapshot' => $modifier->price_delta_minor,
                         ]);
                     }

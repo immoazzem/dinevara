@@ -442,6 +442,11 @@ class BillingActions
                 'tenant_id' => $invoice->tenant_id,
                 'order_item_id' => $item->id,
                 'description_snapshot' => $item->name_snapshot_en,
+                'modifiers_snapshot' => $item->modifiers->map(fn ($m) => [
+                    'name_en' => $m->name_snapshot,
+                    'name_bn' => $m->name_snapshot_bn,
+                    'price_delta_minor' => $m->price_delta_minor_snapshot,
+                ])->values()->all() ?: null,
                 'qty' => $item->qty,
                 'unit_price_minor' => $item->unit_price_minor_snapshot,
                 'line_total_minor' => $item->line_total_minor,

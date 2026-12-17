@@ -13,8 +13,14 @@ class InvoiceLine extends Model
 
     protected $fillable = [
         'tenant_id', 'invoice_id', 'order_item_id', 'description_snapshot',
-        'qty', 'unit_price_minor', 'line_total_minor', 'discount_minor', 'vat_minor',
+        'modifiers_snapshot', 'qty', 'unit_price_minor', 'line_total_minor',
+        'discount_minor', 'vat_minor',
     ];
+
+    protected function casts(): array
+    {
+        return ['modifiers_snapshot' => 'array'];
+    }
 
     /** @return BelongsTo<Invoice, $this> */
     public function invoice(): BelongsTo

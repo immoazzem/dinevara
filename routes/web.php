@@ -106,6 +106,6 @@ Route::middleware(['auth', 'tenant.resolve', 'tenant.member'])->group(function (
     Route::get('/print/kot/{ticket}', function (KitchenTicket $ticket, TenantContext $context) {
         abort_unless($ticket->tenant_id === $context->get()?->id, 404);
 
-        return view('print.kot', ['ticket' => $ticket->load('items.orderItem', 'tableSession.table')]);
+        return view('print.kot', ['ticket' => $ticket->load('items.orderItem.modifiers', 'tableSession.table')]);
     })->middleware('can:kitchen.view')->name('print.kot');
 });
