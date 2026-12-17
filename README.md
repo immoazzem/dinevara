@@ -29,9 +29,14 @@ docker compose up -d          # PostgreSQL + Redis
 cp .env.example .env
 composer install
 php artisan key:generate
-php artisan migrate --seed    # platform admin + 2 demo tenants
+php artisan migrate:fresh --seed   # complete demo: tenants, menu, tables, public website
 php artisan serve
 ```
+
+The demo seed builds Dhaka Darbar end to end — branches, bilingual
+menu with branch pricing, tables and the published public website
+(`/r/dhaka-darbar`). To re-seed only the website content:
+`php artisan db:seed --class=CmsDemoSeeder`.
 
 Demo logins (local only): `platform@dinevara.test`,
 `owner@dhaka-darbar.test`, `owner@chawkbazar-kitchen.test` — password `password`.
