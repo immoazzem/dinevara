@@ -1,5 +1,24 @@
 # Changelog
 
+## 2026-12-17 — Phase 2A corrective pass
+
+- Branch choice persists across the public website (session +
+  links/forms/toggles); Banani pricing/availability verified
+  through navigation.
+- CMS authorization: `cms.edit` ability (active owner/manager)
+  enforced by policies, publish/rollback actions and draft
+  preview; suspended/unauthorized/cross-tenant access denied.
+- Media upload fixed end to end: Filament passes a real
+  UploadedFile to MediaService; extensions derive from validated
+  mime types.
+- Allergen honesty: `allergens_verified` flag; unconfirmed items
+  say "ask staff" and are excluded from allergen filters.
+- `DatabaseSeeder` seeds the complete demo; public site respects
+  tenant `default_locale` with Bengali fallback.
+- Browser evidence for branch switching, CMS edit/preview/
+  publish/rollback and media upload; mobile performance measured
+  with CI budgets.
+
 ## 2026-12-17 — Phase 2A (Public website, CMS, bilingual menu)
 
 - Billing: even-split shares balanced within one paisa (line allocation
