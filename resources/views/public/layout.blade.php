@@ -49,13 +49,13 @@
 
 <header class="sticky top-0 z-40 border-b border-[var(--line)] bg-white/90 backdrop-blur">
     <div class="mx-auto flex max-w-6xl items-center justify-between gap-4 px-4 py-3 sm:px-6">
-        <a href="{{ route('public.home', ['tenant' => $tenant->slug]) }}" class="display text-xl font-semibold sm:text-2xl">{{ $siteName }}</a>
+        <a href="{{ route('public.home', ['tenant' => $tenant->slug, 'branch' => $branch->slug]) }}" class="display text-xl font-semibold sm:text-2xl">{{ $siteName }}</a>
         <nav aria-label="{{ $locale === 'en' ? 'Main' : 'প্রধান' }}" class="flex items-center gap-2 text-sm sm:gap-4 sm:text-base">
-            <a class="rounded-lg px-2 py-1 hover:bg-stone-100" href="{{ route('public.menu', ['tenant' => $tenant->slug]) }}">{{ $locale === 'en' ? 'Menu' : 'মেনু' }}</a>
-            <a class="rounded-lg px-2 py-1 hover:bg-stone-100" href="{{ route('public.home', ['tenant' => $tenant->slug]) }}#visit">{{ $locale === 'en' ? 'Visit us' : 'ঠিকানা' }}</a>
+            <a class="rounded-lg px-2 py-1 hover:bg-stone-100" href="{{ route('public.menu', ['tenant' => $tenant->slug, 'branch' => $branch->slug]) }}">{{ $locale === 'en' ? 'Menu' : 'মেনু' }}</a>
+            <a class="rounded-lg px-2 py-1 hover:bg-stone-100" href="{{ route('public.home', ['tenant' => $tenant->slug, 'branch' => $branch->slug]) }}#visit">{{ $locale === 'en' ? 'Visit us' : 'ঠিকানা' }}</a>
             <span class="ml-1 inline-flex overflow-hidden rounded-full border border-[var(--line)]" role="group" aria-label="Language / ভাষা">
-                <a href="?lang=bn" @if ($locale === 'bn') aria-current="true" @endif class="px-3 py-1 {{ $locale === 'bn' ? 'btn-primary' : 'bg-white' }}">বাংলা</a>
-                <a href="?lang=en" @if ($locale === 'en') aria-current="true" @endif class="px-3 py-1 {{ $locale === 'en' ? 'btn-primary' : 'bg-white' }}">EN</a>
+                <a href="{{ request()->fullUrlWithQuery(['lang' => 'bn']) }}" @if ($locale === 'bn') aria-current="true" @endif class="px-3 py-1 {{ $locale === 'bn' ? 'btn-primary' : 'bg-white' }}">বাংলা</a>
+                <a href="{{ request()->fullUrlWithQuery(['lang' => 'en']) }}" @if ($locale === 'en') aria-current="true" @endif class="px-3 py-1 {{ $locale === 'en' ? 'btn-primary' : 'bg-white' }}">EN</a>
             </span>
         </nav>
     </div>
@@ -78,7 +78,7 @@
 
 <div class="fixed inset-x-0 bottom-0 z-40 border-t border-[var(--line)] bg-white/95 p-3 backdrop-blur sm:hidden">
     <div class="flex gap-2">
-        <a href="{{ route('public.menu', ['tenant' => $tenant->slug]) }}" class="btn-primary flex-1 rounded-xl px-4 py-3 text-center font-semibold">{{ $locale === 'en' ? 'View menu' : 'মেনু দেখুন' }}</a>
+        <a href="{{ route('public.menu', ['tenant' => $tenant->slug, 'branch' => $branch->slug]) }}" class="btn-primary flex-1 rounded-xl px-4 py-3 text-center font-semibold">{{ $locale === 'en' ? 'View menu' : 'মেনু দেখুন' }}</a>
         @if (! empty($sections['visit']['phone'] ?? null))
             <a href="tel:{{ $sections['visit']['phone'] }}" class="flex-1 rounded-xl border border-[var(--line)] px-4 py-3 text-center font-semibold">{{ $locale === 'en' ? 'Call us' : 'কল করুন' }}</a>
         @endif
