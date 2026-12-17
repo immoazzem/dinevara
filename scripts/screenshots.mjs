@@ -294,7 +294,7 @@ await page.locator('tr', { hasText: 'hero' }).filter({ hasText: 'bn' }).locator(
 await page.waitForTimeout(1200);
 await page.getByLabel('Headline', { exact: true }).fill('পরীক্ষামূলক হেডলাইন');
 await shot(page, 'cms-edit-content');
-await page.getByRole('button', { name: /Save/ }).first().click();
+await page.locator('button[type="submit"]').first().click();
 await page.waitForTimeout(1500);
 await goto(page, '/r/dhaka-darbar?preview=1', 'cms draft preview');
 await requireVisible(page, page.getByText('পরীক্ষামূলক হেডলাইন').first(), 'draft headline in preview');
@@ -305,7 +305,7 @@ await page.locator('tr', { hasText: 'hero' }).filter({ hasText: 'bn' }).locator(
 await page.waitForTimeout(1200);
 await page.getByRole('button', { name: 'Publish' }).first().click();
 await page.waitForTimeout(800);
-await page.getByRole('button', { name: 'Publish' }).last().click();
+await page.locator('.fi-modal-window button[type="submit"], .fi-modal button[type="submit"]').last().click();
 await page.waitForTimeout(1500);
 await goto(page, '/r/dhaka-darbar', 'published home');
 await requireVisible(page, page.getByText('পরীক্ষামূলক হেডলাইন').first(), 'published headline live');
@@ -315,7 +315,7 @@ await page.locator('tr', { hasText: 'hero' }).filter({ hasText: 'bn' }).locator(
 await page.waitForTimeout(1200);
 await page.getByRole('button', { name: /Roll back to this/ }).last().click();
 await page.waitForTimeout(800);
-await page.getByRole('button', { name: /Roll back|Confirm/ }).last().click();
+await page.locator('.fi-modal-window button[type="submit"], .fi-modal button[type="submit"]').last().click();
 await page.waitForTimeout(1500);
 await goto(page, '/r/dhaka-darbar', 'rolled back home');
 await requireVisible(page, page.getByText('ঢাকার প্রিয় কাচ্চি').first(), 'rollback restored original headline');
@@ -324,7 +324,7 @@ await goto(page, '/admin/dhaka-darbar/media/create', 'cms media upload');
 await page.locator('input[type="file"]').first().setInputFiles('database/seeders/assets/kebab.jpg');
 await page.waitForTimeout(1500);
 await page.getByLabel(/Alt text \(English\)/).fill('Uploaded kebab evidence');
-await page.getByRole('button', { name: /Create/ }).first().click();
+await page.locator('button[type="submit"]').first().click();
 await page.waitForTimeout(2000);
 await requireVisible(page, page.getByText('Uploaded kebab evidence').first(), 'uploaded media listed');
 await shot(page, 'cms-media-uploaded');
