@@ -1,6 +1,6 @@
 # Current State
 
-Updated: 2026-12-17 (Phase 2A complete and submitted for MH approval — PRs #16–#20 merged, main CI green at 132 tests / 570 assertions; Phase 2B blocked pending approval)
+Updated: 2026-12-17 (Phase 2A corrective pass complete — PRs #22–#24 merged, main CI green at 140 tests / 635 assertions; revised audit resubmitted for MH approval; Phase 2B blocked)
 
 ## Versions (verified)
 
