@@ -19,7 +19,7 @@
         <h1 class="display max-w-3xl text-4xl font-semibold leading-tight sm:text-6xl">{{ $hero['headline'] ?? ($locale === 'en' ? 'Dhaka’s beloved kacchi, cooked slow.' : 'ঢাকার প্রিয় কাচ্চি, ধীরে রান্না করা।') }}</h1>
         <p class="mt-4 max-w-2xl text-lg text-white/90">{{ $hero['subheadline'] ?? ($locale === 'en' ? 'Authentic Bangladeshi recipes, fresh every day.' : 'খাঁটি বাংলাদেশি রেসিপি, প্রতিদিন তাজা।') }}</p>
         <div class="mt-8 flex flex-wrap gap-3">
-            <a href="{{ route('public.menu', ['tenant' => $tenant->slug]) }}" class="btn-primary rounded-full px-6 py-3 font-semibold">{{ $hero['cta_label'] ?? ($locale === 'en' ? 'See the menu' : 'মেনু দেখুন') }}</a>
+            <a href="{{ route('public.menu', ['tenant' => $tenant->slug, 'branch' => $branch->slug]) }}" class="btn-primary rounded-full px-6 py-3 font-semibold">{{ $hero['cta_label'] ?? ($locale === 'en' ? 'See the menu' : 'মেনু দেখুন') }}</a>
             <a href="#visit" class="rounded-full bg-white/15 px-6 py-3 font-semibold backdrop-blur hover:bg-white/25">{{ $locale === 'en' ? 'Find us' : 'ঠিকানা দেখুন' }}</a>
         </div>
     </div>
@@ -64,14 +64,14 @@
     <div class="mx-auto max-w-6xl px-4 py-14 sm:px-6">
         <div class="flex flex-wrap items-end justify-between gap-3">
             <h2 id="menu-preview-heading" class="display text-3xl font-semibold">{{ $locale === 'en' ? 'From the menu' : 'মেনু থেকে' }}</h2>
-            <a href="{{ route('public.menu', ['tenant' => $tenant->slug]) }}" class="font-semibold text-[var(--accent)] underline-offset-4 hover:underline">{{ $locale === 'en' ? 'Full menu →' : 'পুরো মেনু →' }}</a>
+            <a href="{{ route('public.menu', ['tenant' => $tenant->slug, 'branch' => $branch->slug]) }}" class="font-semibold text-[var(--accent)] underline-offset-4 hover:underline">{{ $locale === 'en' ? 'Full menu →' : 'পুরো মেনু →' }}</a>
         </div>
         @foreach ($menuPreview as $category)
             <h3 class="mt-8 text-sm font-semibold uppercase tracking-wider text-[var(--muted)]">{{ $locale === 'en' ? $category->name_en : $category->name_bn }}</h3>
             <ul class="mt-3 divide-y divide-[var(--line)]">
                 @foreach ($category->products->take(4) as $product)
                     <li class="flex items-baseline justify-between gap-4 py-3">
-                        <a href="{{ route('public.item', ['tenant' => $tenant->slug, 'product' => $product->id]) }}" class="font-medium hover:underline">
+                        <a href="{{ route('public.item', ['tenant' => $tenant->slug, 'product' => $product->id, 'branch' => $branch->slug]) }}" class="font-medium hover:underline">
                             {{ $locale === 'en' ? $product->name_en : $product->name_bn }}
                             @unless ($product->public_available)
                                 <span class="ml-2 rounded-full bg-amber-100 px-2 py-0.5 text-xs font-semibold text-amber-900">{{ $locale === 'en' ? 'Unavailable today' : 'আজ নেই' }}</span>
