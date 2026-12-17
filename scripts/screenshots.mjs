@@ -265,6 +265,94 @@ for (const width of [360, 390, 412, 768]) {
   await ctx.close();
 }
 
+// Corrective evidence: branch switching keeps Banani prices and
+// availability through item navigation and the language toggle.
+{
+  const bctx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  const bp = await bctx.newPage();
+  await goto(bp, '/r/dhaka-darbar/menu', 'branch switch menu');
+  await bp.getByRole('link', { name: 'Banani Branch' }).click();
+  await bp.waitForTimeout(800);
+  await requireVisible(bp, bp.getByText(/৳480\.00/).first(), 'banani kacchi price');
+  await requireVisible(bp, bp.getByText('আজ নেই').first(), 'banani firni 86');
+  await shot(bp, 'public-menu-banani');
+  await bp.getByRole('link', { name: /মাটন কাচ্চি বিরিয়ানি/ }).first().click();
+  await bp.waitForTimeout(800);
+  await requireVisible(bp, bp.getByText(/৳480\.00/).first(), 'banani item price');
+  await shot(bp, 'public-item-banani');
+  await bp.getByRole('link', { name: 'EN' }).click();
+  await bp.waitForTimeout(800);
+  await requireVisible(bp, bp.getByText('Mutton Kacchi Biryani').first(), 'english item after toggle');
+  await requireVisible(bp, bp.getByText(/৳480\.00/).first(), 'banani price survives language toggle');
+  await bctx.close();
+}
+
+// Corrective evidence: CMS edit → preview → publish → rollback, and
+// media upload through the Filament interface.
+await goto(page, '/admin/dhaka-darbar/site-contents', 'cms edit list');
+await page.locator('tr', { hasText: 'hero' }).filter({ hasText: 'bn' }).locator('a[href$="/edit"]').first().click();
+await page.waitForTimeout(1200);
+await page.getByLabel('Headline', { exact: false }).fill('পরীক্ষামূলক হেডলাইন');
+await shot(page, 'cms-edit-content');
+await page.getByRole('button', { name: /Save/ }).first().click();
+await page.waitForTimeout(1500);
+await goto(page, '/r/dhaka-darbar?preview=1', 'cms draft preview');
+await requireVisible(page, page.getByText('পরীক্ষামূলক হেডলাইন').first(), 'draft headline in preview');
+await requireVisible(page, page.getByText(/প্রিভিউ/).first(), 'preview banner');
+await shot(page, 'cms-preview');
+await goto(page, '/admin/dhaka-darbar/site-contents', 'cms publish list');
+await page.locator('tr', { hasText: 'hero' }).filter({ hasText: 'bn' }).locator('a[href$="/edit"]').first().click();
+await page.waitForTimeout(1200);
+await page.getByRole('button', { name: 'Publish' }).first().click();
+await page.waitForTimeout(800);
+await page.getByRole('button', { name: 'Publish' }).last().click();
+await page.waitForTimeout(1500);
+await goto(page, '/r/dhaka-darbar', 'published home');
+await requireVisible(page, page.getByText('পরীক্ষামূলক হেডলাইন').first(), 'published headline live');
+await shot(page, 'public-home-published');
+await goto(page, '/admin/dhaka-darbar/site-contents', 'cms rollback list');
+await page.locator('tr', { hasText: 'hero' }).filter({ hasText: 'bn' }).locator('a[href$="/edit"]').first().click();
+await page.waitForTimeout(1200);
+await page.getByRole('button', { name: /Roll back to this/ }).last().click();
+await page.waitForTimeout(800);
+await page.getByRole('button', { name: /Roll back|Confirm/ }).last().click();
+await page.waitForTimeout(1500);
+await goto(page, '/r/dhaka-darbar', 'rolled back home');
+await requireVisible(page, page.getByText('ঢাকার প্রিয় কাচ্চি').first(), 'rollback restored original headline');
+
+await goto(page, '/admin/dhaka-darbar/media/create', 'cms media upload');
+await page.locator('input[type="file"]').first().setInputFiles('database/seeders/assets/kebab.jpg');
+await page.waitForTimeout(1500);
+await page.getByLabel(/Alt text \(English\)/).fill('Uploaded kebab evidence');
+await page.getByRole('button', { name: /Create/ }).first().click();
+await page.waitForTimeout(2000);
+await requireVisible(page, page.getByText('Uploaded kebab evidence').first(), 'uploaded media listed');
+await shot(page, 'cms-media-uploaded');
+
+// Mobile performance budget: measured navigation timing and
+// transferred bytes, not just overflow.
+{
+  const pctx = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const pp = await pctx.newPage();
+  for (const [path, label] of [['/r/dhaka-darbar', 'mobile home'], ['/r/dhaka-darbar/menu', 'mobile menu']]) {
+    await pp.goto(`${base}${path}`, { waitUntil: 'load' });
+    const perf = await pp.evaluate(() => {
+      const nav = performance.getEntriesByType('navigation')[0];
+      const resources = performance.getEntriesByType('resource');
+      return {
+        domContentLoaded: Math.round(nav.domContentLoadedEventEnd),
+        load: Math.round(nav.loadEventEnd),
+        bytes: resources.reduce((sum, r) => sum + (r.transferSize || 0), 0),
+        requests: resources.length,
+      };
+    });
+    console.log(`PERF ${label}: domContentLoaded=${perf.domContentLoaded}ms load=${perf.load}ms bytes=${perf.bytes} requests=${perf.requests}`);
+    if (perf.load > 5000) fail(`${label}: load ${perf.load}ms exceeds 5000ms budget`);
+    if (perf.bytes > 2_000_000) fail(`${label}: transferred ${perf.bytes} bytes exceeds 2MB budget`);
+  }
+  await pctx.close();
+}
+
 await browser.close();
 
 if (failures.length > 0) {
