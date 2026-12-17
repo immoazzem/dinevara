@@ -220,6 +220,51 @@ for (const width of [360, 390, 412, 768]) {
   await ctx.close();
 }
 
+// Public website (Phase 2A): Bengali-first home, live menu, item page.
+await goto(page, '/r/dhaka-darbar', 'public home');
+await requireVisible(page, page.getByText('ঢাকার প্রিয় কাচ্চি').first(), 'public hero headline');
+await requireVisible(page, page.locator('img').first(), 'public hero image');
+await assertNoOverflow(page, 'public home desktop 1440');
+await shot(page, 'public-home-desktop');
+await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
+await page.waitForTimeout(600);
+await shot(page, 'public-home-visit');
+await goto(page, '/r/dhaka-darbar/menu', 'public menu');
+await requireVisible(page, page.getByText('মাটন কাচ্চি বিরিয়ানি').first(), 'public menu item');
+await requireVisible(page, page.getByText(/৳450\.00/).first(), 'public menu price');
+await assertNoOverflow(page, 'public menu desktop 1440');
+await shot(page, 'public-menu-desktop');
+await goto(page, '/r/dhaka-darbar/menu?lang=en', 'public menu english');
+await requireVisible(page, page.getByText('Mutton Kacchi Biryani').first(), 'public menu english item');
+await shot(page, 'public-menu-english');
+await page.getByRole('link', { name: /Mutton Kacchi Biryani/ }).first().click();
+await page.waitForTimeout(800);
+await requireVisible(page, page.getByText(/Extra egg/).first(), 'public item modifier');
+await shot(page, 'public-item');
+
+// CMS admin (Phase 2A).
+await goto(page, '/admin/dhaka-darbar/site-contents', 'cms site contents');
+await requireVisible(page, page.getByText('hero').first(), 'cms sections list');
+await shot(page, 'cms-site-contents');
+await goto(page, '/admin/dhaka-darbar/media', 'cms media library');
+await requireVisible(page, page.locator('img').first(), 'cms media image');
+await shot(page, 'cms-media-library');
+
+// Public website on mobile widths.
+for (const width of [360, 390, 412, 768]) {
+  const ctx = await browser.newContext({ viewport: { width, height: 844 } });
+  const p = await ctx.newPage();
+  await goto(p, '/r/dhaka-darbar', `public home ${width}`);
+  await requireVisible(p, p.getByText('ঢাকার প্রিয় কাচ্চি').first(), `public home ${width}`);
+  await assertNoOverflow(p, `public home ${width}`);
+  if (width === 390) await shot(p, 'public-home-mobile');
+  await goto(p, '/r/dhaka-darbar/menu', `public menu ${width}`);
+  await requireVisible(p, p.getByText('মাটন কাচ্চি বিরিয়ানি').first(), `public menu ${width}`);
+  await assertNoOverflow(p, `public menu ${width}`);
+  if (width === 390) await shot(p, 'public-menu-mobile');
+  await ctx.close();
+}
+
 await browser.close();
 
 if (failures.length > 0) {
