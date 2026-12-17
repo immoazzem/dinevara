@@ -13,14 +13,15 @@ Pull requests:
 - PR #6 (P1-08 audit): https://github.com/immoazzem/dinevara/pull/6 — merged `210fb9d`
 - PR #7 (corrective pass 1): https://github.com/immoazzem/dinevara/pull/7 — merged `fd4109d`
 - PR #8 (revised audit): https://github.com/immoazzem/dinevara/pull/8 — merged `0b34d42`
-- Visual corrective pass: [PR #9](https://github.com/immoazzem/dinevara/pull/9) — merged `156c983`; [PR #10](https://github.com/immoazzem/dinevara/pull/10) (evidence fixes) — merged `9984f04`
+- Visual corrective pass: [PR #9](https://github.com/immoazzem/dinevara/pull/9) — merged `156c983`; [PR #10](https://github.com/immoazzem/dinevara/pull/10) (evidence fixes) — merged `9984f04`; [PR #11](https://github.com/immoazzem/dinevara/pull/11) (corrected audit) — merged `c84b665`
+- Modifier display corrective: [PR #12](https://github.com/immoazzem/dinevara/pull/12) — merged `fb72761`
 CI evidence (main branch, all green):
 - After PR #2: run #61 https://github.com/immoazzem/dinevara/actions/runs/49845315993
 - After PR #3: run #81 https://github.com/immoazzem/dinevara/actions/runs/49858478604
 - After PR #4: run #83 https://github.com/immoazzem/dinevara/actions/runs/49861721768
 - After PR #5: run #87 https://github.com/immoazzem/dinevara/actions/runs/49871569584
-- Latest successful CI run (visual corrective pass, main): run #115 https://github.com/immoazzem/dinevara/actions/runs/49929946341 (PHP 8.5, PHP 8.6, Redis resilience, backup drill, Playwright screenshots — all green)
-Test totals at this submission: 102 tests (373 assertions) across the PHP 8.5/8.6 matrix, including the genuine concurrent PostgreSQL payment tests and the Filament menu-admin regression tests. (Earlier figures of 85 tests / 297 assertions described the original PR #2–#6 delivery and are superseded.)
+- Latest successful CI run (modifier display corrective, main): run #120 https://github.com/immoazzem/dinevara/actions/runs/49941282034 (PHP 8.5, PHP 8.6, Redis resilience, backup drill, Playwright screenshots — all green)
+Test totals at this submission: 106 tests (387 assertions) across the PHP 8.5/8.6 matrix, including the genuine concurrent PostgreSQL payment tests and the Filament menu-admin regression tests. (Earlier figures of 85 tests / 297 assertions described the original PR #2–#6 delivery and are superseded.)
 
 ## Verification corrections (pre-Phase-1)
 
@@ -212,6 +213,33 @@ Remaining limitations (unchanged from the corrective pass):
   mobile; other viewports are overflow-asserted but not pictured.
 - Print views are verified as rendered HTML (80mm layout), not on
   physical thermal hardware.
+
+## Modifier display corrective (2026-12-17, final pre-approval issue)
+
+MH's review found that a paid modifier (Extra egg, ৳30, on Mutton
+Kacchi Biryani) was charged on the invoice but invisible to the
+kitchen — a customer could pay for an extra the kitchen never
+prepares. Fixes:
+
+1. **KDS and printed KOT** now show each selected modifier under
+   its item (Bengali snapshot name, highlighted), alongside the
+   preparation note.
+2. **Invoices and receipts** show modifier details: invoice lines
+   carry a `modifiers_snapshot` (name EN/BN + price delta) written
+   at issuance; the POS invoice panel and the printed receipt list
+   each modifier with its price.
+3. **Snapshot preservation:** order modifiers now snapshot the
+   Bengali name too (`name_snapshot_bn`); invoice modifier
+   snapshots are frozen at issuance, so later menu renames or price
+   changes never rewrite kitchen tickets, invoices or receipts.
+   Migration `2026_12_17_000012` is additive only.
+4. **Regression tests** (`ModifierDisplayTest`, 4 tests): KDS shows
+   modifiers + note; KOT shows modifiers + note; invoice line
+   snapshot + receipt show modifier and price; snapshots survive a
+   menu rename and price change.
+5. **Screenshots regenerated and visually verified:** the seeded
+   paid receipt now carries Extra egg; the Playwright job asserts
+   the modifier text on the KDS, KOT and receipt captures.
 
 ## Screenshots
 
