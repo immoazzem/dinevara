@@ -292,7 +292,7 @@ for (const width of [360, 390, 412, 768]) {
 await goto(page, '/admin/dhaka-darbar/site-contents', 'cms edit list');
 await page.locator('tr', { hasText: 'hero' }).filter({ hasText: 'bn' }).locator('a[href$="/edit"]').first().click();
 await page.waitForTimeout(1200);
-await page.getByLabel('Headline', { exact: false }).fill('পরীক্ষামূলক হেডলাইন');
+await page.getByLabel('Headline', { exact: true }).fill('পরীক্ষামূলক হেডলাইন');
 await shot(page, 'cms-edit-content');
 await page.getByRole('button', { name: /Save/ }).first().click();
 await page.waitForTimeout(1500);
