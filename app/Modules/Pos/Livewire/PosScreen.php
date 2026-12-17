@@ -272,12 +272,23 @@ class PosScreen extends Component
         $this->message = 'Split into '.count($invoices).' invoices. Pay each below.';
     }
 
+    /** Session items not yet on a non-voided invoice. */
+    private function billableItems(TableSession $session)
+    {
+        return OrderItem::query()
+            ->whereHas('order', fn ($q) => $q->where('table_session_id', $session->id)->where('order_status', '!=', 'cancelled'))
+            ->where('fulfilment_status', '!=', 'voided')
+            ->whereDoesntHave('invoiceLines', fn ($q) => $q->whereHas('invoice', fn ($q2) => $q2->where('status', '!=', 'voided')))
+            ->orderBy('id')
+            ->get();
+    }
+
     public function splitByItems(): void
     {
         $session = TableSession::query()->findOrFail($this->sessionId);
         $groups = [1 => [], 2 => []];
-        foreach ($this->itemGuests as $itemId => $guest) {
-            $groups[(int) $guest][] = (int) $itemId;
+        foreach ($this->billableItems($session) as $item) {
+            $groups[(int) ($this->itemGuests[$item->id] ?? 1)][] = $item->id;
         }
         if ($groups[1] === [] || $groups[2] === []) {
             $this->message = 'Assign items to both guests before splitting.';
