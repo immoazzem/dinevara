@@ -6,6 +6,7 @@ use App\Modules\Cms\Models\Media;
 use App\Modules\Cms\SiteContentService;
 use App\Modules\Floor\Models\Branch;
 use App\Modules\Identity\Models\TenantMembership;
+use App\Modules\Identity\RolePermissions;
 use App\Modules\Menu\Models\Category;
 use App\Modules\Menu\Models\Product;
 use App\Modules\Platform\Models\Tenant;
@@ -87,17 +88,23 @@ class PublicSiteController
         ]);
     }
 
-    /** Draft preview is only for signed-in members of this tenant. */
+    /**
+     * Draft preview is only for active members who may edit the
+     * website (owner/manager per the role matrix). Suspended or
+     * unauthorized members see the published site like any guest.
+     */
     private function isPreview(Request $request, Tenant $tenant): bool
     {
         if (! $request->boolean('preview') || $request->user() === null) {
             return false;
         }
 
-        return TenantMembership::query()
+        $membership = TenantMembership::query()
             ->where('tenant_id', $tenant->id)
             ->where('user_id', $request->user()->id)
-            ->exists();
+            ->first();
+
+        return RolePermissions::allows($membership, 'cms.edit');
     }
 
     /** @return array{0: string, 1: Branch} */
@@ -105,21 +112,31 @@ class PublicSiteController
     {
         app(TenantContext::class)->set($tenant);
 
+        // Language: explicit toggle wins, then the visitor's saved
+        // choice for this restaurant, then the tenant's configured
+        // default language, with Bengali as the final fallback.
+        $localeKey = 'public_locale:'.$tenant->id;
         $locale = $request->query('lang');
         if (in_array($locale, SiteContentService::LOCALES, true)) {
-            $request->session()->put('public_locale', $locale);
+            $request->session()->put($localeKey, $locale);
         }
-        $locale = $request->session()->get('public_locale', 'bn');
+        $locale = $request->session()->get($localeKey, $tenant->default_locale);
         if (! in_array($locale, SiteContentService::LOCALES, true)) {
             $locale = 'bn';
         }
 
+        // Branch: an explicit choice is remembered for this
+        // restaurant so prices and availability stay consistent
+        // across navigation, filters and language switches.
+        $branchKey = 'public_branch:'.$tenant->id;
+        $branchSlug = $request->query('branch') ?: $request->session()->get($branchKey);
         $branch = Branch::query()
             ->where('tenant_id', $tenant->id)
             ->where('is_active', true)
-            ->when($request->query('branch'), fn ($q, $slug) => $q->where('slug', $slug))
+            ->when($branchSlug, fn ($q, $slug) => $q->where('slug', $slug))
             ->orderBy('id')
             ->firstOrFail();
+        $request->session()->put($branchKey, $branch->slug);
 
         return [$locale, $branch];
     }
@@ -165,8 +182,13 @@ class PublicSiteController
                         if ($dietary !== '' && ! in_array($dietary, $p->dietary_tags ?? [], true)) {
                             return false;
                         }
-                        if ($avoid !== '' && in_array($avoid, $p->allergens ?? [], true)) {
-                            return false;
+                        if ($avoid !== '') {
+                            // Conservative: items without confirmed
+                            // allergen data are excluded, never
+                            // treated as allergen-free.
+                            if (! $p->allergens_verified || in_array($avoid, $p->allergens ?? [], true)) {
+                                return false;
+                            }
                         }
                         if ($spice !== null && $spice !== '' && $p->spice_level > (int) $spice) {
                             return false;

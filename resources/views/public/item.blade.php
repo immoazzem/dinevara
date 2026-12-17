@@ -4,7 +4,7 @@
 
 @section('content')
 <section class="mx-auto max-w-3xl px-4 py-10 sm:px-6">
-    <a href="{{ route('public.menu', ['tenant' => $tenant->slug]) }}" class="font-semibold text-[var(--accent)] underline-offset-4 hover:underline">← {{ $locale === 'en' ? 'Back to menu' : 'মেনুতে ফিরুন' }}</a>
+    <a href="{{ route('public.menu', ['tenant' => $tenant->slug, 'branch' => $branch->slug]) }}" class="font-semibold text-[var(--accent)] underline-offset-4 hover:underline">← {{ $locale === 'en' ? 'Back to menu' : 'মেনুতে ফিরুন' }}</a>
 
     <h1 class="display mt-4 text-4xl font-semibold">{{ $locale === 'en' ? $product->name_en : $product->name_bn }}</h1>
     <p class="mt-2 text-[var(--muted)]">{{ $locale === 'en' ? $product->name_bn : $product->name_en }} · {{ $locale === 'en' ? $product->category->name_en : $product->category->name_bn }}</p>
@@ -28,7 +28,15 @@
         </div>
         <div>
             <dt class="text-sm font-semibold text-[var(--muted)]">{{ $locale === 'en' ? 'Allergens' : 'অ্যালার্জেন' }}</dt>
-            <dd class="mt-1">{{ implode(', ', $product->allergens ?? []) ?: '—' }}</dd>
+            <dd class="mt-1">
+                @if (! $product->allergens_verified)
+                    <span class="font-medium text-amber-900">{{ $locale === 'en' ? 'Not confirmed — please ask our staff before ordering.' : 'নিশ্চিত নয় — অর্ডারের আগে কর্মীদের জিজ্ঞাসা করুন।' }}</span>
+                @elseif (! empty($product->allergens))
+                    {{ implode(', ', $product->allergens) }}
+                @else
+                    {{ $locale === 'en' ? 'No listed allergens' : 'তালিকাভুক্ত অ্যালার্জেন নেই' }}
+                @endif
+            </dd>
         </div>
         @if ($product->prep_minutes)
             <div>

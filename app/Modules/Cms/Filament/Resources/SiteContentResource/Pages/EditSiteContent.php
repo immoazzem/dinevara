@@ -86,6 +86,7 @@ class EditSiteContent extends EditRecord
                 ->url(fn () => route('public.home', ['tenant' => $this->tenant()->slug]).'?preview=1&lang='.$this->siteContent()->locale)
                 ->openUrlInNewTab(),
             Action::make('publish')
+                ->authorize('update', $this->siteContent())
                 ->label('Publish')
                 ->icon('heroicon-o-arrow-up-circle')
                 ->color('success')
@@ -97,6 +98,7 @@ class EditSiteContent extends EditRecord
                     $this->refreshFormData(['is_published', 'version', 'published_at']);
                 }),
             Action::make('unpublish')
+                ->authorize('update', $this->siteContent())
                 ->label('Unpublish')
                 ->icon('heroicon-o-eye-slash')
                 ->color('gray')

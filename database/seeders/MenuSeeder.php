@@ -57,6 +57,26 @@ class MenuSeeder extends Seeder
             ['drinks', 'Firni', 'ফিরনি', 110, 'bar', 0],
         ];
 
+        // Allergen data checked against the demo recipes. Borhani is
+        // deliberately left unverified so the public menu demonstrates
+        // the "not confirmed — ask staff" state.
+        $allergenMap = [
+            'Chicken Biryani' => ['egg'],
+            'Beef Biryani' => [],
+            'Mutton Kacchi Biryani' => ['egg', 'milk'],
+            'Vegetable Pulao' => [],
+            'Chicken Tikka Kebab' => ['milk'],
+            'Beef Seekh Kebab' => [],
+            'Grilled Chicken (Half)' => [],
+            'Beef Bhuna' => [],
+            'Chicken Roast' => ['egg'],
+            'Dal Fry' => [],
+            'Butter Naan' => ['gluten', 'milk'],
+            'Garlic Naan' => ['gluten', 'milk'],
+            'Sweet Lassi' => ['milk'],
+            'Firni' => ['milk', 'nuts'],
+        ];
+
         $created = [];
         foreach ($products as $i => [$cat, $en, $bn, $taka, $station, $spice]) {
             $created[$en] = Product::firstOrCreate(
@@ -70,6 +90,8 @@ class MenuSeeder extends Seeder
                     'prep_minutes' => 12,
                     'station' => $station,
                     'spice_level' => $spice,
+                    'allergens' => $allergenMap[$en] ?? null,
+                    'allergens_verified' => array_key_exists($en, $allergenMap),
                     'is_available' => true,
                     'sort_order' => $i,
                 ],

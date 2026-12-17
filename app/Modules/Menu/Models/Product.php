@@ -26,7 +26,7 @@ class Product extends Model
     protected $fillable = [
         'tenant_id', 'category_id', 'name_en', 'name_bn', 'description_en', 'description_bn',
         'price_minor', 'cost_price_minor', 'prep_minutes', 'station', 'spice_level',
-        'dietary_tags', 'allergens', 'is_available', 'paused_until', 'sort_order',
+        'dietary_tags', 'allergens', 'allergens_verified', 'is_available', 'paused_until', 'sort_order',
     ];
 
     protected function casts(): array
@@ -36,6 +36,7 @@ class Product extends Model
             'cost_price_minor' => 'integer',
             'dietary_tags' => 'array',
             'allergens' => 'array',
+            'allergens_verified' => 'boolean',
             'is_available' => 'boolean',
             'paused_until' => 'datetime',
         ];

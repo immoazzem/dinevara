@@ -10,6 +10,7 @@ use Filament\Notifications\Notification;
 use Filament\Resources\RelationManagers\RelationManager;
 use Filament\Tables\Columns\TextColumn;
 use Filament\Tables\Table;
+use Illuminate\Support\Facades\Gate;
 
 class RevisionsRelationManager extends RelationManager
 {
@@ -27,6 +28,7 @@ class RevisionsRelationManager extends RelationManager
             ])
             ->recordActions([
                 Action::make('rollback')
+                    ->authorize(fn (SiteContentRevision $record) => Gate::allows('update', $record->siteContent))
                     ->label('Roll back to this')
                     ->icon('heroicon-o-arrow-uturn-left')
                     ->requiresConfirmation()

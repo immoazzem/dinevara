@@ -26,6 +26,7 @@ class RolePermissions
         'billing.charge' => ['owner', 'manager', 'cashier'],
         'kitchen.view' => ['owner', 'manager', 'kitchen'],
         'reports.view' => ['owner', 'manager', 'accountant'],
+        'cms.edit' => ['owner', 'manager'],
     ];
 
     public static function allows(?TenantMembership $membership, string $ability): bool
