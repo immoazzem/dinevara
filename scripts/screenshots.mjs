@@ -118,22 +118,42 @@ await page.evaluate(() => window.scrollTo(0, 0));
 await assertNoOverflow(page, 'pos desktop 1440');
 await shot(page, 'pos-desktop');
 
-// Payment screen: issue the invoice for T3's session.
-await page.getByRole('button', { name: 'Issue invoice' }).click();
-await requireVisible(page, '[data-testid="payment-panel"]', 'payment panel');
-await page.locator('[data-testid="payment-panel"]').scrollIntoViewIfNeeded();
-await page.locator('input[placeholder="Tendered amount"]').fill('1200');
-await shot(page, 'pos-payment');
-
-// Split billing controls.
+// Split billing: assign items to two guests and execute the split,
+// producing two reconciling invoices.
 await requireVisible(page, '[data-testid="split-by-items"]', 'split by items');
-// Assign the second item to Guest 2 so the capture shows a real split.
 await page.locator('[data-testid="split-by-items"] button', { hasText: 'Guest 2' }).last().click();
 await page.waitForTimeout(500);
 await page.locator('[data-testid="split-by-items"]').scrollIntoViewIfNeeded();
 await shot(page, 'pos-split-billing');
+await page.getByRole('button', { name: 'Split by items', exact: true }).click();
+await page.waitForTimeout(1000);
+await requireVisible(page, page.getByText(/into 2 invoices/i).first(), 'split executed');
 
-// Cash register management + Z-report.
+// Payment screen: the first split invoice is selected automatically.
+await requireVisible(page, '[data-testid="payment-panel"]', 'payment panel');
+await page.locator('[data-testid="payment-panel"]').scrollIntoViewIfNeeded();
+await page.locator('input[placeholder="Tendered amount"]').fill('1200');
+await shot(page, 'pos-payment');
+await page.getByRole('button', { name: 'Take payment' }).click();
+await page.waitForTimeout(1000);
+
+// Split receipt: print view of the paid split invoice (share components only).
+const splitReceiptHref = await page.locator('a', { hasText: 'Print receipt' }).first().getAttribute('href');
+await goto(page, splitReceiptHref, 'split receipt');
+await requireVisible(page, page.getByText(/invoice/i).first(), 'split receipt');
+await shot(page, 'split-receipt');
+await goto(page, '/staff/pos-screen', 'pos after split receipt');
+await page.getByRole('button', { name: /T3/ }).first().click();
+await page.waitForTimeout(800);
+
+// Pay the second split invoice so the Z-report reflects the full split bill.
+await page.getByRole('button', { name: 'Open & pay' }).first().click();
+await requireVisible(page, '[data-testid="payment-panel"]', 'second split payment');
+await page.locator('input[placeholder="Tendered amount"]').fill('1200');
+await page.getByRole('button', { name: 'Take payment' }).click();
+await page.waitForTimeout(1000);
+
+// Cash register management + Z-report (now includes both split invoices).
 await page.getByRole('button', { name: 'Cash register' }).click();
 await requireVisible(page, '[data-testid="cash-register"]', 'cash register');
 await page.locator('[data-testid="cash-register"]').scrollIntoViewIfNeeded();
@@ -141,7 +161,7 @@ await shot(page, 'cash-management');
 // Reconcile: count the drawer and close, so the Z-report capture
 // shows the post-close state (variance + closed session), distinct
 // from the management capture above.
-await page.locator('input[wire\\:model="countedCash"]').fill('1500');
+await page.locator('input[wire\\:model="countedCash"]').fill('2500');
 await page.getByRole('button', { name: 'Close & reconcile' }).click();
 await page.waitForTimeout(1000);
 await requireVisible(page, page.getByText(/variance/i).first(), 'reconciliation variance');
