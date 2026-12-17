@@ -38,24 +38,29 @@ class BillingActions
      */
     public function issueForSession(TableSession $session, ?int $discountBp = null, ?int $discountMinor = null, ?string $customerLabel = null): Invoice
     {
-        $items = $this->billableItemsForSession($session);
-        if ($items->isEmpty()) {
-            throw ValidationException::withMessages(['session' => 'No billable items on this session.']);
-        }
+        return DB::transaction(function () use ($session, $discountBp, $discountMinor, $customerLabel) {
+            $items = $this->lockedBillableItemsForSession($session);
+            if ($items->isEmpty()) {
+                throw ValidationException::withMessages(['session' => 'No billable items on this session.']);
+            }
 
-        return $this->issueInvoice($session->branch()->firstOrFail(), $items, $discountBp, $discountMinor, $session, null, $customerLabel);
+            return $this->issueInvoice($session->branch()->firstOrFail(), $items, $discountBp, $discountMinor, $session, null, $customerLabel);
+        });
     }
 
     /** Issue an invoice for a single order (takeaway / counter sale). */
     public function issueForOrder(Order $order, ?int $discountBp = null, ?int $discountMinor = null, ?string $customerLabel = null): Invoice
     {
-        $items = $order->items()->whereNull('voided_at')->get()
-            ->reject(fn (OrderItem $i) => $this->itemAlreadyInvoiced($i));
-        if ($items->isEmpty()) {
-            throw ValidationException::withMessages(['order' => 'No billable items on this order.']);
-        }
+        return DB::transaction(function () use ($order, $discountBp, $discountMinor, $customerLabel) {
+            Order::query()->lockForUpdate()->findOrFail($order->id);
+            $items = $order->items()->whereNull('voided_at')->lockForUpdate()->get()
+                ->reject(fn (OrderItem $i) => $this->itemAlreadyInvoiced($i));
+            if ($items->isEmpty()) {
+                throw ValidationException::withMessages(['order' => 'No billable items on this order.']);
+            }
 
-        return $this->issueInvoice($order->branch()->firstOrFail(), $items, $discountBp, $discountMinor, $order->tableSession()->first(), $order, $customerLabel);
+            return $this->issueInvoice($order->branch()->firstOrFail(), $items, $discountBp, $discountMinor, $order->tableSession()->first(), $order, $customerLabel);
+        });
     }
 
     /**
@@ -71,30 +76,34 @@ class BillingActions
             throw ValidationException::withMessages(['parts' => 'Split needs at least 2 parts.']);
         }
 
-        $items = $this->billableItemsForSession($session);
-        if ($items->isEmpty()) {
-            throw ValidationException::withMessages(['session' => 'No billable items on this session.']);
-        }
+        return DB::transaction(function () use ($session, $parts, $discountBp, $discountMinor) {
+            $items = $this->lockedBillableItemsForSession($session);
+            if ($items->isEmpty()) {
+                throw ValidationException::withMessages(['session' => 'No billable items on this session.']);
+            }
 
-        $branch = $session->branch()->firstOrFail();
-        $totals = $this->computeTotals($items, $discountBp, $discountMinor);
-        $shares = Money::of($totals['total'])->splitEvenly($parts);
+            $branch = $session->branch()->firstOrFail();
+            $totals = $this->computeTotals($items, $discountBp, $discountMinor);
 
-        return DB::transaction(function () use ($branch, $items, $totals, $shares, $session, $parts) {
-            $invoices = [];
-            foreach ($shares as $i => $share) {
-                $invoice = $this->createInvoiceRow($branch, $totals, $share->minor, $session, null, 'Split '.($i + 1).' of '.$parts);
-                if ($i === 0) {
-                    $this->writeLines($invoice, $items, $totals);
-                } else {
-                    $invoice->lines()->create([
-                        'tenant_id' => $branch->tenant_id,
-                        'description_snapshot' => 'Split share '.($i + 1).' of '.$parts,
-                        'qty' => 1,
-                        'unit_price_minor' => $share->minor,
-                        'line_total_minor' => $share->minor,
-                    ]);
+            // Allocate every line total across the parts (largest
+            // remainder, equal weights); each part's subtotal is the
+            // sum of its line shares, so lines and header reconcile.
+            $lineShares = [];
+            $partSubtotals = array_fill(0, $parts, 0);
+            foreach ($items->values() as $i => $item) {
+                $shares = Money::of($item->line_total_minor)->allocate(array_fill(0, $parts, 1));
+                foreach ($shares as $p => $share) {
+                    $lineShares[$i][$p] = $share->minor;
+                    $partSubtotals[$p] += $share->minor;
                 }
+            }
+
+            $partTotals = $this->allocateTotals($partSubtotals, $totals);
+
+            $invoices = [];
+            foreach ($partTotals as $p => $partTotal) {
+                $invoice = $this->createInvoiceRow($branch, $partTotal, $partTotal['total'], $session, null, 'Split '.($p + 1).' of '.$parts);
+                $this->writeSplitLines($invoice, $items, $lineShares, $p, $partTotal);
                 $invoices[] = $invoice;
             }
 
@@ -111,20 +120,36 @@ class BillingActions
      */
     public function splitByItems(TableSession $session, array $groups, ?int $discountBp = null, ?int $discountMinor = null): array
     {
-        $items = $this->billableItemsForSession($session)->keyBy('id');
-        $grouped = collect($groups)->flatten();
-
-        if ($grouped->count() !== $items->count() || $grouped->diff($items->keys())->isNotEmpty()) {
-            throw ValidationException::withMessages(['groups' => 'Split groups must cover every billable item exactly once.']);
+        if ($groups === [] || collect($groups)->contains(fn ($g) => $g === [])) {
+            throw ValidationException::withMessages(['groups' => 'Split groups must not be empty.']);
         }
 
-        $branch = $session->branch()->firstOrFail();
+        $grouped = collect($groups)->flatten();
+        if ($grouped->count() !== $grouped->unique()->count()) {
+            throw ValidationException::withMessages(['groups' => 'Split groups must not contain duplicate items.']);
+        }
 
-        return DB::transaction(function () use ($branch, $items, $groups, $discountBp, $discountMinor, $session) {
+        return DB::transaction(function () use ($session, $groups, $grouped, $discountBp, $discountMinor) {
+            $items = $this->lockedBillableItemsForSession($session)->keyBy('id');
+
+            if ($grouped->count() !== $items->count() || $grouped->diff($items->keys())->isNotEmpty()) {
+                throw ValidationException::withMessages(['groups' => 'Split groups must cover every billable item exactly once.']);
+            }
+
+            $branch = $session->branch()->firstOrFail();
+
+            // The discount (fixed or percentage) is computed once on
+            // the whole bill, then allocated across groups; service
+            // and VAT follow the same allocation so the group
+            // invoices sum exactly to the original bill.
+            $totals = $this->computeTotals($items->values(), $discountBp, $discountMinor);
+            $groupItems = collect($groups)->map(fn ($group) => collect($group)->map(fn ($id) => $items[$id]));
+            $groupSubtotals = $groupItems->map(fn ($g) => (int) $g->sum('line_total_minor'))->all();
+            $groupTotals = $this->allocateTotals($groupSubtotals, $totals);
+
             $invoices = [];
-            foreach ($groups as $group) {
-                $groupItems = collect($group)->map(fn ($id) => $items[$id]);
-                $invoices[] = $this->issueInvoice($branch, $groupItems, $discountBp, $discountMinor, $session, null, null);
+            foreach ($groupItems as $g => $gItems) {
+                $invoices[] = $this->issueInvoiceWithTotals($branch, $gItems, $groupTotals[$g], $session, null, null);
             }
 
             return $invoices;
@@ -326,13 +351,75 @@ class BillingActions
 
     // --- internals ---
 
-    private function billableItemsForSession(TableSession $session)
+    /**
+     * Billable items with row locks held. Must run inside a
+     * transaction: locking the session and item rows serializes
+     * concurrent issuance, and the already-invoiced recheck under
+     * the lock prevents the same item being billed twice.
+     */
+    private function lockedBillableItemsForSession(TableSession $session)
     {
+        TableSession::query()->lockForUpdate()->findOrFail($session->id);
+
         return OrderItem::query()
             ->whereIn('order_id', $session->orders()->select('id'))
             ->whereNull('voided_at')
+            ->orderBy('id')
+            ->lockForUpdate()
             ->get()
-            ->reject(fn (OrderItem $i) => $this->itemAlreadyInvoiced($i));
+            ->reject(fn (OrderItem $i) => $this->itemAlreadyInvoiced($i))
+            ->values();
+    }
+
+    /**
+     * Allocate whole-bill components across shares proportionally
+     * (largest-remainder, integer paisa). Each share reconciles on
+     * its own (subtotal - discount + service + VAT = total; VAT is
+     * extracted inside the total in inclusive mode) and the shares
+     * sum exactly to the original bill.
+     *
+     * @param  array<int, int>  $shareSubtotals
+     * @return array<int, array{subtotal: int, discount: int, service: int, vat: int, total: int}>
+     */
+    private function allocateTotals(array $shareSubtotals, array $totals): array
+    {
+        $discounts = Money::of($totals['discount'])->allocate($shareSubtotals);
+        $discounted = [];
+        foreach ($shareSubtotals as $i => $subtotal) {
+            $discounted[$i] = $subtotal - $discounts[$i]->minor;
+        }
+        $services = Money::of($totals['service'])->allocate($discounted);
+
+        if ($this->settings->vatMode() === 'inclusive') {
+            $shareTotals = [];
+            foreach ($discounted as $i => $amount) {
+                $shareTotals[$i] = $amount + $services[$i]->minor;
+            }
+            $vats = Money::of($totals['vat'])->allocate($shareTotals);
+        } else {
+            $vatBases = [];
+            foreach ($discounted as $i => $amount) {
+                $vatBases[$i] = $amount + $services[$i]->minor;
+            }
+            $vats = Money::of($totals['vat'])->allocate($vatBases);
+            $shareTotals = [];
+            foreach ($vatBases as $i => $base) {
+                $shareTotals[$i] = $base + $vats[$i]->minor;
+            }
+        }
+
+        $result = [];
+        foreach ($shareSubtotals as $i => $subtotal) {
+            $result[$i] = [
+                'subtotal' => $subtotal,
+                'discount' => $discounts[$i]->minor,
+                'service' => $services[$i]->minor,
+                'vat' => $vats[$i]->minor,
+                'total' => $shareTotals[$i],
+            ];
+        }
+
+        return $result;
     }
 
     private function itemAlreadyInvoiced(OrderItem $item): bool
@@ -385,14 +472,50 @@ class BillingActions
 
     private function issueInvoice(Branch $branch, $items, ?int $discountBp, ?int $discountMinor, ?TableSession $session, ?Order $order, ?string $customerLabel): Invoice
     {
-        $totals = $this->computeTotals($items, $discountBp, $discountMinor);
+        return $this->issueInvoiceWithTotals($branch, $items, $this->computeTotals($items, $discountBp, $discountMinor), $session, $order, $customerLabel);
+    }
 
+    private function issueInvoiceWithTotals(Branch $branch, $items, array $totals, ?TableSession $session, ?Order $order, ?string $customerLabel): Invoice
+    {
         return DB::transaction(function () use ($branch, $items, $totals, $session, $order, $customerLabel) {
             $invoice = $this->createInvoiceRow($branch, $totals, $totals['total'], $session, $order, $customerLabel);
             $this->writeLines($invoice, $items, $totals);
 
             return $invoice->fresh('lines');
         });
+    }
+
+    /**
+     * Lines for one even-split share: every item appears with its
+     * allocated money share; line discounts and VAT are allocated
+     * within the share so they sum to the share's components.
+     */
+    private function writeSplitLines(Invoice $invoice, $items, array $lineShares, int $part, array $partTotals): void
+    {
+        $shares = [];
+        foreach ($items->values() as $i => $item) {
+            $shares[$i] = $lineShares[$i][$part];
+        }
+        $lineDiscounts = Money::of($partTotals['discount'])->allocate($shares);
+        $lineVats = Money::of($partTotals['vat'])->allocate($shares);
+
+        foreach ($items->values() as $i => $item) {
+            $invoice->lines()->create([
+                'tenant_id' => $invoice->tenant_id,
+                'order_item_id' => $item->id,
+                'description_snapshot' => $item->name_snapshot_en,
+                'modifiers_snapshot' => $item->modifiers->map(fn ($m) => [
+                    'name_en' => $m->name_snapshot,
+                    'name_bn' => $m->name_snapshot_bn,
+                    'price_delta_minor' => $m->price_delta_minor_snapshot,
+                ])->values()->all() ?: null,
+                'qty' => $item->qty,
+                'unit_price_minor' => $item->unit_price_minor_snapshot,
+                'line_total_minor' => $shares[$i],
+                'discount_minor' => $lineDiscounts[$i]->minor,
+                'vat_minor' => $lineVats[$i]->minor,
+            ]);
+        }
     }
 
     private function createInvoiceRow(Branch $branch, array $totals, int $totalMinor, ?TableSession $session, ?Order $order, ?string $customerLabel): Invoice
@@ -437,6 +560,9 @@ class BillingActions
 
     private function writeLines(Invoice $invoice, $items, array $totals): void
     {
+        $lineDiscounts = Money::of($totals['discount'])->allocate($items->pluck('line_total_minor')->all());
+        $lineVats = Money::of($totals['vat'])->allocate($items->pluck('line_total_minor')->all());
+
         foreach ($items->values() as $i => $item) {
             $invoice->lines()->create([
                 'tenant_id' => $invoice->tenant_id,
@@ -450,8 +576,8 @@ class BillingActions
                 'qty' => $item->qty,
                 'unit_price_minor' => $item->unit_price_minor_snapshot,
                 'line_total_minor' => $item->line_total_minor,
-                'discount_minor' => $totals['line_discounts'][$i] ?? 0,
-                'vat_minor' => $totals['line_vats'][$i] ?? 0,
+                'discount_minor' => $totals['line_discounts'][$i] ?? $lineDiscounts[$i]->minor,
+                'vat_minor' => $totals['line_vats'][$i] ?? $lineVats[$i]->minor,
             ]);
         }
     }
