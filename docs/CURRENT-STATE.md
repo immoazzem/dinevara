@@ -1,6 +1,6 @@
 # Current State
 
-Updated: 2026-12-17 (Phase 1 modifier display corrective complete — corrected evidence submitted for MH final approval; Phase 2A not started after conditional acceptance)
+Updated: 2026-12-17 (Phase 1 billing corrective complete — corrected evidence submitted for MH final approval; Phase 2A not started after conditional acceptance)
 
 ## Versions (verified)
 
@@ -29,7 +29,17 @@ Updated: 2026-12-17 (Phase 1 modifier display corrective complete — corrected 
 - [x] Phase 1 corrective pass: POS modifier picker, no-float money parsing,
   session lifecycle (spec 8.2), stable payment idempotency + concurrent
   PostgreSQL tests, cash management UI, POS completeness, CI screenshots,
-  revised audit. Phase 2A remains blocked until MH approves the revised audit.
+  revised audit — merged PR #7 (`fd4109d`) + audit PR #8 (`0b34d42`)
+- [x] Visual corrective pass: tenant-aware Filament routes (slug-based,
+  404 not 500), responsive POS/KDS layouts with CI overflow assertions,
+  visual CI validation (error pages, missing components, duplicate
+  screenshots rejected), distinct screenshot evidence — merged
+  PR #9/#10 + audit PR #11 (`c84b665`); MH accepted the visual corrections
+- [x] Modifier display corrective: selected modifiers + preparation notes
+  on KDS and printed KOT, modifier snapshots (EN/BN + price) on invoices
+  and receipts, snapshot preservation tests — merged PR #12 (`fb72761`)
+  + final audit PR #13 (`c0ca364`); 106 tests / 387 assertions, main CI
+  run #120 green. Phase 2A remains blocked until MH's final approval.
 
 ## Next task
 
@@ -40,8 +50,12 @@ deployment without MH's explicit approval.
 
 ## Known limitations
 
-- POS modifier picker UI arrives in Phase 2A; modifier pricing is fully
-  implemented and tested in the ordering action.
+- Split-by-items supports two guests in the POS UI; the billing engine
+  itself supports arbitrary item groups.
+- Print views are verified as rendered HTML (80mm layout), not on
+  physical thermal hardware.
+- Screenshot evidence is captured at 1440×900 desktop and 390×844
+  mobile; other viewports are overflow-asserted but not pictured.
 - Kitchen display refreshes on interaction; Reverb realtime updates
   arrive with Phase 2B.
 - QR guest ordering is Phase 2B; Phase 1 generates and verifies table
