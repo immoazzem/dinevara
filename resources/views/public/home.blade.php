@@ -13,7 +13,7 @@
 <section class="relative overflow-hidden bg-stone-900 text-white">
     @if ($heroMedia)
         <img src="{{ $heroMedia->url('large') }}" srcset="{{ $heroMedia->srcset() }}" sizes="100vw"
-             alt="{{ $heroMedia->alt($locale) }}" class="absolute inset-0 h-full w-full object-cover opacity-70" fetchpriority="high">
+             alt="{{ $heroMedia->alt($locale) }}" class="absolute inset-0 h-full w-full object-cover opacity-55" fetchpriority="high">
     @endif
     <div class="relative mx-auto flex min-h-[70vh] max-w-6xl flex-col justify-end px-4 pb-14 pt-24 sm:px-6">
         <h1 class="display max-w-3xl text-4xl font-semibold leading-tight sm:text-6xl">{{ $hero['headline'] ?? ($locale === 'en' ? 'Dhaka’s beloved kacchi, cooked slow.' : 'ঢাকার প্রিয় কাচ্চি, ধীরে রান্না করা।') }}</h1>
