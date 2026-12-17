@@ -51,7 +51,7 @@ jobs:
       - uses: shivammathur/setup-php@v2
         with:
           php-version: ${{ matrix.php }}
-          extensions: bcmath, ctype, curl, dom, fileinfo, intl, mbstring, pcntl, pdo_pgsql, posix, redis, xml, zip
+          extensions: bcmath, ctype, gd, curl, dom, fileinfo, intl, mbstring, pcntl, pdo_pgsql, posix, redis, xml, zip
           coverage: none
       - uses: actions/setup-node@v4
         with:
@@ -104,6 +104,7 @@ jobs:
       - name: Horizon and Reverb boot check
         run: |
           php artisan filament:assets
+          php artisan storage:link
           (timeout 15 php artisan reverb:start --host=127.0.0.1 --port=8080 > /tmp/reverb.log 2>&1 &)
           sleep 5
           curl -sf http://127.0.0.1:8080/up || curl -s http://127.0.0.1:8080/ -o /dev/null -w '%{http_code}\n'
@@ -151,7 +152,7 @@ jobs:
       - uses: shivammathur/setup-php@v2
         with:
           php-version: '8.5'
-          extensions: bcmath, ctype, curl, dom, fileinfo, intl, mbstring, pcntl, pdo_pgsql, posix, redis, xml, zip
+          extensions: bcmath, ctype, gd, curl, dom, fileinfo, intl, mbstring, pcntl, pdo_pgsql, posix, redis, xml, zip
           coverage: none
       - name: Prepare runtime directories
         run: mkdir -p bootstrap/cache storage/app/public storage/framework/cache/data storage/framework/sessions storage/framework/views storage/logs
@@ -193,7 +194,7 @@ jobs:
       - uses: shivammathur/setup-php@v2
         with:
           php-version: '8.5'
-          extensions: bcmath, ctype, curl, dom, fileinfo, intl, mbstring, pcntl, pdo_pgsql, posix, xml, zip
+          extensions: bcmath, ctype, gd, curl, dom, fileinfo, intl, mbstring, pcntl, pdo_pgsql, posix, xml, zip
           coverage: none
       - name: Prepare runtime directories
         run: mkdir -p bootstrap/cache storage/app/public storage/framework/cache/data storage/framework/sessions storage/framework/views storage/logs
@@ -263,7 +264,7 @@ jobs:
       - uses: shivammathur/setup-php@v2
         with:
           php-version: '8.5'
-          extensions: bcmath, ctype, curl, dom, fileinfo, intl, mbstring, pcntl, pdo_pgsql, posix, xml, zip
+          extensions: bcmath, ctype, gd, curl, dom, fileinfo, intl, mbstring, pcntl, pdo_pgsql, posix, xml, zip
           coverage: none
       - uses: actions/setup-node@v4
         with:
@@ -283,6 +284,7 @@ jobs:
         run: |
           php artisan migrate:fresh --seed --seeder=ScreenshotSeeder --force
           php artisan filament:assets
+          php artisan storage:link
       - name: Install Playwright Chromium
         run: |
           npm install --no-save playwright-core
