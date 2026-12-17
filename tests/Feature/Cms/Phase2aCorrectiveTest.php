@@ -2,14 +2,17 @@
 
 use App\Modules\Cms\Filament\Resources\MediaResource\Pages\CreateMedia;
 use App\Modules\Cms\Filament\Resources\MediaResource\Pages\EditMedia;
+use App\Modules\Cms\MediaService;
 use App\Modules\Cms\Models\Media;
 use App\Modules\Cms\Models\SiteContent;
 use App\Modules\Identity\Models\TenantMembership;
 use App\Modules\Identity\Models\User;
 use App\Modules\Menu\Models\Product;
 use App\Modules\Platform\Models\Tenant;
+use App\Modules\Tenancy\TenantContext;
 use Database\Seeders\DatabaseSeeder;
 use Database\Seeders\ScreenshotSeeder;
+use Filament\Facades\Filament;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Storage;
 use Livewire\Livewire;
@@ -140,9 +143,9 @@ test('media upload through filament stores validated image with variants, edits 
     $tenant = seededTenant();
     $owner = User::where('email', 'owner@dhaka-darbar.test')->firstOrFail();
     $this->actingAs($owner);
-    \Filament\Facades\Filament::setCurrentPanel(\Filament\Facades\Filament::getPanel('admin'));
-    \Filament\Facades\Filament::setTenant($tenant);
-    $context = app(\App\Modules\Tenancy\TenantContext::class);
+    Filament::setCurrentPanel(Filament::getPanel('admin'));
+    Filament::setTenant($tenant);
+    $context = app(TenantContext::class);
     $context->set($tenant);
     $context->setMembership(TenantMembership::withoutTenantScope()
         ->where('tenant_id', $tenant->id)->where('user_id', $owner->id)->firstOrFail());
@@ -188,7 +191,7 @@ test('media service derives the stored extension from the validated image type',
     imagejpeg($img, $tmp, 90);
     $file = new UploadedFile($tmp, 'photo.png', 'image/jpeg', null, true);
 
-    $media = app(\App\Modules\Cms\MediaService::class)->storeUploaded($file, $tenant);
+    $media = app(MediaService::class)->storeUploaded($file, $tenant);
     expect($media->path)->toEndWith('.jpg')->and($media->mime)->toBe('image/jpeg');
 });
 
