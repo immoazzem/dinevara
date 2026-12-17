@@ -1,5 +1,22 @@
 # Changelog
 
+## 2026-12-17 — Phase 2A (Public website, CMS, bilingual menu)
+
+- Billing: even-split shares balanced within one paisa (line allocation
+  against per-part targets + payable balancing), with regression tests.
+- CMS backend: `site_contents` drafts, immutable publish revisions with
+  rollback, Bengali-first locale fallback; tenant-isolated media pipeline
+  with responsive variants and bilingual alt text (P2A-02/P2A-04).
+- Public website at `/r/{tenant}`: photography-led Bengali-first home
+  with English toggle, live menu sharing POS branch pricing and 86
+  availability, search/dietary/allergen/spice filters, item pages with
+  modifiers, SEO meta + Restaurant JSON-LD, accessible responsive layout
+  with sticky mobile CTA (P2A-01/P2A-03).
+- Filament Website admin: section editors with preview/publish/unpublish,
+  revision history with rollback, media library (P2A-02).
+- Demo content seeded for Dhaka Darbar (BN+EN, published) with photo
+  assets; screenshots cover public desktop/mobile and CMS admin.
+
 ## Unreleased — Phase 0 (Foundation)
 
 - Laravel 13 scaffold; Livewire 4, Filament 5 panel, Horizon, Reverb installed.
