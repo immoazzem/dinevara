@@ -57,7 +57,8 @@ async function assertNoOverflow(page, label) {
 }
 
 async function goto(page, path, label, opts = {}) {
-  const response = await page.goto(`${base}${path}`, { waitUntil: 'load' });
+  const url = path.startsWith('http') ? path : `${base}${path}`;
+  const response = await page.goto(url, { waitUntil: 'load' });
   const status = response ? response.status() : 0;
   if (status >= 400) fail(`${label}: HTTP ${status} for ${path}`);
   await page.waitForTimeout(600);
