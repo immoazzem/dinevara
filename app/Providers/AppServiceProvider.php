@@ -2,6 +2,10 @@
 
 namespace App\Providers;
 
+use App\Modules\Cms\Models\Media;
+use App\Modules\Cms\Models\SiteContent;
+use App\Modules\Cms\Policies\MediaPolicy;
+use App\Modules\Cms\Policies\SiteContentPolicy;
 use App\Modules\Floor\Models\Branch;
 use App\Modules\Floor\Policies\BranchPolicy;
 use App\Modules\Identity\Models\TenantMembership;
@@ -49,6 +53,8 @@ class AppServiceProvider extends ServiceProvider
         Gate::policy(TenantSetting::class, TenantSettingPolicy::class);
         Gate::policy(Category::class, CategoryPolicy::class);
         Gate::policy(Product::class, ProductPolicy::class);
+        Gate::policy(SiteContent::class, SiteContentPolicy::class);
+        Gate::policy(Media::class, MediaPolicy::class);
 
         foreach (array_keys(RolePermissions::MATRIX) as $ability) {
             Gate::define($ability, function (User $user) use ($ability) {
