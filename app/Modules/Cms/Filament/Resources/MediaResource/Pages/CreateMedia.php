@@ -10,6 +10,7 @@ use Filament\Facades\Filament;
 use Filament\Resources\Pages\CreateRecord;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Http\UploadedFile;
+use Illuminate\Validation\ValidationException;
 use Livewire\Features\SupportFileUploads\TemporaryUploadedFile;
 
 class CreateMedia extends CreateRecord
@@ -19,9 +20,13 @@ class CreateMedia extends CreateRecord
     protected function handleRecordCreation(array $data): Model
     {
         $upload = $data['upload'];
-        $file = $upload instanceof TemporaryUploadedFile
-            ? new UploadedFile($upload->getRealPath(), $upload->getClientOriginalName(), $upload->getMimeType(), null, true)
-            : $upload;
+        if ($upload instanceof TemporaryUploadedFile) {
+            $upload = new UploadedFile($upload->getRealPath(), $upload->getClientOriginalName(), $upload->getMimeType(), null, true);
+        }
+        if (! $upload instanceof UploadedFile) {
+            throw ValidationException::withMessages(['upload' => 'Please choose an image file to upload.']);
+        }
+        $file = $upload;
 
         $membershipId = app(TenantContext::class)->membership()?->id;
 
