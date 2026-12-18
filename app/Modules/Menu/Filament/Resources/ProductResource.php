@@ -34,6 +34,27 @@ class ProductResource extends Resource
             TextInput::make('prep_minutes')->numeric()->default(10),
             Select::make('station')->options(['kitchen' => 'Kitchen', 'grill' => 'Grill', 'bar' => 'Drinks bar'])->default('kitchen'),
             TextInput::make('spice_level')->numeric()->minValue(0)->maxValue(5)->default(0),
+            Select::make('dietary_tags')->label('Dietary tags')->multiple()->options([
+                'vegetarian' => 'Vegetarian',
+                'vegan' => 'Vegan',
+                'halal' => 'Halal',
+                'gluten-free' => 'Gluten-free',
+                'nut-free' => 'Nut-free',
+                'dairy-free' => 'Dairy-free',
+            ])->helperText('Shown on the public menu and QR menu; used by the dietary filter.'),
+            Select::make('allergens')->label('Allergens present')->multiple()->options([
+                'egg' => 'Egg',
+                'milk' => 'Milk',
+                'gluten' => 'Gluten',
+                'nuts' => 'Tree nuts',
+                'peanut' => 'Peanut',
+                'soy' => 'Soy',
+                'fish' => 'Fish',
+                'shellfish' => 'Shellfish',
+                'sesame' => 'Sesame',
+            ])->helperText('List every allergen this dish contains. Only meaningful when verification below is on.'),
+            Toggle::make('allergens_verified')->label('Allergen information verified')
+                ->helperText('Turn on only after checking the recipe. When off, the public menu says "অ্যালার্জেন নিশ্চিত নয় — কর্মীদের জিজ্ঞাসা করুন" and allergen filters hide this dish.'),
             Toggle::make('is_available')->label('Available (uncheck = 86)')->default(true),
         ]);
     }
@@ -46,6 +67,9 @@ class ProductResource extends Resource
             TextColumn::make('category.name_en')->label('Category'),
             TextColumn::make('price_minor')->label('Price')->formatStateUsing(fn (int $state) => '৳'.number_format($state / 100, 2)),
             TextColumn::make('station'),
+            TextColumn::make('dietary_tags')->label('Dietary')->badge(),
+            TextColumn::make('allergens')->label('Allergens')->badge(),
+            IconColumn::make('allergens_verified')->boolean()->label('Allergens verified'),
             IconColumn::make('is_available')->boolean()->label('Available'),
         ]);
     }
