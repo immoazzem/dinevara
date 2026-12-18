@@ -33,8 +33,8 @@ function kdsSetup(): array
 
 test('kds station boards filter tickets and expo shows readiness', function () {
     [$tenant, $branch] = kdsSetup();
-    $kacchi = Product::withoutTenantScope()->where('name_en', 'Mutton Kacchi Biryani')->firstOrFail();
-    $lassi = Product::withoutTenantScope()->where('name_en', 'Sweet Lassi')->firstOrFail();
+    $kacchi = Product::withoutTenantScope()->where('name_en', 'Mutton Kacchi Biryani')->orderBy('id')->firstOrFail();
+    $lassi = Product::withoutTenantScope()->where('name_en', 'Sweet Lassi')->orderBy('id')->firstOrFail();
 
     $order = app(PlaceOrder::class)->execute($branch, [
         ['product_id' => $kacchi->id, 'qty' => 1],
@@ -54,7 +54,7 @@ test('kds station boards filter tickets and expo shows readiness', function () {
 
 test('expo serve-all completes ready items and order rolls to served', function () {
     [$tenant, $branch] = kdsSetup();
-    $kacchi = Product::withoutTenantScope()->where('name_en', 'Mutton Kacchi Biryani')->firstOrFail();
+    $kacchi = Product::withoutTenantScope()->where('name_en', 'Mutton Kacchi Biryani')->orderBy('id')->firstOrFail();
 
     $order = app(PlaceOrder::class)->execute($branch, [['product_id' => $kacchi->id, 'qty' => 1]], 'kds-test-2');
     $ticket = KitchenTicket::withoutTenantScope()->where('order_id', $order->id)->firstOrFail();
@@ -73,7 +73,7 @@ test('expo serve-all completes ready items and order rolls to served', function 
 
 test('86 from kds hides the product everywhere and restore brings it back', function () {
     [$tenant, $branch] = kdsSetup();
-    $kacchi = Product::withoutTenantScope()->where('name_en', 'Mutton Kacchi Biryani')->firstOrFail();
+    $kacchi = Product::withoutTenantScope()->where('name_en', 'Mutton Kacchi Biryani')->orderBy('id')->firstOrFail();
 
     Livewire::test(KitchenDisplay::class)->call('eightySix', $kacchi->id);
 
@@ -89,7 +89,7 @@ test('86 from kds hides the product everywhere and restore brings it back', func
 
 test('priority bump sorts rushed tickets first', function () {
     [$tenant, $branch] = kdsSetup();
-    $kacchi = Product::withoutTenantScope()->where('name_en', 'Mutton Kacchi Biryani')->firstOrFail();
+    $kacchi = Product::withoutTenantScope()->where('name_en', 'Mutton Kacchi Biryani')->orderBy('id')->firstOrFail();
 
     $first = app(PlaceOrder::class)->execute($branch, [['product_id' => $kacchi->id, 'qty' => 1]], 'kds-test-3');
     $second = app(PlaceOrder::class)->execute($branch, [['product_id' => $kacchi->id, 'qty' => 1]], 'kds-test-4');
