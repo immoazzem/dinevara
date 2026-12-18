@@ -80,6 +80,7 @@
         </section>
     @endif
 
+    @if ($sessionActive)
     <div class="mt-5 grid grid-cols-2 gap-3">
         <button type="button" wire:click="callWaiter" class="min-h-[44px] rounded-xl border border-[var(--line)] bg-white px-4 py-2 font-semibold">
             {{ $bn ? 'ওয়েটার ডাকুন' : 'Call waiter' }}
@@ -90,8 +91,15 @@
             @if ($openRequests->contains('type', 'bill'))<span class="ml-1 text-green-700">✓</span>@endif
         </button>
     </div>
+    @else
+    <p class="mt-5 rounded-xl border border-[var(--line)] bg-white px-4 py-3 text-center font-semibold">
+        {{ $bn ? 'এই টেবিল সেশন শেষ হয়েছে। ধন্যবাদ!' : 'This table session has ended. Thank you!' }}
+    </p>
+    @endif
 
+    @if ($sessionActive)
     <a href="{{ route('qr.menu', ['tenant' => $tenant->slug, 'table' => $tableId]) }}" class="mt-5 block min-h-[48px] rounded-full bg-[var(--accent)] px-4 py-3 text-center font-semibold text-white">
         {{ $bn ? 'আরো অর্ডার করুন' : 'Order more' }}
     </a>
+    @endif
 </div>
