@@ -17,7 +17,8 @@ restaurant or a SaaS platform of many.
 - **QR table ordering** — signed, rotatable table links; guests order
   with modifiers from their phone, track kitchen progress live, call
   the waiter and request the bill. Orders are idempotent and priced
-  server-side.
+  server-side. Guest access is bound to one dining session and token
+  generation and is revoked on rotation, closure, transfer or merge.
 - **Kitchen display (KDS)** — station boards (kitchen / grill / drinks
   bar), expo readiness view, ticking timers with amber/red escalation,
   new-ticket sound, rush priority and one-tap 86 that syncs everywhere.
@@ -25,8 +26,8 @@ restaurant or a SaaS platform of many.
   tenant/branch channels; every screen keeps polling and shows a
   connection badge, so service never stops when a socket dies.
 - **Floor plan** — visual tables by zone with live states; open,
-  transfer, bill and close sessions and handle waiter calls from the
-  plan.
+  transfer, merge, bill and close sessions and handle waiter calls
+  from the plan.
 - **POS & billing** — server-authoritative pricing in integer paisa,
   modifier snapshots, split bills (even / by item / by guest), cash
   register with Z-report, printable receipts and KOTs.
@@ -93,8 +94,15 @@ in CI on every push).
 ## Status & docs
 
 Phase 2B (QR ordering, KDS, realtime, floor plan) is the portfolio
-release. Phase 2C (customer accounts, reservations, loyalty, reports)
-is next. See `docs/CURRENT-STATE.md`, `docs/SPECIFICATION.md` (v3.1),
+release, conditionally accepted after independent review; the
+corrective pass is recorded in `docs/PHASE-2B-AUDIT.md` §6.
+Verification status, stated plainly: PRs #26–#29 are CI-verified
+(159 tests / 712 assertions); the corrective pass is locally
+verified on PostgreSQL 16 (172 tests / 765 assertions, real-Reverb
+11/11, Playwright E2E) with CI verification pending a GitHub
+Actions billing resolution. Phase 2C (customer accounts,
+reservations, loyalty, reports) is next and not started. See
+`docs/CURRENT-STATE.md`, `docs/SPECIFICATION.md` (v3.1),
 `docs/PHASE-2B-AUDIT.md` and `AGENTS.md`.
 
 ## Defaults (owner-configurable)
