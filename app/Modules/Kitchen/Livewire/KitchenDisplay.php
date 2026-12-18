@@ -2,17 +2,49 @@
 
 namespace App\Modules\Kitchen\Livewire;
 
+use App\Modules\Identity\RolePermissions;
 use App\Modules\Kitchen\Actions\KitchenActions;
 use App\Modules\Kitchen\Models\KitchenTicket;
 use App\Modules\Kitchen\Models\KitchenTicketItem;
+use App\Modules\Menu\Models\BranchProduct;
+use App\Modules\Menu\Models\Product;
 use App\Modules\Tenancy\TenantContext;
+use App\Modules\Tenancy\TenantSettings;
 use Livewire\Attributes\Layout;
 use Livewire\Component;
 
-/** Basic kitchen display: open tickets grouped by station, tap to advance. */
+/**
+ * Full kitchen display (P2B-02): station boards, expo view, timers
+ * with amber/red escalation, new-ticket sound, priority bump and the
+ * 86 quick action. Polls as a fallback; realtime (P2B-03) layers on
+ * top and flips the connection badge.
+ */
 #[Layout('layouts.staff-wide')]
 class KitchenDisplay extends Component
 {
+    public string $board = 'all'; // all | kitchen | grill | bar | expo
+
+    public bool $soundOn = true;
+
+    public int $lastTicketId = 0;
+
+    public string $notice = '';
+
+    public function mount(): void
+    {
+        $this->lastTicketId = (int) KitchenTicket::query()->max('id');
+    }
+
+    public function setBoard(string $board): void
+    {
+        $this->board = in_array($board, ['all', 'kitchen', 'grill', 'bar', 'expo'], true) ? $board : 'all';
+    }
+
+    public function toggleSound(): void
+    {
+        $this->soundOn = ! $this->soundOn;
+    }
+
     public function advance(int $ticketItemId): void
     {
         $item = KitchenTicketItem::query()->findOrFail($ticketItemId);
@@ -26,18 +58,101 @@ class KitchenDisplay extends Component
         };
     }
 
+    public function serveTicket(int $ticketId): void
+    {
+        app(KitchenActions::class)->serveTicket(KitchenTicket::query()->findOrFail($ticketId));
+    }
+
+    public function bump(int $ticketId): void
+    {
+        app(KitchenActions::class)->bumpPriority(KitchenTicket::query()->findOrFail($ticketId));
+    }
+
+    public function eightySix(int $productId): void
+    {
+        $context = app(TenantContext::class);
+        $membership = $context->membership();
+        abort_unless($membership && RolePermissions::allows($membership, 'menu.86'), 403);
+
+        $branch = $context->branch();
+        abort_unless($branch !== null, 422);
+
+        $product = Product::query()->findOrFail($productId);
+        app(KitchenActions::class)->eightySix($product, $branch);
+        $this->notice = "{$product->name_en} is 86'd at {$branch->name} — hidden from POS, QR and the public menu.";
+    }
+
+    public function restore(int $productId): void
+    {
+        $context = app(TenantContext::class);
+        $membership = $context->membership();
+        abort_unless($membership && RolePermissions::allows($membership, 'menu.86'), 403);
+
+        $branch = $context->branch();
+        abort_unless($branch !== null, 422);
+
+        $product = Product::query()->findOrFail($productId);
+        app(KitchenActions::class)->restore($product, $branch);
+        $this->notice = "{$product->name_en} is back on the menu at {$branch->name}.";
+    }
+
+    /** Called by the poll cycle: returns true when a newer ticket arrived (drives the beep). */
+    public function checkNewTickets(): bool
+    {
+        $max = (int) KitchenTicket::query()->max('id');
+        $isNew = $max > $this->lastTicketId;
+        $this->lastTicketId = max($this->lastTicketId, $max);
+
+        return $isNew;
+    }
+
     public function render()
     {
-        $branchId = app(TenantContext::class)->branch()?->id;
+        $context = app(TenantContext::class);
+        $branch = $context->branch();
+        $branchId = $branch?->id;
 
         $tickets = KitchenTicket::query()
             ->when($branchId, fn ($q) => $q->where('branch_id', $branchId))
             ->whereIn('status', ['new', 'preparing', 'ready'])
-            ->with(['items.orderItem.modifiers', 'order', 'tableSession.table'])
+            ->with(['items.orderItem.modifiers', 'items.orderItem.product', 'order', 'tableSession.table'])
+            ->orderByDesc('priority')
             ->orderBy('fired_at')
-            ->get()
-            ->groupBy('station');
+            ->get();
 
-        return view('livewire.kitchen.display', ['ticketsByStation' => $tickets]);
+        $settings = app(TenantSettings::class);
+        $amber = (int) $settings->get('kds_amber_minutes', 8);
+        $red = (int) $settings->get('kds_red_minutes', 15);
+
+        $expo = $tickets
+            ->groupBy(fn (KitchenTicket $t) => $t->table_session_id ?? 'order-'.$t->order_id)
+            ->map(function ($group) {
+                $items = $group->flatMap->items;
+                $ready = $items->where('status', 'ready')->count();
+                $served = $items->where('status', 'served')->count();
+
+                return [
+                    'tickets' => $group,
+                    'table' => $group->first()->tableSession?->table->name ?? 'Takeaway',
+                    'total' => $items->count(),
+                    'ready' => $ready,
+                    'served' => $served,
+                    'allReady' => $items->isNotEmpty() && $items->every(fn ($i) => in_array($i->status, ['ready', 'served'], true)),
+                ];
+            });
+
+        $eightySixed = $branch
+            ? BranchProduct::query()->where('branch_id', $branch->id)->where('is_available', false)->with('product')->get()
+            : collect();
+
+        return view('livewire.kitchen.display', [
+            'realtimeChannel' => $branch ? "tenant.{$context->get()->id}.branch.{$branch->id}" : '',
+            'ticketsByStation' => $tickets->groupBy('station'),
+            'expo' => $expo,
+            'amberMinutes' => $amber,
+            'redMinutes' => $red,
+            'eightySixed' => $eightySixed,
+            'openCount' => $tickets->count(),
+        ]);
     }
 }
