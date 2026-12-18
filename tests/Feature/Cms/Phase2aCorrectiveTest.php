@@ -39,7 +39,7 @@ function userWithRole(string $role, string $status = 'active'): User
 
 test('branch context persists across menu, item, filters and language toggle', function () {
     $this->seed(ScreenshotSeeder::class);
-    $kacchi = Product::withoutTenantScope()->where('name_en', 'Mutton Kacchi Biryani')->firstOrFail();
+    $kacchi = Product::withoutTenantScope()->where('name_en', 'Mutton Kacchi Biryani')->orderBy('id')->firstOrFail();
 
     // Banani charges ৳480 for kacchi and 86s firni.
     $this->get('/r/dhaka-darbar/menu?branch=banani')
@@ -65,8 +65,8 @@ test('branch context persists across menu, item, filters and language toggle', f
 
 test('unconfirmed allergen data is never shown as allergen-free and filters exclude it', function () {
     $this->seed(ScreenshotSeeder::class);
-    $borhani = Product::withoutTenantScope()->where('name_en', 'Borhani')->firstOrFail();
-    $beef = Product::withoutTenantScope()->where('name_en', 'Beef Biryani')->firstOrFail();
+    $borhani = Product::withoutTenantScope()->where('name_en', 'Borhani')->orderBy('id')->firstOrFail();
+    $beef = Product::withoutTenantScope()->where('name_en', 'Beef Biryani')->orderBy('id')->firstOrFail();
 
     expect($borhani->allergens_verified)->toBeFalse()
         ->and($beef->allergens_verified)->toBeTrue();

@@ -13,7 +13,7 @@ use Livewire\Livewire;
 
 function qrTable(): DiningTable
 {
-    return DiningTable::withoutTenantScope()->where('name', 'T1')->firstOrFail();
+    return DiningTable::withoutTenantScope()->where('name', 'T1')->orderBy('id')->firstOrFail();
 }
 
 function qrGuestSession(DiningTable $table): void
@@ -33,8 +33,8 @@ test('qr link requires a valid table token', function () {
 test('qr guest orders with modifiers, idempotently, and tracks progress', function () {
     $this->seed(ScreenshotSeeder::class);
     $table = qrTable();
-    $kacchi = Product::withoutTenantScope()->where('name_en', 'Mutton Kacchi Biryani')->firstOrFail();
-    $egg = Modifier::withoutTenantScope()->where('name_en', 'Extra egg')->firstOrFail();
+    $kacchi = Product::withoutTenantScope()->where('name_en', 'Mutton Kacchi Biryani')->orderBy('id')->firstOrFail();
+    $egg = Modifier::withoutTenantScope()->where('name_en', 'Extra egg')->orderBy('id')->firstOrFail();
 
     qrGuestSession($table);
     $component = Livewire::test(QrMenu::class, ['tenant' => 'dhaka-darbar', 'table' => $table->id])
@@ -84,7 +84,7 @@ test('qr ordering waits for staff when auto-open is off', function () {
     $this->seed(ScreenshotSeeder::class);
     $table = qrTable();
     TenantSetting::withoutTenantScope()->where('key', 'qr_auto_open_sessions')->update(['value' => ['v' => false]]);
-    $kacchi = Product::withoutTenantScope()->where('name_en', 'Mutton Kacchi Biryani')->firstOrFail();
+    $kacchi = Product::withoutTenantScope()->where('name_en', 'Mutton Kacchi Biryani')->orderBy('id')->firstOrFail();
 
     qrGuestSession($table);
     Livewire::test(QrMenu::class, ['tenant' => 'dhaka-darbar', 'table' => $table->id])
