@@ -248,6 +248,18 @@ class PosScreen extends Component
 
     // ---- Billing ----
 
+    /**
+     * Move the session to bill_requested unless the guest (QR) or
+     * staff already did — billing a bill-requested session must
+     * not fail on the duplicate transition.
+     */
+    private function ensureBillRequested(TableSession $session): void
+    {
+        if ($session->status === 'open') {
+            app(TableSessionActions::class)->requestBill($session, app(TenantContext::class)->membership());
+        }
+    }
+
     public function bill(): void
     {
         $discountBp = $this->discountBp();
@@ -256,7 +268,7 @@ class PosScreen extends Component
             $invoice = app(BillingActions::class)->issueForOrder($order, $discountBp);
         } else {
             $session = TableSession::query()->findOrFail($this->sessionId);
-            app(TableSessionActions::class)->requestBill($session, app(TenantContext::class)->membership());
+            $this->ensureBillRequested($session);
             $invoice = app(BillingActions::class)->issueForSession($session->fresh(), $discountBp);
         }
         $this->selectInvoice($invoice->id);
@@ -266,7 +278,7 @@ class PosScreen extends Component
     public function splitEvenly(): void
     {
         $session = TableSession::query()->findOrFail($this->sessionId);
-        app(TableSessionActions::class)->requestBill($session, app(TenantContext::class)->membership());
+        $this->ensureBillRequested($session);
         $invoices = app(BillingActions::class)->splitEvenly($session->fresh(), max(2, $this->splitCount), $this->discountBp());
         $this->selectInvoice($invoices[0]->id);
         $this->message = 'Split into '.count($invoices).' invoices. Pay each below.';
@@ -295,7 +307,7 @@ class PosScreen extends Component
 
             return;
         }
-        app(TableSessionActions::class)->requestBill($session, app(TenantContext::class)->membership());
+        $this->ensureBillRequested($session);
         $invoices = app(BillingActions::class)->splitByItems($session->fresh(), array_values($groups), $this->discountBp());
         $this->selectInvoice($invoices[0]->id);
         $this->message = 'Split by items into '.count($invoices).' invoices.';
