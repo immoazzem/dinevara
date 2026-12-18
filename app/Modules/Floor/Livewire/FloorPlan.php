@@ -3,8 +3,10 @@
 namespace App\Modules\Floor\Livewire;
 
 use App\Modules\Floor\Actions\TableSessionActions;
+use App\Modules\Floor\Models\Branch;
 use App\Modules\Floor\Models\DiningTable;
 use App\Modules\Floor\Models\TableSession;
+use App\Modules\Identity\RolePermissions;
 use App\Modules\Ordering\Models\ServiceRequest;
 use App\Modules\Tenancy\TenantContext;
 use Illuminate\Validation\ValidationException;
@@ -29,6 +31,8 @@ class FloorPlan extends Component
 
     public ?int $transferToId = null;
 
+    public ?int $mergeToId = null;
+
     public string $notice = '';
 
     public function setZone(string $zone): void
@@ -38,8 +42,11 @@ class FloorPlan extends Component
 
     public function selectTable(int $tableId): void
     {
+        $this->authorizeFloor();
+        $this->table($tableId); // branch-scoped existence check
         $this->selectedTableId = $tableId;
         $this->transferToId = null;
+        $this->mergeToId = null;
         $this->notice = '';
     }
 
@@ -48,13 +55,50 @@ class FloorPlan extends Component
         return app(TenantContext::class)->membership();
     }
 
+    /**
+     * Server-side authorization for every floor-plan action: an
+     * active membership with floor.session. Tables and requests
+     * are resolved inside the membership's branch scope, so
+     * client-modified ids cannot reach another branch or tenant.
+     */
+    private function authorizeFloor(): void
+    {
+        $membership = $this->actor();
+        abort_unless($membership && RolePermissions::allows($membership, 'floor.session'), 403);
+    }
+
+    /**
+     * The plan always shows exactly one branch: the membership's
+     * branch when bound, otherwise the tenant's main branch.
+     * Without this, an unbound owner would see every branch's
+     * tables stacked on the same coordinates.
+     */
+    private function branch(): ?Branch
+    {
+        $context = app(TenantContext::class);
+
+        return $context->branch()
+            ?? Branch::query()->where('slug', 'main')->first()
+            ?? Branch::query()->orderBy('id')->first();
+    }
+
     private function table(int $id): DiningTable
     {
-        return DiningTable::query()->findOrFail($id);
+        return DiningTable::query()
+            ->where('branch_id', $this->branch()?->id)
+            ->findOrFail($id);
+    }
+
+    private function request(int $id): ServiceRequest
+    {
+        return ServiceRequest::query()
+            ->whereHas('session', fn ($q) => $q->where('branch_id', $this->branch()?->id))
+            ->findOrFail($id);
     }
 
     public function openSession(): void
     {
+        $this->authorizeFloor();
         if (! $this->selectedTableId) {
             return;
         }
@@ -69,6 +113,7 @@ class FloorPlan extends Component
 
     public function requestBill(): void
     {
+        $this->authorizeFloor();
         $session = $this->selectedTableId ? $this->table($this->selectedTableId)->activeSession() : null;
         if (! $session) {
             return;
@@ -85,6 +130,7 @@ class FloorPlan extends Component
 
     public function transferSession(): void
     {
+        $this->authorizeFloor();
         $session = $this->selectedTableId ? $this->table($this->selectedTableId)->activeSession() : null;
         if (! $session || ! $this->transferToId) {
             return;
@@ -102,6 +148,7 @@ class FloorPlan extends Component
 
     public function closeSession(): void
     {
+        $this->authorizeFloor();
         $session = $this->selectedTableId ? $this->table($this->selectedTableId)->activeSession() : null;
         if (! $session) {
             return;
@@ -117,18 +164,45 @@ class FloorPlan extends Component
 
     public function acknowledgeRequest(int $requestId): void
     {
-        ServiceRequest::query()->findOrFail($requestId)->acknowledge($this->actor());
+        $this->authorizeFloor();
+        $this->request($requestId)->acknowledge($this->actor());
     }
 
     public function completeRequest(int $requestId): void
     {
-        ServiceRequest::query()->findOrFail($requestId)->complete($this->actor());
+        $this->authorizeFloor();
+        $this->request($requestId)->complete($this->actor());
+    }
+
+    /**
+     * Merge the selected table's session into another occupied
+     * table's session: orders, tickets and billing move with the
+     * orders; the source session closes as merged_out and its
+     * guests' QR authorization is revoked.
+     */
+    public function mergeSession(): void
+    {
+        $this->authorizeFloor();
+        $session = $this->selectedTableId ? $this->table($this->selectedTableId)->activeSession() : null;
+        $target = $this->mergeToId ? $this->table($this->mergeToId)->activeSession() : null;
+        if (! $session || ! $target) {
+            return;
+        }
+
+        try {
+            app(TableSessionActions::class)->merge($session, $target, $this->actor());
+            $this->selectedTableId = $this->mergeToId;
+            $this->mergeToId = null;
+            $this->notice = 'Sessions merged.';
+        } catch (ValidationException $e) {
+            $this->notice = collect($e->errors())->flatten()->first() ?? 'Merge failed.';
+        }
     }
 
     public function render()
     {
         $context = app(TenantContext::class);
-        $branch = $context->branch();
+        $branch = $this->branch();
 
         $tables = DiningTable::query()
             ->when($branch, fn ($q) => $q->where('branch_id', $branch->id))
@@ -155,6 +229,7 @@ class FloorPlan extends Component
             'requestsBySession' => $requests,
             'selected' => $selected,
             'freeTables' => $tables->filter(fn (DiningTable $t) => $t->sessions->isEmpty()),
+            'occupiedTables' => $tables->filter(fn (DiningTable $t) => $t->sessions->isNotEmpty() && $t->id !== $this->selectedTableId),
             'realtimeChannel' => $branch ? "tenant.{$context->get()->id}.branch.{$branch->id}" : '',
             'branch' => $branch,
         ]);
