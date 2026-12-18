@@ -32,7 +32,27 @@ class KitchenDisplay extends Component
 
     public function mount(): void
     {
+        $this->authorizeOperate();
         $this->lastTicketId = (int) KitchenTicket::query()->max('id');
+    }
+
+    /**
+     * Server-side authorization for every KDS action: an active
+     * membership with kitchen.operate, and the ticket must belong
+     * to the membership's branch scope. Client-supplied ids are
+     * never trusted beyond a scoped lookup.
+     */
+    private function authorizeOperate(?int $ticketBranchId = null): void
+    {
+        $context = app(TenantContext::class);
+        $membership = $context->membership();
+        abort_unless($membership && RolePermissions::allows($membership, 'kitchen.operate'), 403);
+
+        if ($ticketBranchId !== null) {
+            $branch = $context->branch();
+            abort_unless($branch === null || $branch->id === $ticketBranchId, 403);
+            abort_unless($membership->branch_id === null || (int) $membership->branch_id === $ticketBranchId, 403);
+        }
     }
 
     public function setBoard(string $board): void
@@ -47,7 +67,8 @@ class KitchenDisplay extends Component
 
     public function advance(int $ticketItemId): void
     {
-        $item = KitchenTicketItem::query()->findOrFail($ticketItemId);
+        $item = KitchenTicketItem::query()->with('ticket')->findOrFail($ticketItemId);
+        $this->authorizeOperate($item->ticket->branch_id);
         $actions = app(KitchenActions::class);
 
         match ($item->status) {
@@ -60,12 +81,16 @@ class KitchenDisplay extends Component
 
     public function serveTicket(int $ticketId): void
     {
-        app(KitchenActions::class)->serveTicket(KitchenTicket::query()->findOrFail($ticketId));
+        $ticket = KitchenTicket::query()->findOrFail($ticketId);
+        $this->authorizeOperate($ticket->branch_id);
+        app(KitchenActions::class)->serveTicket($ticket);
     }
 
     public function bump(int $ticketId): void
     {
-        app(KitchenActions::class)->bumpPriority(KitchenTicket::query()->findOrFail($ticketId));
+        $ticket = KitchenTicket::query()->findOrFail($ticketId);
+        $this->authorizeOperate($ticket->branch_id);
+        app(KitchenActions::class)->bumpPriority($ticket);
     }
 
     public function eightySix(int $productId): void
