@@ -42,6 +42,12 @@ return [
             'driver' => 'session',
             'provider' => 'users',
         ],
+
+        // QR guest identity for realtime channel auth: resolved from the
+        // verified QR table binding in the browser session (P2B-03).
+        'qr-guest' => [
+            'driver' => 'qr-guest',
+        ],
     ],
 
     /*

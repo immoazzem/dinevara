@@ -22,6 +22,7 @@ use App\Modules\Pos\Livewire\CashPanel;
 use App\Modules\Tenancy\Models\TenantSetting;
 use App\Modules\Tenancy\Policies\TenantSettingPolicy;
 use App\Modules\Tenancy\TenantContext;
+use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Gate;
 use Illuminate\Support\Facades\Route;
 use Illuminate\Support\ServiceProvider;
@@ -38,6 +39,18 @@ class AppServiceProvider extends ServiceProvider
     public function boot(): void
     {
         Livewire::component('pos.cash-panel', CashPanel::class);
+
+        // QR guest identity for realtime channel auth (P2B-03): a
+        // transient user exists only while the browser session holds a
+        // verified QR table binding. The channel callback still checks
+        // the binding against the specific table session.
+        Auth::viaRequest('qr-guest', function ($request) {
+            $hasBinding = collect($request->session()->all())
+                ->keys()
+                ->contains(fn ($key) => str_starts_with((string) $key, 'qr_table:'));
+
+            return $hasBinding ? new User(['name' => 'QR guest']) : null;
+        });
 
         // Livewire update requests must resolve tenant context (and the
         // acting membership) or Gate checks on staff components fail
