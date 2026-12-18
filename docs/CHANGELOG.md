@@ -1,5 +1,22 @@
 # Changelog
 
+## 2026-12-18 — Phase 2B: QR ordering, KDS, floor plan
+
+- Product editor: dietary tags, allergens and allergen
+  verification fields (PR #26).
+- Secure QR table ordering: signed rotatable tokens, guest cart
+  with modifiers, idempotent submit, live order tracking, waiter
+  calls and bill requests (service_requests) (PR #27).
+- Interactive floor plan: zoned tables with live states, open /
+  bill / transfer / close and service-request handling (PR #27).
+- Full KDS: station boards, expo readiness, ticking timers with
+  amber/red escalation, new-ticket sound, rush priority, 86 and
+  restore syncing to POS/QR/public menu (PR #28).
+- Test determinism fix: lookups across both seeded tenants now
+  order explicitly (PostgreSQL row order is unspecified).
+- Restore drill expectation updated for the new seeded setting
+  (14 settings rows).
+
 ## 2026-12-17 — Phase 2A corrective pass
 
 - Branch choice persists across the public website (session +
