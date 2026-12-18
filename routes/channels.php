@@ -3,6 +3,7 @@
 use App\Modules\Floor\Models\TableSession;
 use App\Modules\Identity\Models\TenantMembership;
 use App\Modules\Identity\Models\User;
+use App\Modules\Ordering\QrGuestBinding;
 use Illuminate\Support\Facades\Broadcast;
 
 Broadcast::channel('App.Models.User.{id}', function ($user, $id) {
@@ -35,9 +36,11 @@ Broadcast::channel('tenant.{tenantId}.branch.{branchId}', function ($user, $tena
 });
 
 /**
- * Guest tracking channel: the browser session must hold the verified
- * QR table binding for the session's table (set when the signed QR
- * link was opened). No staff account is involved.
+ * Guest tracking channel: the browser session must be bound to
+ * exactly this dining session under the table's current QR token
+ * generation, and the session must still be active. Token rotation,
+ * transfer, merge and closure all revoke the channel (Phase 2B
+ * corrective pass). No staff account is involved.
  */
 Broadcast::channel('qr-session.{sessionId}', function (?User $user, $sessionId) {
     $sessionId = (int) $sessionId;
@@ -47,5 +50,5 @@ Broadcast::channel('qr-session.{sessionId}', function (?User $user, $sessionId) 
         return false;
     }
 
-    return (int) session('qr_table:'.$session->tenant_id) === (int) $session->table_id;
+    return QrGuestBinding::authorizesSession((int) $session->tenant_id, $sessionId);
 }, ['guards' => ['web', 'qr-guest']]);
