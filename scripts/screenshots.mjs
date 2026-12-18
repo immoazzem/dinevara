@@ -13,11 +13,16 @@ import { readFileSync } from 'node:fs';
 const base = process.env.APP_URL ?? 'http://127.0.0.1:8000';
 const out = process.env.SCREENSHOT_DIR ?? 'docs/screenshots';
 const failures = [];
+
+function parseMoney(text) {
+  return text ? parseFloat(text.replace(/,/g, '')) : 0;
+}
 const hashes = new Map();
 
-function fail(message) {
-  failures.push(message);
-  console.error(`ASSERTION FAILED: ${message}`);
+function fail(message, detail = '') {
+  const full = detail ? `${message}: ${detail}` : message;
+  failures.push(full);
+  console.error(`ASSERTION FAILED: ${full}`);
 }
 
 async function assertHealthy(page, label, { expectLogin = false } = {}) {
@@ -87,7 +92,10 @@ async function shot(page, name, { fullPage = false } = {}) {
   console.log(`captured ${name}`);
 }
 
-const browser = await chromium.launch();
+const browser = await chromium.launch({
+  executablePath: process.env.PLAYWRIGHT_CHROMIUM_PATH || undefined,
+  args: ['--no-sandbox'],
+});
 const desktop = await browser.newContext({ viewport: { width: 1440, height: 900 } });
 const page = await desktop.newPage();
 
@@ -240,23 +248,109 @@ await shot(page, 'kot');
   await goto(page, '/staff/floor-plan', 'floor plan');
   await requireVisible(page, page.getByText('Bill requested').first(), 'floor plan bill state');
   await shot(page, 'floor-plan');
-  await page.getByRole('button', { name: /T1/ }).first().click();
+  await page.locator('button', { hasText: 'T1' }).first().click({ force: true });
   await page.waitForTimeout(600);
   await requireVisible(page, page.getByText('Bill requested').first(), 'floor plan request panel');
-  await page.getByRole('button', { name: 'Done' }).first().click();
+  await page.getByRole('button', { name: 'Done' }).first().click({ force: true });
   await page.waitForTimeout(600);
 
-  // POS: issue the invoice for T1 and take payment.
+  // Merge interface: open T2, merge it into T1, orders stay put.
+  // Floor-plan tables are absolutely positioned and can overlap, so
+  // click the T2 card directly rather than by hit-test.
+  await page.locator('button', { hasText: 'T2' }).first().click({ force: true });
+  await page.waitForTimeout(600);
+  await page.getByRole('button', { name: 'Open table' }).click({ force: true });
+  await page.waitForTimeout(800);
+  await page.locator('select[wire\\:model="mergeToId"]').selectOption({ label: 'T1' });
+  await page.getByRole('button', { name: 'Merge', exact: true }).click({ force: true });
+  await page.waitForTimeout(800);
+  await requireVisible(page, page.getByText('Sessions merged.').first(), 'floor plan merge');
+  await shot(page, 'floor-plan-merged');
+
+  // POS: the earlier Z-report section closed the register, so
+  // reopen it before accepting the QR cash payment.
   await goto(page, '/staff/pos-screen', 'pos qr payment');
+  await page.getByRole('button', { name: 'Cash register' }).click();
+  await page.waitForTimeout(600);
+  await page.locator('input[wire\\:model="openingFloat"]').fill('1000');
+  await page.getByRole('button', { name: 'Open register' }).click();
+  await page.waitForTimeout(800);
+  await requireVisible(page, page.getByRole('button', { name: 'Close & reconcile' }).first(), 'register reopened');
+  const zBefore = await page.locator('[data-testid="z-report"]').locator('..').innerText().catch(() => '');
+  const collectedBefore = parseMoney(zBefore.match(/Collected\s*৳([\d,]+\.\d{2})/)?.[1]);
+
   await page.getByRole('button', { name: /T1/ }).first().click();
   await page.waitForTimeout(800);
   await page.getByRole('button', { name: 'Issue invoice' }).click();
   await page.waitForTimeout(1000);
   await requireVisible(page, '[data-testid="payment-panel"]', 'qr payment panel');
   await shot(page, 'pos-qr-payment');
+
+  // Capture the actual invoice being paid; the Close Table button
+  // alone proves nothing.
+  const panelText = await page.locator('[data-testid="payment-panel"]').innerText();
+  const invoiceNo = panelText.match(/Invoice #(\S+)/)?.[1];
+  const invoiceTotal = panelText.match(/Total\s*৳([\d,]+\.\d{2})/)?.[1];
+  const receiptHref = await page.locator('[data-testid="payment-panel"] a', { hasText: 'Print receipt' }).getAttribute('href');
+  if (!invoiceNo || !invoiceTotal || !receiptHref) fail('qr invoice capture', 'invoice number, total or receipt link missing');
+
   await page.getByRole('button', { name: 'Take payment' }).click();
   await page.waitForTimeout(1200);
-  await requireVisible(page, page.getByRole('button', { name: 'Close table' }).first(), 'qr paid close offered');
+
+  // Paid in full: no further payment offered, and the panel (when
+  // it stays on screen) shows a zero balance. The receipt below
+  // carries the authoritative paid/zero-balance assertions.
+  if (await page.getByRole('button', { name: 'Take payment' }).count()) fail('qr payment completed', 'Take payment still offered after paying');
+  if (await page.locator('[data-testid="payment-panel"]').count()) {
+    const paidPanel = await page.locator('[data-testid="payment-panel"]').innerText();
+    if (!/Balance\s*৳0\.00/.test(paidPanel)) fail('qr invoice zero balance', paidPanel.slice(0, 200));
+  }
+
+  // The receipt is the same invoice, fully paid, with the modifier.
+  await goto(page, receiptHref, 'qr receipt');
+  await requireVisible(page, page.getByText(invoiceNo).first(), 'qr receipt invoice number');
+  await requireVisible(page, page.getByText(/Extra egg|অতিরিক্ত ডিম/).first(), 'qr receipt modifier');
+  const receiptText = await page.locator('body').innerText();
+  if (!new RegExp(`Paid\\s*৳${invoiceTotal.replace('.', '\\.')}`).test(receiptText)) fail('qr receipt paid amount', receiptText.slice(0, 200));
+  if (!/Balance\s*৳0\.00/.test(receiptText)) fail('qr receipt zero balance', receiptText.slice(0, 200));
+  await shot(page, 'qr-receipt');
+
+  // Fulfilment is complete: the expo board no longer lists T1.
+  await goto(page, '/staff/kitchen-display', 'kds after qr payment');
+  await page.getByRole('button', { name: 'Expo' }).click();
+  await page.waitForTimeout(600);
+  if (await page.getByText('T1', { exact: true }).count()) fail('qr fulfilment complete', 'T1 still on expo board');
+
+  // Close the table for real and verify it is free on the plan.
+  await goto(page, '/staff/pos-screen', 'pos qr close');
+  await page.getByRole('button', { name: /T1/ }).first().click();
+  await page.waitForTimeout(800);
+  await page.getByRole('button', { name: 'Close table' }).click();
+  await page.waitForTimeout(1000);
+  await goto(page, '/staff/floor-plan', 'floor plan after qr close');
+  await page.locator('button', { hasText: 'T1' }).first().click({ force: true });
+  await page.waitForTimeout(600);
+  await requireVisible(page, page.getByText('Free').first(), 'qr table closed and free');
+  await shot(page, 'floor-plan-closed');
+
+  // Reconciliation: Collected grew by exactly the QR invoice total,
+  // and closing with the expected cash yields zero variance.
+  await goto(page, '/staff/pos-screen', 'pos qr reconciliation');
+  await page.getByRole('button', { name: 'Cash register' }).click();
+  await page.waitForTimeout(600);
+  const zAfter = await page.locator('[data-testid="z-report"]').locator('..').innerText();
+  const collectedAfter = parseMoney(zAfter.match(/Collected\s*৳([\d,]+\.\d{2})/)?.[1]);
+  if (Math.abs(collectedAfter - collectedBefore - parseMoney(invoiceTotal)) > 0.005) {
+    fail('qr reconciliation collected', `before=${collectedBefore} after=${collectedAfter} invoice=${invoiceTotal}`);
+  }
+  const expectedCash = zAfter.match(/\(open\)\s*expected ৳([\d,]+\.\d{2})/)?.[1];
+  if (!expectedCash) fail('qr reconciliation expected cash', zAfter.slice(0, 200));
+  await page.locator('input[wire\\:model="countedCash"]').fill(expectedCash.replace(/,/g, ''));
+  await page.getByRole('button', { name: 'Close & reconcile' }).click();
+  await page.waitForTimeout(1000);
+  const zClosed = await page.locator('[data-testid="z-report"]').locator('..').innerText();
+  if (!/variance ৳0\.00/.test(zClosed)) fail('qr reconciliation zero variance', zClosed.slice(0, 300));
+  await shot(page, 'qr-reconciliation');
 
   await guestCtx.close();
 }
