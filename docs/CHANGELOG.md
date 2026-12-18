@@ -1,5 +1,33 @@
 # Changelog
 
+## 2026-12-18 — Phase 2B corrective pass
+
+- QR guest authorization is now bound to the specific dining session
+  and token generation, revalidated on every action and tracking
+  request, and revoked on token rotation, session closure, transfer
+  and merge; previous guests can never reach later sessions.
+- Livewire authorization hardened: locked identifiers, per-action
+  tenant/branch/role/session checks on KDS (`kitchen.operate`) and
+  floor-plan (`floor.session`) operations, branch-scoped lookups.
+- Duplicate prevention: fingerprint-stable QR submission keys,
+  partial unique indexes (one active session per table, one open
+  service request per session+type), genuine PostgreSQL concurrency
+  tests (forked connections).
+- Floor plan: merge-session interface; merges move kitchen tickets
+  with their orders (bug found by the new tests). The plan now always
+  scopes to one branch.
+- Realtime badge turns live only after a successful channel
+  subscription; verified against a real local Reverb server
+  (`scripts/realtime-verify.mjs`, 11/11 checks).
+- E2E script corrected: reopens the cash register before the QR
+  payment flow and asserts the paid invoice, zero balance, receipt,
+  completed fulfilment, table closure and zero-variance
+  reconciliation. POS billing now works on sessions the guest
+  already marked bill-requested.
+- Verification is local while GitHub Actions is billing-blocked:
+  PostgreSQL 16 full suite 172 tests / 765 assertions; CI evidence
+  pending (PR #30 stays unmerged until checks pass).
+
 ## 2026-12-18 — Phase 2B: QR ordering, KDS, floor plan
 
 - Product editor: dietary tags, allergens and allergen

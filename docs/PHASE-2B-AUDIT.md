@@ -157,3 +157,111 @@ could run. Requested: (a) MH resolves the GitHub billing block so
 PR #30's E2E evidence can execute and merge; (b) independent
 review of this audit; (c) explicit approval before any Phase 2C
 work, hosting purchase or public deployment.
+
+---
+
+## 6. Corrective pass (2026-12-18, after conditional acceptance)
+
+MH conditionally accepted Phase 2B on 2026-12-18 after an
+independent ChatGPT review, subject to eight corrective items. This
+section records what changed and how it was verified. Because
+GitHub Actions is billing-blocked (jobs do not start; no purchase
+or limit change was made), corrective verification ran locally on
+PostgreSQL 16, Redis, a real Reverb server and Playwright.
+**Locally verified** below means executed and inspected on this
+machine; **CI-verified** means a green GitHub Actions run;
+**pending** means neither yet.
+
+### 6.1 QR session security (item 1) — locally verified
+
+Guest authorization is bound to the specific dining session and
+token generation (`QrGuestBinding`): the browser session stores
+{table, token hash, session}; every Livewire action and tracking
+request revalidates table, current token hash and bound session.
+Token rotation, session closure, transfer and merge revoke guest
+actions and channel access; a previous guest can never reach a
+later session at the same table. A closed session remains visible
+to its own guest as a read-only summary (actions hidden, channel
+denied). Evidence: `QrSessionSecurityTest` (7 tests).
+
+### 6.2 Livewire authorization (item 2) — locally verified
+
+Tenant/table/order identifiers are `#[Locked]` and re-derived
+server-side from the guest binding. KDS actions require the new
+`kitchen.operate` ability plus branch scope; floor-plan actions
+require `floor.session` with branch-scoped table/request lookups
+(out-of-branch ids return 404). Evidence: `FloorMergeTest`,
+`RoleAccessTest`, updated `KitchenTest`, tamper test in
+`QrSessionSecurityTest`.
+
+### 6.3 Duplicate prevention (item 3) — locally verified
+
+QR submission keys are fingerprint-stable (cart + session): a
+retry of the same cart reuses the key and returns the original
+order; a changed cart gets a new key. Partial unique indexes
+enforce one active session per table and one open service request
+per session+type at the database level. Genuine PostgreSQL
+concurrency tests (forked connections, committed data) cover
+duplicate QR orders, simultaneous session opening and duplicate
+service requests: 3 passed on PostgreSQL 16.
+
+### 6.4 Realtime verification (item 4) — locally verified
+
+`scripts/realtime-verify.mjs` runs against a real Reverb server:
+authenticated staff/guest subscriptions, `order.placed` and
+`ticket.updated` delivery, foreign-tenant and foreign-session
+refusals, no delivery while disconnected, HTTP polling fallback,
+reconnection with resubscription and post-reconnect delivery —
+11/11 checks passed. The realtime badge now turns live only on a
+successful channel subscription (socket connect alone shows
+polling), and resubscription triggers a state refresh.
+
+### 6.5 Floor-plan merge (item 5) — locally verified
+
+Merge interface added (target select + Merge). Merges preserve
+orders, kitchen tickets, billing relationships and guest
+authorization; a real bug was found by the new tests — merges
+moved orders but not their kitchen tickets — and fixed. The plan
+now always scopes to exactly one branch (membership branch, else
+the tenant's main branch); previously an unbound owner could see
+every branch's tables stacked on the same coordinates.
+
+### 6.6 E2E script correction (item 6) — locally verified
+
+The script now reopens the cash register before the QR payment
+flow and asserts the actual paid invoice (number + total), zero
+balance, receipt contents (invoice number, modifier, paid amount,
+zero balance), completed fulfilment (T1 off the expo board),
+successful table closure (T1 free on the plan) and correct
+reconciliation (Collected grows by exactly the invoice total;
+closing with expected cash gives ৳0.00 variance). Running it
+locally exposed a real POS bug — billing a session the QR guest
+had already marked bill-requested failed on the duplicate
+transition — now fixed (`ensureBillRequested`).
+
+### 6.7 GitHub Actions billing (item 7) — pending MH
+
+No purchase, limit increase or billing change was made. PR #30
+stays unmerged until required CI checks pass. All corrective
+verification above is local; CI verification is pending the
+billing resolution.
+
+### 6.8 Evidence summary
+
+- **Locally verified:** full suite on PostgreSQL 16 — 172 tests /
+  765 assertions, 0 failed (SQLite: 166 passed, 6 skipped);
+  concurrency tests 3/3; realtime 11/11 against real Reverb;
+  Playwright E2E with inspected screenshots; Pint + Larastan clean.
+- **CI-verified (pre-corrective):** PRs #26–#29 green (159 tests /
+  712 assertions at PR #29).
+- **Pending verification:** corrective code + PR #30 in CI;
+  physical thermal-printer output; production Reverb operation
+  (requires hosting approval).
+
+### 6.9 Requested decision (revised)
+
+Requested: (a) independent review of this corrective pass;
+(b) MH resolves the GitHub billing block so CI can verify the
+corrective PR and PR #30; (c) explicit approval before Phase 2C,
+hosting or deployment. Nothing was purchased and PR #30 remains
+unmerged.
