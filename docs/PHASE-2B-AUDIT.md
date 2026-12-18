@@ -1,0 +1,159 @@
+# Phase 2B Audit — QR Ordering, KDS, Realtime, Floor Plan, Portfolio Release
+
+Date: 2026-12-18 · Prepared for MH's independent review (ChatGPT + Muse
+workflow). Phase 2A was officially accepted by MH on 2026-12-18 following
+independent ChatGPT review; Phase 2B was approved to begin immediately.
+Phase 2C, hosting purchases and production deployment were not started.
+
+## 1. What was built
+
+### Product editor improvement (PR #26, merge 57e0b6c)
+- Filament product editor: dietary-tags multi-select (vegetarian, vegan,
+  halal, gluten-free, nut-free, dairy-free), allergens multi-select
+  (egg, milk, gluten, nuts, peanut, soy, fish, shellfish, sesame), and
+  an "Allergen information verified" toggle whose helper text explains
+  the public "ask staff" state. Table shows dietary/allergen badges and
+  the verification state.
+- Demo menu seeds dietary tags; a feature test proves a product created
+  in the editor is found by the public dietary filter.
+
+### Secure QR table ordering (PR #27, merge d64568f)
+- Guest flow at `/t/{tenant}/{table}?k={token}`: the token is verified
+  against the SHA-256 hash at rest; the verified table is bound to the
+  browser session. Rotating a token in Admin invalidates old links
+  (tested).
+- Branch menu with server-authoritative prices and honest allergen
+  chips; modifier sheet validated by the same pricing service as POS;
+  cart; submit through the shared PlaceOrder action (channel `qr`)
+  with a session-held idempotency key (double-submit tested) and a
+  per-table/IP rate limit.
+- Sessions: staff-opened by default (spec §21.2); tenant setting
+  `qr_auto_open_sessions` enables auto-open (demo tenant on).
+- Live tracking at `/t/{tenant}/{table}/track`: status timeline
+  (received → preparing → ready → served), per-item states, session
+  orders, waiter-call and bill-request buttons. Service requests are
+  idempotent while open; a bill request also moves the session to
+  bill-requested.
+- Admin QR action shows the full table URL once at generation.
+
+### Interactive floor plan (PR #27)
+- `/staff/floor-plan`: tables positioned by stored coordinates, zone
+  filter, live states (free / occupied / bill requested / settling),
+  waiter-call badges. Selected-table actions: open session, request
+  bill, transfer to a free table (branch-constrained), close (refused
+  with the domain message while fulfilment or payment is incomplete),
+  open in POS. Service requests can be acknowledged/completed here.
+
+### Full KDS (PR #28, merge 0dfee55)
+- Station boards (All / Kitchen / Grill / Drinks bar) and an Expo
+  board grouping by table session with readiness counts and
+  serve-all-ready.
+- Ticking elapsed timers with amber/red escalation from tenant
+  settings (`kds_amber_minutes` 8, `kds_red_minutes` 15); new-ticket
+  WebAudio beep with sound toggle; rush priority bump (sorts first,
+  RUSH badge).
+- 86 and restore from the KDS (ability `menu.86`): an 86'd item
+  disappears from QR/POS menus immediately and shows "আজ নেই" on the
+  public menu; already-placed items are unaffected (tested).
+
+### Realtime with polling fallback (PR #29, merge 9f24491)
+- Events `order.placed`, `ticket.updated`, `service.request`
+  (broadcast after commit; IDs + minimal payloads; clients refetch
+  authoritative state) on private channels
+  `tenant.{id}.branch.{id}` (staff) and `qr-session.{id}` (guest).
+- Channel authorization: staff need an active membership of that
+  tenant (branch-bound memberships only their branch); guests need
+  the browser session's verified QR table binding (custom
+  `qr-guest` guard). Cross-tenant and unverified-guest denial tested.
+- Echo client activates only when Reverb keys are configured; KDS,
+  floor plan and guest tracking keep 5s polling and show a
+  connection badge (realtime/polling, Bengali on guest pages).
+
+### E2E evidence + portfolio release (PR #30, open)
+- `scripts/screenshots.mjs` now runs the full flow in a real
+  browser: QR menu → modifier cart → submit → tracking → KDS
+  advance → expo serve → guest sees served → bill request → floor
+  plan → POS invoice + payment, with assertions at every step and
+  screenshots (qr-menu-mobile, qr-cart-mobile, qr-tracking-mobile,
+  kds-stations, kds-expo, qr-tracking-served, floor-plan,
+  pos-qr-payment, product-editor-tags).
+- Portfolio README (features, screenshots, demo run guide, demo
+  credentials), `docs/DEMO-SCRIPT.md` (5-minute walkthrough),
+  `docs/RESTORE-DRILL.md` (procedure matching the CI drill).
+
+## 2. Verification evidence
+
+| PR | Scope | CI run | Tests (PHP 8.5) | Merge |
+|---|---|---|---|---|
+| #26 | Product editor | 50208567633 | 141 passed / 644 | 57e0b6c |
+| #27 | QR + floor plan | 50214379124 | 150 passed / 688 | d64568f |
+| #28 | Full KDS | 50223740964 | 154 passed / 702 | 0dfee55 |
+| #29 | Realtime | 50240548055 | 159 passed / 712 | 9f24491 |
+| #30 | E2E + portfolio | 50246828826 | blocked (see §4) | open |
+
+Main-branch CI was green after PRs #26–#28 (runs 50211401193,
+50218898063, 50239231401). Local verification on 2026-12-18: Pint
+clean (221 files), Larastan no errors, full Pest suite green
+(Redis-dependent tests pass with Redis running; CI remains the
+authority at 159/712).
+
+New Phase 2B tests: ProductEditorTagsTest (1), QrFlowTest (6),
+FloorPlanTest (4), KdsFullTest (4), RealtimeTest (5) — token
+security and rotation, modifier ordering, idempotent submit,
+tracking, idempotent service requests, auto-open policy, station
+filtering, expo serve-all, 86 sync to QR/public menus, rush
+ordering, event dispatch and channel authorization (staff + guest),
+polling fallback with the broadcast driver disabled.
+
+A flaky-test root cause was found and fixed during PR #28: test
+lookups matched both seeded tenants and PostgreSQL returned rows in
+arbitrary order; lookups now order deterministically, KDS 86/restore
+use the display branch, and floor-plan transfers are constrained to
+the session branch.
+
+## 3. Spec compliance notes (v3.1)
+
+- P2B-01 QR guest flow: staff-opened sessions by default with
+  optional auto-open (§21.2 decision honored); idempotent service
+  requests; 86 immediate across surfaces, placed items unaffected.
+- P2B-02 Full KDS: station routing by product station, expo
+  readiness, timers/escalation, sound, 86.
+- P2B-03 Realtime: private tenant/branch channels; events carry
+  IDs and minimal payloads; polling fallback with visible badge.
+- P2B-04 Floor plan: interactive table management with live
+  states and service-request handling.
+- P2B-05 Portfolio release: README, demo script, restore drill,
+  screenshots pipeline; staging demo = documented local run (no
+  hosting purchased, per phase gate).
+
+## 4. Known limitations (stated plainly)
+
+1. **CI billing block (account-level, not code).** After PR #29
+   merged, GitHub stopped starting jobs: "recent account payments
+   have failed or your spending limit needs to be increased"
+   (main run 50246148206; PR #30 run 50246828826). PR #29's own CI
+   was fully green (159/712), and local verification is green, but
+   the E2E screenshots in PR #30 have not yet executed in CI, and
+   PR #30 is intentionally unmerged until CI can run. Resolution
+   is in GitHub Settings → Billing & plans (MH's decision; no
+   spend was authorized or made).
+2. **Realtime in CI screenshots:** the screenshots job does not run
+   a Reverb server, so the E2E flow exercises the polling fallback
+   path. The realtime path is covered by RealtimeTest (event
+   dispatch + channel auth); a live-socket browser check should be
+   added when a staging environment exists.
+3. **Demo QR tokens** (`demo-t1`…`demo-t8`) are deterministic for
+   the seeded demo only; production tables must rotate tokens in
+   Admin (the generator already produces random tokens).
+4. **Guest tracking identity** is the browser session bound at QR
+   scan; a guest who switches devices must rescan the table QR.
+5. Reservations remain informational (booking is Phase 2C), as
+   recorded in the Phase 2A audit.
+
+## 5. Requested decision
+
+Phase 2B implementation is complete and verified to the extent CI
+could run. Requested: (a) MH resolves the GitHub billing block so
+PR #30's E2E evidence can execute and merge; (b) independent
+review of this audit; (c) explicit approval before any Phase 2C
+work, hosting purchase or public deployment.
