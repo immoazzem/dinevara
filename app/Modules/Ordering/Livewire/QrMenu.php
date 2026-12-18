@@ -10,6 +10,7 @@ use App\Modules\Menu\Models\Product;
 use App\Modules\Menu\Services\MenuService;
 use App\Modules\Ordering\Actions\PlaceOrder;
 use App\Modules\Ordering\Models\ServiceRequest;
+use App\Modules\Ordering\QrGuestBinding;
 use App\Modules\Platform\Models\Tenant;
 use App\Modules\Tenancy\TenantContext;
 use App\Modules\Tenancy\TenantSettings;
@@ -17,6 +18,7 @@ use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 use Livewire\Attributes\Layout;
+use Livewire\Attributes\Locked;
 use Livewire\Component;
 
 /**
@@ -27,8 +29,10 @@ use Livewire\Component;
 #[Layout('layouts.guest')]
 class QrMenu extends Component
 {
+    #[Locked]
     public int $tenantId;
 
+    #[Locked]
     public int $tableId;
 
     public string $locale = 'bn';
@@ -54,11 +58,12 @@ class QrMenu extends Component
             ->where('tenant_id', $tenantModel->id)->findOrFail($table);
 
         $token = (string) request()->query('k', '');
-        $sessionKey = 'qr_table:'.$tenantModel->id;
         if ($token !== '' && $tableModel->verifyQrToken($token)) {
-            session([$sessionKey => $tableModel->id]);
-        } elseif ((int) session($sessionKey) !== $tableModel->id) {
-            abort(403, 'Invalid table link. Please scan the QR code on your table.');
+            QrGuestBinding::bind($tenantModel, $tableModel);
+        } else {
+            // No (valid) token in the URL: only an existing binding
+            // under the table's current token generation may proceed.
+            QrGuestBinding::validate($tenantModel, $tableModel, false);
         }
 
         $this->tenantId = $tenantModel->id;
@@ -83,6 +88,22 @@ class QrMenu extends Component
         return DiningTable::with('branch')->findOrFail($this->tableId);
     }
 
+    /**
+     * Revalidate guest authorization server-side on every action:
+     * the binding must match this table under its current token
+     * generation. Returns the bound dining session when one exists.
+     */
+    private function authorizeGuest(bool $forAction = true): ?TableSession
+    {
+        $tenant = Tenant::findOrFail($this->tenantId);
+        $table = DiningTable::withoutTenantScope()
+            ->where('tenant_id', $tenant->id)->findOrFail($this->tableId);
+
+        $this->context();
+
+        return QrGuestBinding::validate($tenant, $table, $forAction);
+    }
+
     private function branch(): Branch
     {
         return $this->table()->branch;
@@ -90,6 +111,14 @@ class QrMenu extends Component
 
     private function tableSession(): ?TableSession
     {
+        // The guest's session is the bound session; before the first
+        // order it is the table's active session (staff-opened or
+        // auto-opened), which becomes bound at submit time.
+        $bound = QrGuestBinding::get($this->tenantId);
+        if (! empty($bound['session_id'])) {
+            return TableSession::find((int) $bound['session_id']);
+        }
+
         return $this->table()->activeSession();
     }
 
@@ -102,7 +131,12 @@ class QrMenu extends Component
 
         $autoOpen = (bool) app(TenantSettings::class)->get('qr_auto_open_sessions', false);
         if ($autoOpen) {
-            app(TableSessionActions::class)->open($this->table(), 2, null, 'qr');
+            try {
+                app(TableSessionActions::class)->open($this->table(), 2, null, 'qr');
+            } catch (ValidationException) {
+                // A concurrent guest/staff open won the race; the
+                // table now has its one active session.
+            }
         }
     }
 
@@ -114,6 +148,7 @@ class QrMenu extends Component
 
     public function selectProduct(int $productId): void
     {
+        $this->authorizeGuest();
         $this->selectedProductId = $productId;
         $this->selectedModifiers = [];
         $this->selectedQty = 1;
@@ -128,6 +163,7 @@ class QrMenu extends Component
 
     public function addToCart(): void
     {
+        $this->authorizeGuest();
         if (! $this->selectedProductId) {
             return;
         }
@@ -153,11 +189,13 @@ class QrMenu extends Component
 
     public function removeLine(string $key): void
     {
+        $this->authorizeGuest();
         unset($this->cart[$key]);
     }
 
     public function submitOrder(): void
     {
+        $this->authorizeGuest();
         $limiterKey = 'qr-submit:'.$this->tableId.':'.request()->ip();
         if (RateLimiter::tooManyAttempts($limiterKey, 10)) {
             $this->notice = $this->locale === 'en' ? 'Too many attempts. Please wait a minute.' : 'অনেকবার চেষ্টা হয়েছে। এক মিনিট অপেক্ষা করুন।';
@@ -182,8 +220,12 @@ class QrMenu extends Component
             return;
         }
 
-        $idempotencyKey = session('qr_idem:'.$this->tableId) ?? (string) Str::uuid();
-        session(['qr_idem:'.$this->tableId => $idempotencyKey]);
+        $fingerprint = hash('sha256', json_encode([array_values($this->cart), $session->id]));
+        $stored = session('qr_submit:'.$this->tableId);
+        $idempotencyKey = (is_array($stored) && ($stored['fingerprint'] ?? null) === $fingerprint)
+            ? (string) $stored['key']
+            : (string) Str::uuid();
+        session(['qr_submit:'.$this->tableId => ['key' => $idempotencyKey, 'fingerprint' => $fingerprint]]);
 
         try {
             $order = app(PlaceOrder::class)->execute(
@@ -201,7 +243,11 @@ class QrMenu extends Component
             return;
         }
 
-        session(['qr_idem:'.$this->tableId => (string) Str::uuid()]);
+        // Keep the key+fingerprint: a retry of this same cart (lost
+        // response, double tap, concurrent submit) reuses the key
+        // and PlaceOrder returns the original order. A changed cart
+        // produces a new fingerprint and therefore a new key.
+        QrGuestBinding::bindSession($this->tenantId, $session->id);
         $this->cart = [];
 
         $this->redirectRoute('qr.tracking', [
@@ -213,6 +259,7 @@ class QrMenu extends Component
 
     public function callWaiter(): void
     {
+        $this->authorizeGuest();
         $this->ensureSession();
         $session = $this->tableSession();
         if (! $session) {
@@ -227,6 +274,7 @@ class QrMenu extends Component
 
     public function requestBill(): void
     {
+        $this->authorizeGuest();
         $this->ensureSession();
         $session = $this->tableSession();
         if (! $session) {
@@ -244,6 +292,7 @@ class QrMenu extends Component
 
     public function render(): mixed
     {
+        $this->authorizeGuest(false);
         $branch = $this->branch();
         $menu = app(MenuService::class)->menuForBranch($branch);
         $session = $this->tableSession();
