@@ -40,7 +40,7 @@ test('dashboard reports the acting role and its abilities', function () {
         ->assertOk()
         ->assertJsonPath('acting_role', 'kitchen')
         ->assertJsonPath('acting_branch', 'main')
-        ->assertJsonFragment(['abilities' => ['menu.view', 'menu.86', 'kitchen.view']]);
+        ->assertJsonFragment(['abilities' => ['menu.view', 'menu.86', 'kitchen.view', 'kitchen.operate']]);
 });
 
 test('branch-pinned staff cannot act on another branch', function () {
