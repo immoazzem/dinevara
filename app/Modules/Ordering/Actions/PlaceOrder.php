@@ -7,6 +7,7 @@ use App\Modules\Floor\Models\TableSession;
 use App\Modules\Identity\Models\TenantMembership;
 use App\Modules\Kitchen\Actions\KitchenActions;
 use App\Modules\Menu\Services\MenuService;
+use App\Modules\Ordering\Events\OrderPlaced;
 use App\Modules\Ordering\Models\Order;
 use App\Support\BusinessDate;
 use App\Support\OutboxRecorder;
@@ -122,6 +123,8 @@ class PlaceOrder
                     'branch_id' => $branch->id,
                     'subtotal_minor' => $order->subtotalMinor(),
                 ]);
+
+                OrderPlaced::dispatch($order);
 
                 return $order->fresh(['items.modifiers', 'kitchenTickets.items']);
             });

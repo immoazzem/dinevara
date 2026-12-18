@@ -2,12 +2,15 @@
 
 use App\Modules\Billing\Models\Invoice;
 use App\Modules\Cms\Http\PublicSiteController;
+use App\Modules\Floor\Livewire\FloorPlan;
 use App\Modules\Floor\Models\Branch;
 use App\Modules\Identity\Livewire\Login;
 use App\Modules\Identity\Livewire\PinSwitch;
 use App\Modules\Identity\RolePermissions;
 use App\Modules\Kitchen\Livewire\KitchenDisplay;
 use App\Modules\Kitchen\Models\KitchenTicket;
+use App\Modules\Ordering\Livewire\QrMenu;
+use App\Modules\Ordering\Livewire\QrTracking;
 use App\Modules\Pos\Livewire\PosScreen;
 use App\Modules\Tenancy\Livewire\TenantSwitcher;
 use App\Modules\Tenancy\TenantContext;
@@ -45,6 +48,10 @@ Route::prefix('r/{tenant}')->name('public.')->group(function () {
     Route::get('/menu', [PublicSiteController::class, 'menuPage'])->name('menu');
     Route::get('/menu/{product}', [PublicSiteController::class, 'item'])->name('item');
 });
+
+// QR table ordering (Phase 2B): signed, table-bound guest links.
+Route::get('/t/{tenant}/{table}', QrMenu::class)->name('qr.menu')->middleware('throttle:60,1');
+Route::get('/t/{tenant}/{table}/orders/{order}', QrTracking::class)->name('qr.tracking')->middleware('throttle:180,1');
 
 Route::post('/logout', function (Request $request) {
     Auth::logout();
@@ -106,6 +113,9 @@ Route::middleware(['auth', 'tenant.resolve', 'tenant.member'])->group(function (
     Route::get('/staff/pos-screen', PosScreen::class)
         ->middleware('can:order.place')
         ->name('staff.pos.screen');
+    Route::get('/staff/floor-plan', FloorPlan::class)
+        ->middleware('can:order.place')
+        ->name('staff.floor.plan');
     Route::get('/print/receipt/{invoice}', function (Invoice $invoice, TenantContext $context) {
         abort_unless($invoice->tenant_id === $context->get()?->id, 404);
 

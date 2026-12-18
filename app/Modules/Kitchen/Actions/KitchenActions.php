@@ -2,8 +2,12 @@
 
 namespace App\Modules\Kitchen\Actions;
 
+use App\Modules\Floor\Models\Branch;
+use App\Modules\Kitchen\Events\TicketUpdated;
 use App\Modules\Kitchen\Models\KitchenTicket;
 use App\Modules\Kitchen\Models\KitchenTicketItem;
+use App\Modules\Menu\Models\BranchProduct;
+use App\Modules\Menu\Models\Product;
 use App\Modules\Ordering\Models\Order;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
@@ -65,6 +69,44 @@ class KitchenActions
         return $item;
     }
 
+    /** Serve every ready item of a ticket (expo "serve all"). */
+    public function serveTicket(KitchenTicket $ticket): KitchenTicket
+    {
+        foreach ($ticket->items()->where('status', 'ready')->get() as $item) {
+            $this->serveItem($item);
+        }
+
+        return $ticket->fresh();
+    }
+
+    /** Bump a ticket's priority so it sorts to the top of its station board. */
+    public function bumpPriority(KitchenTicket $ticket): KitchenTicket
+    {
+        $ticket->forceFill(['priority' => $ticket->priority + 1])->save();
+
+        return $ticket;
+    }
+
+    /**
+     * 86 a product at a branch: immediately unavailable on POS, QR and
+     * the public menu. Already-placed items are unaffected (spec 8.3).
+     */
+    public function eightySix(Product $product, Branch $branch): void
+    {
+        BranchProduct::updateOrCreate(
+            ['tenant_id' => $branch->tenant_id, 'branch_id' => $branch->id, 'product_id' => $product->id],
+            ['is_available' => false],
+        );
+    }
+
+    public function restore(Product $product, Branch $branch): void
+    {
+        BranchProduct::updateOrCreate(
+            ['tenant_id' => $branch->tenant_id, 'branch_id' => $branch->id, 'product_id' => $product->id],
+            ['is_available' => true],
+        );
+    }
+
     private function moveItem(KitchenTicketItem $item, string $to, array $from, ?string $stamp): KitchenTicketItem
     {
         return DB::transaction(function () use ($item, $to, $from, $stamp) {
@@ -80,6 +122,8 @@ class KitchenActions
             $ticket = $locked->ticket()->firstOrFail();
             $this->rollTicket($ticket);
             $ticket->order()->firstOrFail()->refreshFulfilment();
+
+            TicketUpdated::dispatch($ticket->fresh());
 
             return $locked;
         });

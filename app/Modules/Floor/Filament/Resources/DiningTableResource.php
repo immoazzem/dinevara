@@ -41,12 +41,17 @@ class DiningTableResource extends Resource
             TextColumn::make('status_cache')->label('Status'),
         ])->recordActions([
             Action::make('generateQr')
-                ->label('Generate QR token')
+                ->label('Generate QR link')
                 ->action(function (DiningTable $record) {
                     $token = $record->generateQrToken();
+                    $url = route('qr.menu', [
+                        'tenant' => $record->branch->tenant->slug,
+                        'table' => $record->id,
+                        'k' => $token,
+                    ]);
                     Notification::make()
-                        ->title('QR token generated')
-                        ->body('Print token (shown once): '.$token)
+                        ->title('QR link generated (shown once)')
+                        ->body($url)
                         ->persistent()
                         ->send();
                 }),

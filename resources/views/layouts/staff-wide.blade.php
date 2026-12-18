@@ -23,6 +23,7 @@
             <div class="staff-brand">Dinevara</div>
             <nav class="staff-nav">
                 <a href="{{ route('staff.pos.screen') }}">Point of Sale</a>
+                <a href="{{ route('staff.floor.plan') }}">Floor plan</a>
                 <a href="{{ route('staff.kitchen.display') }}">Kitchen</a>
                 <a href="/admin">Admin</a>
             </nav>
