@@ -186,10 +186,90 @@ await goto(page, '/print/kot/1', 'kot');
 await requireVisible(page, page.getByText('অতিরিক্ত ডিম').first(), 'kot modifier');
 await shot(page, 'kot');
 
+// Phase 2B end-to-end: QR guest order -> KDS -> served -> bill -> POS payment.
+{
+  const guestCtx = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const guest = await guestCtx.newPage();
+  await goto(guest, '/t/dhaka-darbar/1?k=demo-t1', 'qr menu');
+  await requireVisible(guest, guest.getByText('মাটন কাচ্চি বিরিয়ানি').first(), 'qr menu items');
+  await assertNoOverflow(guest, 'qr menu 390');
+  await shot(guest, 'qr-menu-mobile');
+
+  const kacchiCard = guest.locator('article', { hasText: 'মাটন কাচ্চি বিরিয়ানি' }).first();
+  await kacchiCard.getByRole('button', { name: 'যোগ করুন' }).click();
+  await guest.waitForTimeout(700);
+  await guest.locator('label', { hasText: 'অতিরিক্ত ডিম' }).first().click();
+  await guest.getByRole('button', { name: 'কার্টে যোগ করুন' }).click();
+  await guest.waitForTimeout(700);
+  await requireVisible(guest, guest.getByText('আপনার অর্ডার').first(), 'qr cart');
+  await shot(guest, 'qr-cart-mobile');
+
+  await guest.getByRole('button', { name: /অর্ডার পাঠান/ }).click();
+  await guest.waitForTimeout(1500);
+  await requireVisible(guest, guest.getByText('রান্নাঘরে পৌঁছেছে').first(), 'qr tracking received');
+  await shot(guest, 'qr-tracking-mobile');
+
+  // Kitchen: the QR ticket arrives; advance it to ready, then serve from expo.
+  await goto(page, '/staff/kitchen-display', 'kds qr ticket');
+  await page.getByRole('button', { name: 'Kitchen', exact: true }).click();
+  await page.waitForTimeout(600);
+  const qrItem = page.locator('button', { hasText: 'মাটন কাচ্চি বিরিয়ানি' }).filter({ hasText: 'queued' }).last();
+  await requireVisible(page, qrItem, 'kds qr item queued');
+  await shot(page, 'kds-stations');
+  await qrItem.click();
+  await page.waitForTimeout(800);
+  await page.locator('button', { hasText: 'মাটন কাচ্চি বিরিয়ানি' }).filter({ hasText: 'preparing' }).last().click();
+  await page.waitForTimeout(800);
+  await page.getByRole('button', { name: 'Expo' }).click();
+  await page.waitForTimeout(600);
+  await requireVisible(page, page.getByText('Ready to serve').first(), 'expo ready');
+  await shot(page, 'kds-expo');
+  await page.getByRole('button', { name: 'Serve all ready' }).last().click();
+  await page.waitForTimeout(800);
+
+  // Guest sees the served state and requests the bill.
+  await guest.reload({ waitUntil: 'domcontentloaded' });
+  await guest.waitForTimeout(1200);
+  await requireVisible(guest, guest.getByText('পরিবেশিত').first(), 'qr tracking served');
+  await guest.getByRole('button', { name: 'বিল চাই' }).click();
+  await guest.waitForTimeout(800);
+  await requireVisible(guest, guest.getByText('বিল চাওয়া হয়েছে').first(), 'qr bill requested');
+  await shot(guest, 'qr-tracking-served');
+
+  // Floor plan shows the bill-requested table; staff handles the request.
+  await goto(page, '/staff/floor-plan', 'floor plan');
+  await requireVisible(page, page.getByText('Bill requested').first(), 'floor plan bill state');
+  await shot(page, 'floor-plan');
+  await page.getByRole('button', { name: /T1/ }).first().click();
+  await page.waitForTimeout(600);
+  await requireVisible(page, page.getByText('Bill requested').first(), 'floor plan request panel');
+  await page.getByRole('button', { name: 'Done' }).first().click();
+  await page.waitForTimeout(600);
+
+  // POS: issue the invoice for T1 and take payment.
+  await goto(page, '/staff/pos-screen', 'pos qr payment');
+  await page.getByRole('button', { name: /T1/ }).first().click();
+  await page.waitForTimeout(800);
+  await page.getByRole('button', { name: 'Issue invoice' }).click();
+  await page.waitForTimeout(1000);
+  await requireVisible(page, '[data-testid="payment-panel"]', 'qr payment panel');
+  await shot(page, 'pos-qr-payment');
+  await page.getByRole('button', { name: 'Take payment' }).click();
+  await page.waitForTimeout(1200);
+  await requireVisible(page, page.getByRole('button', { name: 'Close table' }).first(), 'qr paid close offered');
+
+  await guestCtx.close();
+}
+
 // Filament admin on tenant-aware slug routes.
 await goto(page, '/admin/dhaka-darbar/products', 'filament products');
 await requireVisible(page, page.getByText('Mutton Kacchi Biryani').first(), 'filament products list');
 await shot(page, 'filament-menu-admin');
+await page.locator('tr', { hasText: 'Mutton Kacchi Biryani' }).first().click();
+await page.waitForTimeout(1200);
+await requireVisible(page, page.getByLabel(/Dietary tags/).first(), 'product editor dietary');
+await requireVisible(page, page.getByText('Allergen information verified').first(), 'product editor allergen verification');
+await shot(page, 'product-editor-tags');
 await goto(page, '/admin/dhaka-darbar/table-sessions', 'filament table sessions');
 await requireVisible(page, page.getByText(/table sessions/i).first(), 'filament table sessions');
 await shot(page, 'filament-table-sessions');
