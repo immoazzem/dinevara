@@ -220,7 +220,7 @@ jobs:
           check "branches" "$(q 'SELECT count(*) FROM branches;')" "3"
           check "users" "$(q 'SELECT count(*) FROM users;')" "13"
           check "memberships" "$(q 'SELECT count(*) FROM tenant_memberships;')" "12"
-          check "settings" "$(q 'SELECT count(*) FROM tenant_settings;')" "12"
+          check "settings" "$(q 'SELECT count(*) FROM tenant_settings;')" "14"
           check "memberships with PINs" "$(q 'SELECT count(*) FROM tenant_memberships WHERE pin_hash IS NOT NULL;')" "12"
           check "branch-assigned memberships" "$(q 'SELECT count(*) FROM tenant_memberships WHERE branch_id IS NOT NULL;')" "6"
           check "membership->user+tenant joins" "$(q 'SELECT count(*) FROM tenant_memberships m JOIN users u ON u.id=m.user_id JOIN tenants t ON t.id=m.tenant_id;')" "12"
