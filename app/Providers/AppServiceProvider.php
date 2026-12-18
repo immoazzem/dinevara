@@ -47,7 +47,7 @@ class AppServiceProvider extends ServiceProvider
         Auth::viaRequest('qr-guest', function ($request) {
             $hasBinding = collect($request->session()->all())
                 ->keys()
-                ->contains(fn ($key) => str_starts_with((string) $key, 'qr_table:'));
+                ->contains(fn ($key) => str_starts_with((string) $key, 'qr_guest:'));
 
             return $hasBinding ? new User(['name' => 'QR guest']) : null;
         });
