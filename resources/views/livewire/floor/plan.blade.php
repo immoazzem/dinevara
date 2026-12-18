@@ -109,6 +109,15 @@
                         </select>
                         <button type="button" wire:click="transferSession" style="border:1px solid #d2d2d7; background:#fff; border-radius:999px; padding:10px 20px; font-weight:600; cursor:pointer;">Transfer</button>
                     </span>
+                    <span style="display:inline-flex; gap:8px; align-items:center;">
+                        <select wire:model="mergeToId" style="border:1px solid #d2d2d7; border-radius:10px; padding:9px;">
+                            <option value="">Merge into…</option>
+                            @foreach ($occupiedTables as $occupied)
+                                <option value="{{ $occupied->id }}">{{ $occupied->name }}</option>
+                            @endforeach
+                        </select>
+                        <button type="button" wire:click="mergeSession" style="border:1px solid #d2d2d7; background:#fff; border-radius:999px; padding:10px 20px; font-weight:600; cursor:pointer;">Merge</button>
+                    </span>
                 </div>
             @endif
         </section>
