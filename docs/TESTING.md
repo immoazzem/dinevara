@@ -44,3 +44,25 @@ vendor/bin/phpstan analyse            # Larastan level 5
 Money and state-machine logic (Phase 1+) gets property-style tests:
 no-double-count cash, allocation sums, transition legality. A claim of
 "tested" requires a green run in evidence, never an assumption.
+
+
+## Phase 2B corrective verification (2026-12-18)
+
+- `QrSessionSecurityTest` — binding revocation on rotation,
+  closure, transfer and merge; locked-property tampering; stable
+  submission keys; duplicate service-request collapse.
+- `ConcurrencyTest` (PostgreSQL + pcntl) — forked-connection races
+  for duplicate QR orders, simultaneous session opening and
+  duplicate service requests; partial unique indexes are the
+  database backstop.
+- `FloorMergeTest` — merges move orders and kitchen tickets;
+  out-of-branch tables 404; kitchen role cannot operate the floor.
+- `scripts/realtime-verify.mjs` — 11 checks against a real Reverb
+  server (subscriptions, delivery, refusals, disconnect, polling
+  fallback, reconnection, state recovery).
+- `scripts/screenshots.mjs` — full E2E including QR payment proof:
+  paid invoice, zero balance, receipt, fulfilment completion,
+  table closure and zero-variance reconciliation.
+- Local results while CI is billing-blocked: PostgreSQL 16 full
+  suite 172 tests / 765 assertions; realtime 11/11; E2E green with
+  inspected screenshots. CI rerun pending.

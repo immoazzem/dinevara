@@ -1,6 +1,6 @@
 # Current State
 
-Updated: 2026-12-17 (Phase 2A corrective pass complete — PRs #22–#24 merged, main CI green at 140 tests / 635 assertions; revised audit resubmitted for MH approval; Phase 2B blocked)
+Updated: 2026-12-18 (Phase 2A officially accepted; Phase 2B implemented and conditionally accepted by MH after independent ChatGPT review — corrective pass in flight: QR session binding, Livewire authorization, duplicate prevention with PostgreSQL concurrency tests, floor-plan merge interface, real-Reverb verification, corrected E2E; PRs #26–#29 merged, PR #30 open; GitHub Actions billing-blocked so corrective verification is local until CI can run; Phase 2C/hosting/deployment blocked)
 
 ## Versions (verified)
 
@@ -41,12 +41,29 @@ Updated: 2026-12-17 (Phase 2A corrective pass complete — PRs #22–#24 merged,
   + final audit PR #13 (`c0ca364`); 106 tests / 387 assertions, main CI
   run #120 green. MH gave final Phase 1 approval on 2026-12-17 and approved Phase 2A.
 
+## Phase 2B status
+
+- [x] P2B-01 Product editor (dietary tags, allergens, verification) — PR #26
+- [x] P2B-02 Secure QR ordering + order tracking + service requests — PR #27
+- [x] P2B-03 Floor plan (states, open/bill/transfer/close, requests) — PR #27
+- [x] P2B-04 Full KDS (stations, expo, timers, 86 sync, sound) — PR #28
+- [x] P2B-05 Reverb realtime with polling fallback + live badge — PR #29
+- [x] E2E evidence + portfolio release — PR #30 (open; CI billing-blocked)
+- [x] Phase 2B audit (`docs/PHASE-2B-AUDIT.md`) — conditionally accepted
+  2026-12-18; corrective pass: QR guest session binding with revocation
+  on rotation/closure/transfer/merge, per-action Livewire authorization,
+  fingerprint-stable QR submission keys + partial unique indexes +
+  PostgreSQL concurrency tests, floor-plan merge interface, real-Reverb
+  local verification (11/11), corrected E2E payment assertions.
+  Locally verified on PostgreSQL 16 (172 tests / 765 assertions);
+  CI verification pending until the GitHub Actions billing block clears.
+
 ## Next task
 
-Phase 2A (public site/CMS) is approved and in progress; Phase 2B stays
-blocked until MH approves the Phase 2A audit.
-until MH explicitly approves. No hosting purchase or production
-deployment without MH's explicit approval.
+MH resolves the GitHub Actions billing block (Settings → Billing &
+plans); PR #30 then runs CI and merges only on green checks. Phase 2C,
+hosting purchases and production deployment stay blocked until MH
+explicitly approves.
 
 ## Known limitations
 
@@ -56,10 +73,10 @@ deployment without MH's explicit approval.
   physical thermal hardware.
 - Screenshot evidence is captured at 1440×900 desktop and 390×844
   mobile; other viewports are overflow-asserted but not pictured.
-- Kitchen display refreshes on interaction; Reverb realtime updates
-  arrive with Phase 2B.
-- QR guest ordering is Phase 2B; Phase 1 generates and verifies table
-  QR tokens only.
+- Realtime requires Reverb + a queue worker; without them the UI
+  degrades to polling with a visible badge (verified locally).
+- QR guest identity is the browser session bound to one dining
+  session and token generation; a new device must rescan the table QR.
 - Redis queue survival is proven for connectivity outages with data
   retained; dataset-loss survival requires production AOF persistence
   (ADR-0011). Cache failover keeps sessions and cache available during

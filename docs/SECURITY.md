@@ -32,3 +32,19 @@ PHP runs the latest stable patch; CI runs `composer audit` on every push.
 Phase 0 baseline: nightly `pg_dump` + restore drill verified in CI
 (restored counts and relationships asserted); object-storage backups and
 PITR arrive with hosting (P0-10).
+
+
+## QR guest sessions (Phase 2B corrective pass)
+
+A QR scan binds the guest's browser session to one dining session
+and one token generation (`QrGuestBinding`). Every guest action
+and tracking request revalidates the table, the current token hash
+and the bound session. Rotating a table token, closing the
+session, transferring it or merging it into another revokes guest
+actions and realtime channel access immediately; a previous guest
+can never reach a later session at the same table. The closed
+session stays visible to its own guest as a read-only summary.
+Livewire identifiers for tenant/table/order are locked and
+re-derived server-side; KDS and floor-plan actions enforce
+role abilities (`kitchen.operate`, `floor.session`) and branch
+scope on every call.
