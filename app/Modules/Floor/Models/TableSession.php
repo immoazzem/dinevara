@@ -90,6 +90,12 @@ class TableSession extends Model
         return $this->hasMany(TableSessionEvent::class);
     }
 
+    /** True when this session was merged into another session. */
+    public function wasMergedOut(): bool
+    {
+        return $this->events()->where('event', 'merged_out')->exists();
+    }
+
     public function isActive(): bool
     {
         return in_array($this->status, self::ACTIVE_STATUSES, true);
