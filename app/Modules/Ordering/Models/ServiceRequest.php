@@ -8,6 +8,7 @@ use App\Modules\Ordering\Events\ServiceRequestChanged;
 use App\Modules\Tenancy\BelongsToTenant;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use Illuminate\Database\QueryException;
 
 /**
  * A guest service request (waiter call or bill request). While one is
@@ -53,14 +54,24 @@ class ServiceRequest extends Model
             return $existing;
         }
 
-        $request = self::create([
-            'tenant_id' => $session->tenant_id,
-            'branch_id' => $session->branch_id,
-            'table_session_id' => $session->id,
-            'type' => $type,
-            'status' => 'open',
-            'source' => $source,
-        ]);
+        try {
+            $request = self::create([
+                'tenant_id' => $session->tenant_id,
+                'branch_id' => $session->branch_id,
+                'table_session_id' => $session->id,
+                'type' => $type,
+                'status' => 'open',
+                'source' => $source,
+            ]);
+        } catch (QueryException) {
+            // Concurrent duplicate: the partial unique index kept
+            // exactly one open request; return the winner.
+            return self::query()
+                ->where('table_session_id', $session->id)
+                ->where('type', $type)
+                ->whereIn('status', ['open', 'acknowledged'])
+                ->firstOrFail();
+        }
 
         ServiceRequestChanged::dispatch($request);
 
