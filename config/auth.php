@@ -1,5 +1,6 @@
 <?php
 
+use App\Modules\Customers\Models\Customer;
 use App\Modules\Identity\Models\User;
 
 return [
@@ -48,6 +49,12 @@ return [
         'qr-guest' => [
             'driver' => 'qr-guest',
         ],
+
+        // Tenant-scoped customer accounts (P2C-01): phone-first.
+        'customer' => [
+            'driver' => 'session',
+            'provider' => 'customers',
+        ],
     ],
 
     /*
@@ -71,6 +78,11 @@ return [
         'users' => [
             'driver' => 'eloquent',
             'model' => env('AUTH_MODEL', User::class),
+        ],
+
+        'customers' => [
+            'driver' => 'eloquent',
+            'model' => Customer::class,
         ],
 
         // 'users' => [
