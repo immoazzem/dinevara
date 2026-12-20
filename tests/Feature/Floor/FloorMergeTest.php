@@ -1,5 +1,6 @@
 <?php
 
+use App\Modules\Billing\Actions\BillingActions;
 use App\Modules\Floor\Actions\TableSessionActions;
 use App\Modules\Floor\Livewire\FloorPlan;
 use App\Modules\Floor\Models\Branch;
@@ -12,6 +13,7 @@ use App\Modules\Platform\Models\Tenant;
 use App\Modules\Tenancy\TenantContext;
 use Database\Seeders\ScreenshotSeeder;
 use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
 use Livewire\Livewire;
 
 /**
@@ -78,4 +80,53 @@ test('floor plan requires the floor.session ability', function () {
     Livewire::test(FloorPlan::class)
         ->call('selectTable', $t1->id)
         ->assertForbidden();
+});
+
+test('merge is rejected when either session has an unpaid invoice', function () {
+    [$t1, $t2, $s1, $s2] = floorMergeWorld();
+    $invoice = app(BillingActions::class)->issueForSession($s1->fresh());
+
+    expect(fn () => app(TableSessionActions::class)->merge($s1->fresh(), $s2->fresh(), null))
+        ->toThrow(ValidationException::class, 'Sessions with issued invoices cannot be merged');
+
+    // Nothing moved and the balance is intact — no bypass.
+    expect($s1->fresh()->status)->not->toBe('closed')
+        ->and($invoice->fresh()->table_session_id)->toBe($s1->id)
+        ->and($invoice->fresh()->balance_minor_cache)->toBe($invoice->total_minor);
+});
+
+test('merge is rejected with partially paid and with paid invoices', function () {
+    [$t1, $t2, $s1, $s2] = floorMergeWorld();
+    $billing = app(BillingActions::class);
+    $invoice = $billing->issueForSession($s2->fresh());
+
+    $billing->recordPayment($t2->branch, 'cash', 10000, [$invoice->id => 10000], (string) Str::uuid(), null, 10000);
+    expect($invoice->fresh()->balance_minor_cache)->toBeGreaterThan(0)
+        ->and(fn () => app(TableSessionActions::class)->merge($s1->fresh(), $s2->fresh(), null))
+        ->toThrow(ValidationException::class, 'Sessions with issued invoices cannot be merged');
+
+    $remaining = $invoice->fresh()->balance_minor_cache;
+    $billing->recordPayment($t2->branch, 'cash', $remaining, [$invoice->id => $remaining], (string) Str::uuid(), null, $remaining);
+    expect($invoice->fresh()->status)->toBe('paid')
+        ->and(fn () => app(TableSessionActions::class)->merge($s1->fresh(), $s2->fresh(), null))
+        ->toThrow(ValidationException::class, 'Sessions with issued invoices cannot be merged')
+        ->and($invoice->fresh()->table_session_id)->toBe($s2->id);
+});
+
+test('merge proceeds when the only invoice is voided', function () {
+    [$t1, $t2, $s1, $s2, $o1] = floorMergeWorld();
+    $membership = TenantMembership::withoutTenantScope()
+        ->where('tenant_id', $s1->tenant_id)
+        ->where('role', 'owner')
+        ->firstOrFail();
+    $billing = app(BillingActions::class);
+    $invoice = $billing->issueForSession($s1->fresh());
+    $billing->voidInvoice($invoice, 'Wrong table', $membership);
+
+    $merged = app(TableSessionActions::class)->merge($s1->fresh(), $s2->fresh(), $membership);
+
+    expect($merged->id)->toBe($s2->id)
+        ->and($o1->fresh()->table_session_id)->toBe($s2->id)
+        ->and($invoice->fresh()->table_session_id)->toBe($s1->id)
+        ->and($invoice->fresh()->status)->toBe('voided');
 });
