@@ -8,8 +8,10 @@ use App\Modules\Billing\Models\Payment;
 use App\Modules\Billing\Models\Refund;
 use App\Modules\Floor\Models\Branch;
 use App\Modules\Ordering\Models\Order;
+use App\Support\BusinessDate;
 use App\Support\Money;
 use Carbon\Carbon;
+use Carbon\CarbonImmutable;
 use Carbon\CarbonInterface;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
@@ -23,10 +25,32 @@ use Illuminate\Support\Facades\DB;
  * (largest-remainder, integer paisa). Item, category and
  * financial reports therefore reconcile exactly:
  *   Σ item net revenue = Σ (invoice subtotal − discount) − refunded food share
- * Split invoices contribute their own lines once. Placed-order
- * analytics (order counts by hour) are reported separately from
- * sales revenue and exclude cancelled orders. Hours are
- * branch-local (branch timezone, default Asia/Dhaka).
+ *
+ * Split bills: even-split invoice lines repeat the order item
+ * (with its full quantity, for receipt display) on every share
+ * invoice while the money is allocated across shares. Item and
+ * category reporting therefore count each order item's physical
+ * quantity exactly once (first non-voided line wins) while
+ * revenue sums the allocated line amounts. Refunds reduce
+ * revenue, never quantity: the items were sold.
+ *
+ * Two refund attributions, deliberately distinct:
+ *  - Sale-date reporting (item/category revenue, peak-hour
+ *    sales): a paid refund is netted against the original
+ *    invoice's business date/hour, so a day's sales show what
+ *    was ultimately kept from that day's trading.
+ *  - Refund-date reporting (dashboard and financial "refunded"
+ *    column): a paid refund is grouped by the business date
+ *    on which it was paid, using the branch timezone and
+ *    business-day cutoff (default 04:00) — a refund paid at
+ *    02:00 local belongs to the previous business date.
+ * Over any range covering both the sale and its refund the two
+ * attributions reconcile to the same totals; per-date rows may
+ * differ by timing, which is the point of showing both.
+ *
+ * Placed-order analytics (order counts by hour) are reported
+ * separately from sales revenue and exclude cancelled orders.
+ * Hours are branch-local (branch timezone, default Asia/Dhaka).
  */
 class ReportsService
 {
@@ -44,10 +68,8 @@ class ReportsService
             ->where('order_status', '!=', 'cancelled')
             ->get();
 
-        $refunded = (int) Refund::query()
-            ->where('branch_id', $branch->id)
-            ->where('status', 'paid')
-            ->whereDate('paid_at', $businessDate)
+        $refunded = (int) $this->refundsByBusinessDate($branch, $businessDate, $businessDate)
+            ->get($businessDate->toDateString(), collect())
             ->sum('amount_minor');
 
         $gross = (int) $invoices->sum('total_minor');
@@ -66,7 +88,34 @@ class ReportsService
         ];
     }
 
-    /** One row per business date in range, with refunds paid that date. */
+    /**
+     * Paid refunds grouped by the business date they were paid
+     * on (branch timezone + business-day cutoff), restricted to
+     * business dates in [$from, $to]. The paid_at window is
+     * widened by two days on each side so timezone/cutoff
+     * shifts cannot drop a refund whose business date is in
+     * range; grouping then decides membership exactly.
+     *
+     * @return Collection<string, \Illuminate\Database\Eloquent\Collection<int, Refund>>
+     */
+    private function refundsByBusinessDate(Branch $branch, CarbonInterface $from, CarbonInterface $to): Collection
+    {
+        $fromDate = $from->toDateString();
+        $toDate = $to->toDateString();
+
+        $grouped = Refund::query()
+            ->where('branch_id', $branch->id)
+            ->where('status', 'paid')
+            ->where('paid_at', '>=', $from->copy()->subDays(2)->startOfDay())
+            ->where('paid_at', '<', $to->copy()->addDays(3)->startOfDay())
+            ->get()
+            ->groupBy(fn (Refund $r) => BusinessDate::forBranch($branch, CarbonImmutable::parse((string) $r->paid_at)))
+            ->filter(fn ($group, string $date) => $date >= $fromDate && $date <= $toDate);
+
+        return collect($grouped->all());
+    }
+
+    /** One row per business date in range, with refunds paid that business date. */
     public function financial(Branch $branch, CarbonInterface $from, CarbonInterface $to): Collection
     {
         $rows = Invoice::query()
@@ -80,13 +129,7 @@ class ReportsService
             ->get()
             ->keyBy(fn ($r) => Carbon::parse((string) $r->business_date)->toDateString());
 
-        $refunds = Refund::query()
-            ->where('branch_id', $branch->id)
-            ->where('status', 'paid')
-            ->where('paid_at', '>=', $from->copy()->startOfDay())
-            ->where('paid_at', '<', $to->copy()->addDay()->startOfDay())
-            ->get()
-            ->groupBy(fn (Refund $r) => Carbon::parse((string) $r->paid_at)->toDateString());
+        $refunds = $this->refundsByBusinessDate($branch, $from, $to);
 
         $dates = $rows->keys()->merge($refunds->keys())->unique()->sort()->values();
 
@@ -169,7 +212,7 @@ class ReportsService
     {
         $net = $this->netLineRevenue($branch, $from, $to);
 
-        /** @var iterable<object{line_id: int, product_id: int, name_snapshot_en: string, name_snapshot_bn: string, qty: int}> $lines */
+        /** @var iterable<object{line_id: int, order_item_id: int, product_id: int, name_snapshot_en: string, name_snapshot_bn: string, qty: int}> $lines */
         $lines = DB::table('invoice_lines')
             ->join('invoices', 'invoices.id', '=', 'invoice_lines.invoice_id')
             ->join('order_items', 'order_items.id', '=', 'invoice_lines.order_item_id')
@@ -177,11 +220,15 @@ class ReportsService
             ->where('invoices.business_date', '>=', $from->toDateString())
             ->where('invoices.business_date', '<', $to->copy()->addDay()->toDateString())
             ->where('invoices.status', '!=', 'voided')
-            ->select('invoice_lines.id as line_id', 'order_items.product_id', 'order_items.name_snapshot_en', 'order_items.name_snapshot_bn', 'invoice_lines.qty')
+            ->select('invoice_lines.id as line_id', 'invoice_lines.order_item_id', 'order_items.product_id', 'order_items.name_snapshot_en', 'order_items.name_snapshot_bn', 'invoice_lines.qty')
             ->get();
 
         /** @var array<string, array{product_id: int, name_snapshot_en: string, name_snapshot_bn: string, qty: int, revenue: int}> $grouped */
         $grouped = [];
+        // Even-split invoices repeat an order item (full qty) on
+        // every share; count its physical quantity once while
+        // revenue sums each share's allocated amount.
+        $countedItems = [];
         foreach ($lines as $line) {
             $key = $line->product_id.'|'.$line->name_snapshot_en.'|'.$line->name_snapshot_bn;
             $grouped[$key] ??= [
@@ -191,7 +238,10 @@ class ReportsService
                 'qty' => 0,
                 'revenue' => 0,
             ];
-            $grouped[$key]['qty'] += (int) $line->qty;
+            if (! isset($countedItems[(int) $line->order_item_id])) {
+                $countedItems[(int) $line->order_item_id] = true;
+                $grouped[$key]['qty'] += (int) $line->qty;
+            }
             $grouped[$key]['revenue'] += $net[(int) $line->line_id] ?? 0;
         }
 
@@ -206,7 +256,7 @@ class ReportsService
     {
         $net = $this->netLineRevenue($branch, $from, $to);
 
-        /** @var iterable<object{line_id: int, name_en: string, name_bn: string, qty: int}> $lines */
+        /** @var iterable<object{line_id: int, order_item_id: int, name_en: string, name_bn: string, qty: int}> $lines */
         $lines = DB::table('invoice_lines')
             ->join('invoices', 'invoices.id', '=', 'invoice_lines.invoice_id')
             ->join('order_items', 'order_items.id', '=', 'invoice_lines.order_item_id')
@@ -216,11 +266,12 @@ class ReportsService
             ->where('invoices.business_date', '>=', $from->toDateString())
             ->where('invoices.business_date', '<', $to->copy()->addDay()->toDateString())
             ->where('invoices.status', '!=', 'voided')
-            ->select('invoice_lines.id as line_id', 'categories.name_en', 'categories.name_bn', 'invoice_lines.qty')
+            ->select('invoice_lines.id as line_id', 'invoice_lines.order_item_id', 'categories.name_en', 'categories.name_bn', 'invoice_lines.qty')
             ->get();
 
         /** @var array<string, array{name_en: string, name_bn: string, qty: int, revenue: int}> $grouped */
         $grouped = [];
+        $countedItems = [];
         foreach ($lines as $line) {
             $key = $line->name_en.'|'.$line->name_bn;
             $grouped[$key] ??= [
@@ -229,7 +280,10 @@ class ReportsService
                 'qty' => 0,
                 'revenue' => 0,
             ];
-            $grouped[$key]['qty'] += (int) $line->qty;
+            if (! isset($countedItems[(int) $line->order_item_id])) {
+                $countedItems[(int) $line->order_item_id] = true;
+                $grouped[$key]['qty'] += (int) $line->qty;
+            }
             $grouped[$key]['revenue'] += $net[(int) $line->line_id] ?? 0;
         }
 
