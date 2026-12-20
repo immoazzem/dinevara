@@ -61,6 +61,112 @@ async function assertNoOverflow(page, label) {
   }
 }
 
+// Visual regression: stat values must neither clip inside their
+// card nor overlap a neighbouring card, including with realistic
+// large monetary values.
+async function assertStatsLayout(page, label, { largeValues = false } = {}) {
+  const report = await page.evaluate((useLarge) => {
+    const values = [...document.querySelectorAll('[data-stat-value]')];
+    if (useLarge) {
+      for (const el of values) el.textContent = '৳1,234,567.89';
+    }
+    const clipped = [];
+    const boxes = [];
+    for (const el of values) {
+      if (el.scrollWidth > el.clientWidth + 1 || el.scrollHeight > el.clientHeight + 4) {
+        clipped.push(`${el.textContent.trim()} scroll=${el.scrollWidth}x${el.scrollHeight} client=${el.clientWidth}x${el.clientHeight}`);
+      }
+      boxes.push(el.getBoundingClientRect());
+    }
+    const overlaps = [];
+    for (let i = 0; i < boxes.length; i++) {
+      for (let j = i + 1; j < boxes.length; j++) {
+        const a = boxes[i];
+        const b = boxes[j];
+        if (a.left < b.right - 1 && b.left < a.right - 1 && a.top < b.bottom - 1 && b.top < a.bottom - 1) {
+          overlaps.push(`values ${i} and ${j}`);
+        }
+      }
+    }
+    return { count: values.length, clipped, overlaps };
+  }, largeValues);
+  if (report.count === 0) fail(`${label}: no [data-stat-value] elements found`);
+  for (const c of report.clipped) fail(`${label}: clipped stat value ${c}`);
+  for (const o of report.overlaps) fail(`${label}: overlapping stat values (${o})`);
+  if (report.clipped.length === 0 && report.overlaps.length === 0) {
+    console.log(`stats layout ok (${label}${largeValues ? ', large values' : ''}): ${report.count} values`);
+  }
+}
+
+// Visual regression: the active tab must be visibly distinct —
+// an opaque accent background, not white-on-transparent.
+async function assertActiveTabVisible(page, label) {
+  const result = await page.evaluate(() => {
+    const active = document.querySelector('[role="tab"][aria-selected="true"]');
+    const inactive = document.querySelector('[role="tab"][aria-selected="false"]');
+    if (!active) return { error: 'no active tab' };
+    const a = getComputedStyle(active);
+    const i = inactive ? getComputedStyle(inactive) : null;
+    return {
+      bg: a.backgroundColor,
+      color: a.color,
+      inactiveBg: i ? i.backgroundColor : null,
+      height: active.getBoundingClientRect().height,
+    };
+  });
+  if (result.error) { fail(`${label}: ${result.error}`); return; }
+  if (result.bg === 'rgba(0, 0, 0, 0)' || result.bg === 'transparent') {
+    fail(`${label}: active tab background is transparent (${result.bg})`);
+  }
+  if (result.inactiveBg !== null && result.bg === result.inactiveBg) {
+    fail(`${label}: active tab background matches inactive tab (${result.bg})`);
+  }
+  if (result.height < 44) fail(`${label}: active tab touch target ${result.height}px < 44px`);
+  console.log(`active tab ok (${label}): bg=${result.bg} height=${Math.round(result.height)}`);
+}
+
+// Financial transparency: tracking breakdown rows must reconcile
+// exactly in paisa: subtotal − discounts + service + VAT (when
+// exclusive) + delivery = total.
+async function assertTrackingBreakdown(page, label) {
+  const rows = await page.evaluate(() => {
+    const out = {};
+    for (const el of document.querySelectorAll('[data-testid="tracking-breakdown"] [data-kind]')) {
+      out[el.dataset.kind] = { amount: parseInt(el.dataset.amount, 10), inclusive: el.dataset.inclusive === '1' };
+    }
+    return out;
+  });
+  const get = (k) => (rows[k] ? rows[k].amount : 0);
+  if (!rows.subtotal || !rows.total) { fail(`${label}: tracking breakdown missing subtotal/total`); return; }
+  const vat = rows.vat && !rows.vat.inclusive ? rows.vat.amount : 0;
+  const recomputed = get('subtotal') - get('discount') - get('loyalty') + get('service') + vat + get('delivery');
+  if (recomputed !== rows.total.amount) {
+    fail(`${label}: breakdown does not reconcile: recomputed=${recomputed} total=${rows.total.amount} rows=${JSON.stringify(rows)}`);
+  } else {
+    console.log(`tracking breakdown reconciles (${label}): total=${rows.total.amount} paisa`);
+  }
+  if (get('delivery') > 0 && get('service') === 0 && !rows.service) {
+    console.log(`note (${label}): delivery order without a service-charge row (service charge not configured)`);
+  }
+}
+
+// Touch targets: every visible button on the page must be at
+// least 44px tall (WCAG target size).
+async function assertTouchTargets(page, label) {
+  const small = await page.evaluate(() => {
+    const bad = [];
+    for (const el of document.querySelectorAll('button')) {
+      const r = el.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0 && r.height < 44) {
+        bad.push(`${(el.textContent || '').trim().slice(0, 24)} h=${Math.round(r.height)}`);
+      }
+    }
+    return bad;
+  });
+  for (const b of small) fail(`${label}: touch target below 44px: ${b}`);
+  if (small.length === 0) console.log(`touch targets ok (${label})`);
+}
+
 async function goto(page, path, label, opts = {}) {
   const url = path.startsWith('http') ? path : `${base}${path}`;
   const response = await page.goto(url, { waitUntil: 'load' });
@@ -528,6 +634,10 @@ await shot(page, 'cms-media-uploaded');
   await gp.waitForTimeout(2000);
   if (!gp.url().includes('/order/')) fail(`online order: expected tracking redirect, at ${gp.url()}`);
   await requireVisible(gp, gp.getByText(/ট্র্যাক|Track|অর্ডার/).first(), 'online tracking status');
+  await assertTrackingBreakdown(gp, 'online tracking mobile');
+  await assertTouchTargets(gp, 'online tracking mobile');
+  const bnFont = await gp.evaluate(() => getComputedStyle(document.body).fontFamily);
+  if (!/Noto Sans Bengali|Hind Siliguri/.test(bnFont)) fail(`online tracking: Bengali font missing from stack (${bnFont})`);
   await shot(gp, 'online-tracking-mobile');
 
   // Reservation booking for tomorrow evening.
@@ -574,18 +684,51 @@ await shot(page, 'cms-media-uploaded');
 
 // Staff: online orders board, reservations board, reports.
 await goto(page, '/staff/online-orders', 'online orders board');
+await assertNoOverflow(page, 'online orders board desktop');
+await assertTouchTargets(page, 'online orders board desktop');
 await shot(page, 'staff-online-orders');
 await goto(page, '/staff/reservations', 'reservations board');
+await assertNoOverflow(page, 'reservations board desktop');
+await assertTouchTargets(page, 'reservations board desktop');
 await shot(page, 'staff-reservations');
 await goto(page, '/staff/reports', 'reports dashboard');
 await requireVisible(page, page.getByText('Gross sales').first(), 'reports dashboard');
+await assertNoOverflow(page, 'reports dashboard desktop');
+await assertStatsLayout(page, 'reports dashboard desktop');
+await assertActiveTabVisible(page, 'reports dashboard desktop');
 await shot(page, 'reports-dashboard');
-await page.getByRole('button', { name: 'Financial' }).click();
+// Large-value layout check runs after the evidence capture so
+// the screenshot keeps the real figures.
+await assertStatsLayout(page, 'reports dashboard desktop', { largeValues: true });
+await page.getByRole('tab', { name: 'Financial' }).click();
 await page.waitForTimeout(800);
+await assertActiveTabVisible(page, 'reports financial tab');
 await shot(page, 'reports-financial');
-await page.getByRole('button', { name: 'Peak hours' }).click();
+await page.getByRole('tab', { name: 'Peak hours' }).click();
 await page.waitForTimeout(800);
 await shot(page, 'reports-peak-hours');
+
+// Reports + boards on a phone viewport: same layout guarantees.
+{
+  const mctx = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const mp = await mctx.newPage();
+  // Reuse the staff session cookies from the desktop context.
+  await mctx.addCookies(await desktop.cookies());
+  await goto(mp, '/staff/reports', 'reports dashboard mobile');
+  await requireVisible(mp, mp.getByText('Gross sales').first(), 'reports dashboard mobile');
+  await assertNoOverflow(mp, 'reports dashboard mobile');
+  await assertStatsLayout(mp, 'reports dashboard mobile');
+  await assertActiveTabVisible(mp, 'reports dashboard mobile');
+  await shot(mp, 'reports-dashboard-mobile');
+  await assertStatsLayout(mp, 'reports dashboard mobile', { largeValues: true });
+  await goto(mp, '/staff/online-orders', 'online orders board mobile');
+  await assertNoOverflow(mp, 'online orders board mobile');
+  await shot(mp, 'staff-online-orders-mobile');
+  await goto(mp, '/staff/reservations', 'reservations board mobile');
+  await assertNoOverflow(mp, 'reservations board mobile');
+  await shot(mp, 'staff-reservations-mobile');
+  await mctx.close();
+}
 
 // Mobile performance budget: measured navigation timing and
 // transferred bytes, not just overflow.
