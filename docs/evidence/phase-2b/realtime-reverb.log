@@ -1,0 +1,13 @@
+PASS  staff private channel subscription
+PASS  order.placed delivered to staff channel — {"order_id":3,"channel":"pos","table_session_id":null}
+PASS  foreign tenant channel refused
+PASS  guest tracking binds session — status 200
+PASS  guest qr-session subscription
+PASS  ticket.updated delivered to guest channel
+PASS  guest foreign session channel refused
+PASS  no delivery while disconnected
+PASS  polling fallback serves current state over HTTP
+PASS  reconnection resubscribes
+PASS  event delivered after reconnection (state recovery)
+
+11/11 realtime checks passed
