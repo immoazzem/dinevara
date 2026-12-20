@@ -40,6 +40,17 @@ class QrMenu extends Component
     /** @var array<int, array{product_id: int, qty: int, modifiers: array<int>, note: string}> */
     public array $cart = [];
 
+    /**
+     * Idempotency UUID bound to this logical client request. It
+     * lives in the component state the browser carries, never in
+     * mutable server session storage: if the server commits an
+     * order but the response never reaches the browser, the
+     * browser still holds this UUID and its retry reuses it, so
+     * PlaceOrder returns the original order. The server rotates
+     * it only inside a success response the browser receives.
+     */
+    public string $submissionUuid = '';
+
     public ?int $selectedProductId = null;
 
     /** @var array<int> */
@@ -71,9 +82,9 @@ class QrMenu extends Component
         $this->locale = session('qr_locale:'.$tenantModel->id, $tenantModel->default_locale ?? 'bn');
 
         $this->ensureSession();
-        // Prepare the submission UUID up front so concurrent first
-        // submissions share one logical-order key.
-        $this->submissionKey();
+        // Prepare the client-held submission UUID up front so
+        // concurrent first submissions share one logical-order key.
+        $this->submissionUuid = (string) Str::uuid();
     }
 
     private function context(): TenantContext
@@ -149,32 +160,6 @@ class QrMenu extends Component
                 QrGuestBinding::bindSession($this->tenantId, $active->id);
             }
         }
-    }
-
-    /**
-     * The stable submission UUID for the guest's next logical
-     * order. It is generated before submitting, preserved across
-     * retries and concurrent submissions (double taps, lost
-     * responses), and rotated only after a confirmed success — so
-     * an intentional repeat order of the same dish gets a fresh
-     * UUID and is never mistaken for a retry.
-     */
-    private function submissionKey(): string
-    {
-        $stored = session('qr_submit:'.$this->tableId);
-        if (is_array($stored) && ! empty($stored['key'])) {
-            return (string) $stored['key'];
-        }
-
-        $key = (string) Str::uuid();
-        session(['qr_submit:'.$this->tableId => ['key' => $key]]);
-
-        return $key;
-    }
-
-    private function rotateSubmissionKey(): void
-    {
-        session(['qr_submit:'.$this->tableId => ['key' => (string) Str::uuid()]]);
     }
 
     public function setLocale(string $locale): void
@@ -257,10 +242,15 @@ class QrMenu extends Component
             return;
         }
 
-        // One stable UUID per logical order: retries and concurrent
-        // submissions of this attempt reuse it and PlaceOrder
-        // returns the original order; it rotates after success.
-        $idempotencyKey = $this->submissionKey();
+        // One stable UUID per logical client request: retries and
+        // concurrent submissions carrying it reuse it and
+        // PlaceOrder returns the original order. The UUID comes
+        // from the browser's component state, so a retry after a
+        // lost response still carries the original UUID.
+        if (! Str::isUuid($this->submissionUuid)) {
+            $this->submissionUuid = (string) Str::uuid();
+        }
+        $idempotencyKey = $this->submissionUuid;
 
         try {
             $order = app(PlaceOrder::class)->execute(
@@ -278,10 +268,12 @@ class QrMenu extends Component
             return;
         }
 
-        // Success confirmed: rotate to a fresh submission UUID so
-        // the guest's next intentional order — even the same dish
-        // again — is a new logical order, not a retry.
-        $this->rotateSubmissionKey();
+        // Rotate inside this success response only: a browser that
+        // receives it starts its next intentional order (even the
+        // same dish again) with a fresh UUID, while a browser that
+        // never receives it keeps the original UUID and its retry
+        // is deduplicated.
+        $this->submissionUuid = (string) Str::uuid();
         QrGuestBinding::bindSession($this->tenantId, $session->id);
         $this->cart = [];
 
