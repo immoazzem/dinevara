@@ -28,6 +28,8 @@ class RolePermissions
         'kitchen.operate' => ['owner', 'manager', 'kitchen'],
         'reports.view' => ['owner', 'manager', 'accountant'],
         'cms.edit' => ['owner', 'manager'],
+        'delivery.zones.manage' => ['owner', 'manager'],
+        'reviews.moderate' => ['owner', 'manager'],
     ];
 
     public static function allows(?TenantMembership $membership, string $ability): bool
