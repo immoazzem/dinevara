@@ -1,4 +1,4 @@
-<div class="mx-auto max-w-4xl">
+<div class="mx-auto w-full max-w-6xl">
     <h1 class="text-2xl font-bold tracking-tight">Reservations — {{ $branch->name }}</h1>
     <p class="mt-1 text-sm opacity-70">Today's bookings and the waitlist. Seating opens a real table session.</p>
 
