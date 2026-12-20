@@ -15,6 +15,7 @@ use App\Modules\Ordering\Actions\PlaceOrder;
 use App\Modules\Ordering\Models\DeliveryZone;
 use App\Modules\Platform\Models\Tenant;
 use App\Modules\Tenancy\TenantContext;
+use App\Modules\Tenancy\TenantSettings;
 use Illuminate\Database\Seeder;
 use Illuminate\Support\Str;
 
@@ -34,6 +35,14 @@ class ScreenshotSeeder extends Seeder
         $branch = Branch::query()->where('tenant_id', $tenant->id)->where('slug', 'main')->firstOrFail();
         app(TenantContext::class)->set($tenant);
         app(TenantContext::class)->setBranch($branch);
+
+        // Realistic billing configuration for evidence: 5%
+        // service charge and 5% VAT included in prices, so
+        // receipts and the tracking breakdown show every
+        // financial component.
+        app(TenantSettings::class)->set('billing.service_charge_bp', 500);
+        app(TenantSettings::class)->set('billing.vat_rate_bp', 500);
+        app(TenantSettings::class)->set('billing.vat_mode', 'inclusive');
 
         $register = CashRegister::create(['tenant_id' => $tenant->id, 'branch_id' => $branch->id, 'name' => 'Counter']);
         app(CashActions::class)->openRegister($register, 100000, null);
