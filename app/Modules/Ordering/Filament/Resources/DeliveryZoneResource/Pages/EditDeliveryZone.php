@@ -14,4 +14,11 @@ class EditDeliveryZone extends EditRecord
     {
         return [DeleteAction::make()];
     }
+
+    protected function mutateFormDataBeforeSave(array $data): array
+    {
+        DeliveryZoneResource::assertBranchPermitted((int) $data['branch_id']);
+
+        return $data;
+    }
 }
