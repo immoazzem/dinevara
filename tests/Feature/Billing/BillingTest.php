@@ -183,10 +183,14 @@ test('cash reconciliation counts payments and refunds exactly once', function ()
     app(BillingActions::class)->approveRefund($refund, $manager);
     app(BillingActions::class)->payRefund($refund);
 
-    // refund counted once: 128000 - 8000 = 120000
+    // refund counted once: 128000 - 8000 = 120000. A refund
+    // returns money to the customer; it never reopens the
+    // invoice balance for a second collection (Phase 2C
+    // corrective pass, item 2).
     expect($cashSession->fresh()->expectedCashMinor())->toBe(120000)
         ->and($invoice->fresh()->status)->toBe('partially_refunded')
-        ->and($invoice->fresh()->balance_minor_cache)->toBe(8000);
+        ->and($invoice->fresh()->balance_minor_cache)->toBe(0)
+        ->and($invoice->fresh()->paid_minor_cache)->toBe(20000);
 
     $closed = app(CashActions::class)->closeRegister($cashSession, 120000, null);
     expect($closed->variance_minor)->toBe(0);
