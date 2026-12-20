@@ -62,16 +62,36 @@ captured cms-preview
 captured public-home-published
 captured cms-media-uploaded
 captured online-order-mobile
+tracking breakdown reconciles (online tracking mobile): total=64800 paisa
+touch targets ok (online tracking mobile)
 captured online-tracking-mobile
 captured reservation-booking-mobile
 captured reservation-manage-mobile
 captured customer-account-mobile
 captured customer-loyalty-mobile
+no overflow (online orders board desktop): 1440 <= 1440
+touch targets ok (online orders board desktop)
 captured staff-online-orders
+no overflow (reservations board desktop): 1440 <= 1440
+touch targets ok (reservations board desktop)
 captured staff-reservations
+no overflow (reports dashboard desktop): 1440 <= 1440
+stats layout ok (reports dashboard desktop): 9 values
+active tab ok (reports dashboard desktop): bg=rgb(20, 83, 45) height=44
 captured reports-dashboard
+stats layout ok (reports dashboard desktop, large values): 9 values
+active tab ok (reports financial tab): bg=rgb(20, 83, 45) height=44
 captured reports-financial
 captured reports-peak-hours
-PERF mobile home: domContentLoaded=223ms load=279ms bytes=164062 requests=4
-PERF mobile menu: domContentLoaded=229ms load=272ms bytes=157476 requests=4
+no overflow (reports dashboard mobile): 390 <= 390
+stats layout ok (reports dashboard mobile): 9 values
+active tab ok (reports dashboard mobile): bg=rgb(20, 83, 45) height=44
+captured reports-dashboard-mobile
+stats layout ok (reports dashboard mobile, large values): 9 values
+no overflow (online orders board mobile): 390 <= 390
+captured staff-online-orders-mobile
+no overflow (reservations board mobile): 390 <= 390
+captured staff-reservations-mobile
+PERF mobile home: domContentLoaded=349ms load=349ms bytes=166512 requests=4
+PERF mobile menu: domContentLoaded=286ms load=348ms bytes=159626 requests=3
 Visual CI validation passed.

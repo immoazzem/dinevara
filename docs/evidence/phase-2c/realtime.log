@@ -1,5 +1,5 @@
 PASS  staff private channel subscription
-PASS  order.placed delivered to staff channel — {"order_id":4,"channel":"pos","table_session_id":null}
+PASS  order.placed delivered to staff channel — {"order_id":3,"channel":"pos","table_session_id":null}
 PASS  foreign tenant channel refused
 PASS  guest tracking binds session — status 200
 PASS  guest qr-session subscription
