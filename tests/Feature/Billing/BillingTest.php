@@ -33,9 +33,21 @@ function billingWorld(): array
     $table = DiningTable::create(['tenant_id' => $tenant->id, 'branch_id' => $branch->id, 'name' => 'T1']);
     $session = app(TableSessionActions::class)->open($table, 2, null);
     $register = CashRegister::create(['tenant_id' => $tenant->id, 'branch_id' => $branch->id, 'name' => 'Counter']);
-    $cashSession = app(CashActions::class)->openRegister($register, 100000, null);
+    $cashSession = app(CashActions::class)->openRegister($register, 100000, $cashier);
 
     return [$tenant, $branch, $biryani, $kebab, $session, $cashSession];
+}
+
+/** A manager membership for restricted cash operations (close, Z-report). */
+function cashManager($tenant, $branch): TenantMembership
+{
+    return TenantMembership::create([
+        'tenant_id' => $tenant->id,
+        'user_id' => User::create(['name' => 'Cash Manager', 'email' => 'cash-manager-'.Str::random(6).'@test.local', 'password' => 'password'])->id,
+        'role' => 'manager',
+        'status' => 'active',
+        'branch_id' => $branch->id,
+    ]);
 }
 
 test('money math: percentages round half-up and splits sum exactly', function () {
@@ -173,7 +185,7 @@ test('split by items partitions the bill', function () {
 });
 
 test('cash reconciliation counts payments and refunds exactly once', function () {
-    [, $branch, $biryani, , $session, $cashSession] = billingWorld();
+    [$tenant, $branch, $biryani, , $session, $cashSession] = billingWorld();
     app(TenantSettings::class)->set('billing.vat_rate_bp', 0);
     app(TenantSettings::class)->set('billing.service_charge_bp', 0);
 
@@ -203,12 +215,12 @@ test('cash reconciliation counts payments and refunds exactly once', function ()
         ->and($invoice->fresh()->balance_minor_cache)->toBe(0)
         ->and($invoice->fresh()->paid_minor_cache)->toBe(20000);
 
-    $closed = app(CashActions::class)->closeRegister($cashSession, 120000, null);
+    $closed = app(CashActions::class)->closeRegister($cashSession, 120000, cashManager($tenant, $branch));
     expect($closed->variance_minor)->toBe(0);
 });
 
 test('z-report summarises the business date', function () {
-    [, $branch, $biryani, , $session] = billingWorld();
+    [$tenant, $branch, $biryani, , $session] = billingWorld();
     app(TenantSettings::class)->set('billing.vat_rate_bp', 500);
     app(TenantSettings::class)->set('billing.service_charge_bp', 0);
 
@@ -216,7 +228,7 @@ test('z-report summarises the business date', function () {
     $invoice = app(BillingActions::class)->issueForSession($session);
     app(BillingActions::class)->recordPayment($branch, 'bkash', $invoice->total_minor, [$invoice->id => $invoice->total_minor], (string) Str::uuid());
 
-    $report = app(CashActions::class)->zReport($branch->id, $invoice->business_date->toDateString());
+    $report = app(CashActions::class)->zReport($branch->id, $invoice->business_date->toDateString(), cashManager($tenant, $branch));
 
     expect($report['invoices_issued'])->toBe(1)
         ->and($report['vat_minor'])->toBe(1400)

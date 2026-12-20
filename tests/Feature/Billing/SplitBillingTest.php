@@ -118,7 +118,7 @@ test('split by items rejects duplicate, missing and empty groups', function () {
 });
 
 test('z-report counts split components once, equal to the original bill', function () {
-    [, $branch, $biryani, $kebab, $session] = billingWorld();
+    [$tenant, $branch, $biryani, $kebab, $session] = billingWorld();
     app(TenantSettings::class)->set('billing.vat_rate_bp', 500);
     app(TenantSettings::class)->set('billing.vat_mode', 'exclusive');
     app(TenantSettings::class)->set('billing.service_charge_bp', 500);
@@ -129,7 +129,7 @@ test('z-report counts split components once, equal to the original bill', functi
         app(BillingActions::class)->recordPayment($branch, 'bkash', $invoice->total_minor, [$invoice->id => $invoice->total_minor], (string) Str::uuid());
     }
 
-    $report = app(CashActions::class)->zReport($branch->id, BusinessDate::forBranch($branch));
+    $report = app(CashActions::class)->zReport($branch->id, BusinessDate::forBranch($branch), cashManager($tenant, $branch));
 
     expect($report['gross_subtotal_minor'])->toBe(94000)
         ->and($report['discounts_minor'])->toBe(9400)
