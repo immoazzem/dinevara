@@ -1,6 +1,6 @@
 # Current State
 
-Updated: 2026-12-20 (Phase 2B officially accepted after three corrective rounds; Phase 2C approved and implemented: P2C-01 customer accounts with phone-first OTP auth, P2C-02 online pickup/delivery ordering with zones/fees/minimums and token tracking, P2C-03 reservations + waitlist with seat-to-session integration, P2C-04 loyalty earn/redeem with void refunds and verified reviews with moderation, P2C-05 management reports with CSV exports, P2C-06 v1 audit; stacked PRs on the corrected Phase 2B code; PRs #30/#31 and the 2C stack stay unmerged until required CI checks pass — GitHub Actions billing-blocked (included minutes exhausted, reset 2027-01-01), so verification is local: PostgreSQL + SQLite suites, real-Reverb 11/11, Playwright E2E with inspected screenshots; merge order #31 → #30 → 2C stack; Phase 3/hosting/deployment blocked pending MH approval)
+Updated: 2026-12-20 (Phase 2B officially accepted; Phase 2C implemented and conditionally accepted after independent ChatGPT review; the ten-item corrective pass is complete and locally verified — atomic checkout, loyalty integrity, reservation/OTP concurrency, authorization policies, lifecycle guards, reporting reconciliation, tracking transparency, responsive UI with visual-regression assertions; revised audit `docs/PHASE-2C-AUDIT.md` §7 and `docs/V1-ACCEPTANCE-MATRIX.md` submitted for final review; PRs #30/#31, the 2C stack #32–#37 and the corrective PR stay unmerged until required CI checks pass — GitHub Actions billing-blocked (included minutes exhausted, reset 2027-01-01), so verification is local: PostgreSQL + SQLite suites, real-Reverb 11/11, Playwright E2E with inspected screenshots; merge order #31 → #30 → #32 → … → #37 → corrective; Phase 3/hosting/deployment blocked pending MH approval)
 
 ## Versions (verified)
 
@@ -58,12 +58,41 @@ Updated: 2026-12-20 (Phase 2B officially accepted after three corrective rounds;
   Locally verified on PostgreSQL 16 (172 tests / 765 assertions);
   CI verification pending until the GitHub Actions billing block clears.
 
+## Phase 2C status
+
+- [x] P2C-01 Customer accounts (OTP phone-first auth, addresses,
+  history/reorder) — PR #32
+- [x] P2C-02 Online pickup/delivery ordering (zones/fees/minimums,
+  token tracking) — PR #33
+- [x] P2C-03 Reservations + waitlist (seat→linked session) — PR #34
+- [x] P2C-04 Loyalty (earn once per paid invoice, 100pts=৳50, void
+  refunds) + verified reviews — PR #35
+- [x] P2C-05 Management reports + CSV — PR #36
+- [x] P2C-06 v1 audit + evidence — PR #37
+- [x] Phase 2C corrective pass (MH conditional acceptance
+  2026-12-20, ten items): atomic online checkout; loyalty
+  redemption capped to absorbable blocks with explicit
+  shared-table redeemer and refund/void reversal; reservation
+  table locking with PostgreSQL forked concurrency tests;
+  atomic single-use OTP with rate limits and production
+  fail-closed sender; `billing.charge` on cash collection plus
+  delivery-zone/review policies; completion guards and
+  paid+completed review eligibility; invoice-line reporting
+  reconciliation with branch-local peak hours; full tracking
+  financial breakdown; wide-layout dashboard/boards with E2E
+  visual-regression assertions. Revised audit:
+  `docs/PHASE-2C-AUDIT.md` §7; consolidated matrix:
+  `docs/V1-ACCEPTANCE-MATRIX.md`. Locally verified (PostgreSQL +
+  SQLite suites, Reverb 11/11, Playwright E2E); CI pending.
+
 ## Next task
 
-MH resolves the GitHub Actions billing block (Settings → Billing &
-plans); PR #30 then runs CI and merges only on green checks. Phase 2C,
-hosting purchases and production deployment stay blocked until MH
-explicitly approves.
+Independent review of the revised Phase 2C audit (§7) for final
+acceptance. When GitHub Actions minutes reset (2027-01-01) or MH
+raises the budget / provides a runner, CI runs on the open stack
+and PRs merge only on green checks, in order #31 → #30 → #32 →
+… → #37 → corrective. Phase 3, hosting purchases and production
+deployment stay blocked until MH explicitly approves.
 
 ## Known limitations
 

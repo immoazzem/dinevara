@@ -183,3 +183,210 @@ pest-postgres, pest-sqlite, realtime, e2e; 53 screenshots).
 - Running the same suite on two engines pays for itself:
   SQLite's identifier leniency hid a typo that PostgreSQL
   caught immediately.
+
+## 7. Corrective pass (2026-12-20, after conditional acceptance)
+
+ChatGPT independently reviewed PRs #32–#37, the implementation,
+verification logs and screenshots. Phase 2C was conditionally
+accepted pending one comprehensive corrective pass of ten
+items. This section is the revised audit for that pass; it
+supersedes the verification numbers in §2 where they differ.
+All previously accepted features are maintained; no unrelated
+architecture changes were made.
+
+### 7.1 Atomic online checkout (item 1) — locally verified
+
+Order creation, kitchen tickets, invoice issuance and loyalty
+redemption now run inside one transaction
+(`OnlineCheckout`): any failure rolls back all four, so an
+orphaned order without its invoice (or points spent without an
+order) is impossible. Duplicate submissions return the original
+order and its single invoice. Checkout is rate-limited per
+phone+IP, order notes are persisted, and line quantities are
+capped (1–100 per line, ≤50 lines). Regression tests prove
+rollback on loyalty failure and single-invoice duplicates
+(`Phase2cCorrectiveTest`).
+
+### 7.2 Loyalty financial integrity (item 2) — locally verified
+
+Redemption spends only whole point-blocks the bill can absorb
+after other discounts (`LoyaltyService::planRedemption`):
+unabsorbed points stay in the customer's balance instead of
+vanishing into a capped discount. The redeeming customer is
+pinned on the invoice (`invoices.loyalty_customer_id`); on a
+shared table with several customers, redemption requires an
+explicitly selected customer and earns credit only that
+customer. Refunds reverse loyalty proportionally to the
+cumulative paid refund (earn clawed back, redeemed points
+restored), idempotently; voids return redeemed points once
+(partial unique indexes enforce one earn / one redeem / one
+void-refund per invoice). A refund never reopens an invoice
+balance for a second collection — balance stays 0 while
+`paid_minor_cache` tracks net collected. Zero-total invoices
+are issued settled (`paid`) and earn 0 points. POS gained
+customer attachment (phone) so counter orders can redeem;
+splits with loyalty points are refused explicitly rather than
+silently dropping the points. Earn base remains the invoice
+total actually paid (post-discount, including service/VAT/
+delivery) — documented policy, unchanged.
+
+### 7.3 Reservation concurrency (item 3) — locally verified
+
+Table assignment locks candidate table rows and overlapping
+confirmed reservations inside one transaction, so two
+simultaneous bookings cannot receive the same table for
+overlapping slots; tables with an active session are excluded
+for bookings starting within 90 minutes. Seat, cancel,
+no-show, notify, waitlist-seat and expire re-check status
+under row lock. A genuine PostgreSQL forked concurrency test
+proves exactly one of two racers confirms for the last table.
+Public booking is rate-limited per phone+IP.
+
+### 7.4 Authentication (item 4) — locally verified
+
+OTP verification is atomic: the code row is locked, the
+attempt counter increments under the lock, and consumption is
+a conditional update — a forked PostgreSQL test proves two
+concurrent verifications of one code succeed exactly once.
+Issuing a replacement code consumes all previous unconsumed
+codes. Password login (5/min) and OTP verification (10/min)
+are rate-limited per tenant+phone+IP; password checks run a
+constant-time bcrypt comparison against a dummy hash so
+timing does not reveal registered numbers; new-customer names
+are validated before the code is consumed; inactive accounts
+are refused. In production the OTP sender fails closed
+(`UnconfiguredOtpSender` throws; the log sender also throws
+in production) until a real SMS provider is bound.
+
+### 7.5 Authorization (item 5) — locally verified
+
+Online cash collection now requires `billing.charge`.
+Delivery-zone management and review moderation gained explicit
+abilities (`delivery.zones.manage`, `reviews.moderate`;
+owner/manager) with policies enforcing tenant match and
+branch assignment; review create/delete are always refused
+for staff. Filament resources branch-scope their queries for
+branch-assigned memberships. The Gate now resolves the
+membership for the user being authorized instead of lending
+the context membership to another user. Tests cover
+unauthorized roles, cross-branch and cross-tenant attempts.
+
+### 7.6 Order lifecycle and reviews (item 6) — locally verified
+
+An online order can complete only when every non-voided item
+is served and its invoice balance is 0; completing twice is a
+no-op with a clear notice, and cancelled orders cannot
+complete. Verified reviews require a completed order with a
+settled (balance-0) invoice belonging to that customer —
+completed-but-unpaid is refused.
+
+### 7.7 Reporting accuracy (item 7) — locally verified
+
+Item and category revenue now derive from invoice lines of
+non-voided invoices: line net minus its largest-remainder
+share of the invoice's paid refunds (food share proportional
+to food net over invoice total). Split invoices contribute
+their own lines once; voided invoices and cancelled orders
+contribute nothing. The financial report adds refunded and
+net totals; the dashboard adds Refunded/Net cards. Peak
+hours use branch-local time (branch timezone, default
+Asia/Dhaka) and separate placed-order counts from sales
+revenue (by invoice issue hour, net of refunds). A
+reconciliation test recomputes expected item revenue
+independently from invoice records and matches it exactly.
+CSV exports sanitize spreadsheet formula injection; the
+reports route carries `can:reports.view` middleware and the
+date range is validated and bounded to 366 days.
+
+### 7.8 Customer-facing financial transparency (item 8) — locally verified
+
+The tracking page now lists every component — subtotal,
+discount, loyalty discount with points, service charge, VAT
+(labelled included/exclusive), delivery fee, total, paid and
+balance — and the rows reconcile exactly:
+subtotal − discounts + service + VAT (exclusive only) +
+delivery = total. The E2E suite asserts this arithmetic in
+paisa from the rendered page (`data-kind`/`data-amount`
+rows), and a feature test asserts the same reconciliation
+server-side.
+
+### 7.9 Dashboard and responsive UI (item 9) — locally verified
+
+Root cause of the screenshot defects: the reports page (and
+both staff boards) used the narrow login-card layout, which
+also lacked the `--accent` variable, leaving the active tab
+white-on-transparent. All three screens now use the wide
+staff layout with defined theme variables and full
+navigation. Stat cards are full-width grid cells with
+`min-w-0` + wrapping tabular numbers; tabs expose
+`role=tab`/`aria-selected`; peak-hour bars are
+percentage-width in a flex track; monetary columns are
+tabular. Bengali typography uses the Noto Sans Bengali /
+Hind Siliguri stack with `:lang(bn)` line-height. Locale and
+board buttons meet 44px touch targets. The E2E suite adds
+visual-regression assertions on desktop and mobile: no
+clipped or overlapping stat values (including with injected
+৳1,234,567.89 values), active-tab background visibly distinct
+from inactive, no horizontal overflow, all buttons ≥44px.
+
+### 7.10 Final verification (item 10)
+
+| Check | Result |
+| --- | --- |
+| PostgreSQL 16 full suite | **232 passed / 1027 assertions, 0 failed** |
+| SQLite full suite | **224 passed / 1004 assertions, 8 skipped** (PostgreSQL-only concurrency tests) |
+| Corrective regression tests | `Phase2cCorrectiveTest` (19 tests incl. 2 forked PG concurrency cases) |
+| Real Reverb server | **11/11** |
+| Playwright E2E | **Visual CI validation passed** — 56 screenshots, all inspected; mobile perf within budget (home load 349ms / 167KB, menu 348ms / 160KB) |
+| Pint / Larastan (level 5) | clean |
+
+A consolidated v1 acceptance matrix covering Phase 0 through
+Phase 2C, distinguishing CI-verified, locally verified and
+unverified functionality, is in
+`docs/V1-ACCEPTANCE-MATRIX.md`. Updated sanitized logs and
+screenshots are under `docs/evidence/phase-2c/`.
+
+### 7.11 Evidence summary
+
+- `docs/evidence/phase-2c/pest-postgres.log` — 232 passed /
+  1027 assertions (includes the forked reservation and OTP
+  concurrency tests, which pass only on PostgreSQL).
+- `docs/evidence/phase-2c/pest-sqlite.log` — 224 passed /
+  1004 assertions, 8 skipped (the PostgreSQL-only cases).
+- `docs/evidence/phase-2c/realtime.log` — 11/11 real-Reverb
+  checks.
+- `docs/evidence/phase-2c/e2e.log` — Playwright Visual CI
+  passed, including the new assertions: tracking breakdown
+  reconciles at 64,800 paisa (৳560 + ৳28 service + ৳60
+  delivery, VAT ৳28 included); stats layout clean on desktop
+  and mobile with real and ৳1,234,567.89 values; active tab
+  background `rgb(20, 83, 45)` at 44px; touch targets ≥44px;
+  no horizontal overflow at 390px.
+- `docs/evidence/phase-2c/screenshots/` — 56 screenshots.
+  Inspected end outcomes: tracking page shows subtotal ৳560,
+  service charge ৳28, VAT (included) ৳28, delivery ৳60, total
+  ৳648; reports dashboard reconciles (gross ৳2,748 =
+  collected ৳2,100 + outstanding ৳648, the outstanding being
+  exactly the E2E online order) with Refunded/Net cards;
+  financial table reconciles (subtotal ৳2,560 + service ৳128
+  + delivery ৳60 = ৳2,748, VAT ৳128 included).
+- Two test-expectation corrections were made for the new
+  semantics, both documented in the tests: a refund no longer
+  reopens an invoice balance (BillingTest), and the delivery
+  total formula is VAT-mode-aware (OnlineOrderingTest). The
+  demo seeder now configures a 5% service charge and inclusive
+  VAT so evidence shows every financial component.
+
+### 7.12 Release state (revised)
+
+- PR #32's three stale files (OtpService, Customer model,
+  CustomerAccountTest) are refreshed to the verified versions
+  so the PR is Larastan-clean on its own.
+- The corrective pass ships as one stacked PR on
+  `phase-2c-audit`. All PRs (#30, #31, #32–#37, corrective)
+  stay unmerged until required CI checks pass. Merge order:
+  **#31 → #30 → #32 → … → #37 → corrective**.
+- GitHub billing, hosting and deployment are untouched;
+  Phase 3 remains blocked pending MH's explicit approval.
+- Requested decision: independent review of this revised
+  Phase 2C audit for final acceptance.

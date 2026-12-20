@@ -1,5 +1,48 @@
 # Changelog
 
+## 2026-12-20 — Phase 2C corrective pass (conditional acceptance)
+
+- Atomic online checkout: order, kitchen tickets, invoice and
+  loyalty redemption commit or roll back together; duplicate
+  submissions return the original order/invoice; order notes
+  persist; quantity caps enforced.
+- Loyalty integrity: redemption spends only blocks the bill can
+  absorb (unabsorbed points preserved); the redeeming customer
+  is pinned per invoice and must be explicit on shared tables;
+  refunds reverse earn and restore redeemed points
+  proportionally; zero-total invoices settle as paid; POS can
+  attach a customer by phone and refuses splits that would drop
+  points. A refund no longer reopens an invoice balance.
+- Reservations: transactional table locking prevents
+  double-booking (PostgreSQL forked concurrency test); state
+  transitions re-check under row lock; booking rate-limited.
+- Auth: OTP verification is atomic and single-use under
+  concurrency; replacement codes invalidate earlier ones;
+  password login and OTP verify are rate-limited with
+  constant-time password checks; production OTP sender fails
+  closed until an SMS provider is bound.
+- Authorization: cash collection requires `billing.charge`;
+  delivery-zone and review policies enforce role, tenant and
+  branch; Gate membership resolution is user-correct.
+- Lifecycle: online completion requires served items and a
+  settled invoice and cannot repeat; verified reviews require
+  a paid, completed order.
+- Reports: item/category revenue reconciles from invoice lines
+  net of refunds; voided/cancelled excluded; peak hours are
+  branch-local with placed-vs-sales split; refunded/net totals
+  added; CSV formula injection sanitized.
+- Tracking page shows the full financial breakdown
+  (subtotal, discounts, loyalty, service, VAT, delivery, total,
+  paid, balance) reconciling exactly.
+- UI: reports and staff boards moved to the wide layout with
+  working active-tab contrast; stat cards no longer clip or
+  overlap (E2E visual-regression assertions incl. large
+  monetary values, desktop + mobile); Bengali font stack;
+  44px touch targets.
+- Docs: revised Phase 2C audit (§7) and consolidated
+  `docs/V1-ACCEPTANCE-MATRIX.md` (Phase 0–2C; CI-verified vs
+  locally verified vs unverified).
+
 ## 2026-12-20 — Phase 2C (customer experience + management)
 
 - P2C-01 Customer accounts: tenant-scoped customers with
