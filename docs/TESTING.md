@@ -81,3 +81,12 @@ no-double-count cash, allocation sums, transition legality. A claim of
   require a rescan.
 - Full local re-verification (PostgreSQL, Redis, Reverb,
   Playwright) with sanitized evidence in `docs/evidence/phase-2b/`.
+
+
+## Third corrective pass (2026-12-20)
+
+- Lost-response regression: browser state retaining the original
+  submission UUID retries after server commit → one order (no
+  server-session reset in the test).
+- Simultaneous same-UUID submissions (QR interface + forked
+  PostgreSQL concurrency) → one order, one kitchen ticket set.

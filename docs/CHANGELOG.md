@@ -1,5 +1,17 @@
 # Changelog
 
+## 2026-12-20 — Phase 2B third corrective pass
+
+- QR idempotency: the submission UUID is bound to the logical
+  client request (browser-held component state), never to mutable
+  server session storage. Rotation happens only inside the
+  success response, so a retry after a lost response reuses the
+  original UUID and cannot duplicate the order.
+- Regression tests: lost-response retry without server-session
+  manipulation; intentional identical repeat creates a second
+  order; simultaneous same-UUID submissions yield exactly one
+  order and one kitchen ticket set.
+
 ## 2026-12-20 — Phase 2B second corrective pass
 
 - QR idempotency: stable submission UUID per logical order —

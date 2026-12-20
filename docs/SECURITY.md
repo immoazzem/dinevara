@@ -65,3 +65,11 @@ scope on every call.
 - Session merges are rejected while either session has an issued
   (non-voided) invoice, so no outstanding balance can be
   bypassed or stranded by a merge.
+
+
+## Third corrective pass (2026-12-20)
+
+- The QR submission UUID is client-bound: it travels with the
+  browser's component state and is rotated only in a success
+  response the browser receives. A lost response therefore
+  cannot turn a retry into a duplicate order.
