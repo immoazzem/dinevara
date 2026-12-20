@@ -5,6 +5,8 @@ namespace App\Modules\Pos\Livewire;
 use App\Modules\Billing\Actions\CashActions;
 use App\Modules\Billing\Models\CashRegister;
 use App\Modules\Billing\Models\CashRegisterSession;
+use App\Modules\Identity\Models\TenantMembership;
+use App\Modules\Identity\RolePermissions;
 use App\Modules\Tenancy\TenantContext;
 use App\Support\BusinessDate;
 use App\Support\Money;
@@ -16,6 +18,12 @@ use Livewire\Component;
  * opening float, non-sale cash movements, close-out with counted cash
  * and variance, and the Z-report. All amounts are parsed from decimal
  * strings into integer minor units.
+ *
+ * Financial controls (spec section 10): cashiers open and
+ * count; managers/owners record movements and finalize
+ * close-out; the Z-report is restricted to owner/manager/
+ * accountant. Every action re-checks its permission
+ * server-side and hides unavailable controls.
  */
 class CashPanel extends Component
 {
@@ -36,17 +44,36 @@ class CashPanel extends Component
     public function hydrate(): void
     {
         $context = app(TenantContext::class);
-        if (! $context->branch()) {
-            $branch = $context->membership()?->branch()->first()
-                ?? $context->get()?->branches()->orderBy('id')->first();
+        // Branch-assigned staff always operate their own branch.
+        $assigned = $context->membership()?->branch()->first();
+        if ($assigned) {
+            $context->setBranch($assigned);
+        } elseif (! $context->branch()) {
+            $branch = $context->get()?->branches()->orderBy('id')->first();
             if ($branch) {
                 $context->setBranch($branch);
             }
         }
     }
 
+    private function membership(): ?TenantMembership
+    {
+        return app(TenantContext::class)->membership();
+    }
+
+    private function can(string $ability): bool
+    {
+        return RolePermissions::allows($this->membership(), $ability);
+    }
+
+    private function guard(string $ability): void
+    {
+        abort_unless($this->can($ability), 403, 'You do not have permission for this cash operation.');
+    }
+
     public function openRegister(): void
     {
+        $this->guard('cash.open');
         $branch = app(TenantContext::class)->branch();
         try {
             $float = Money::parseDecimal($this->openingFloat)->minor;
@@ -71,6 +98,7 @@ class CashPanel extends Component
 
     public function recordMovement(): void
     {
+        $this->guard('cash.movements');
         $session = $this->openSession();
         if (! $session) {
             $this->message = 'Open the register first.';
@@ -94,8 +122,30 @@ class CashPanel extends Component
         }
     }
 
+    /** Record the close-out count; a manager finalizes the close. */
+    public function recordCount(): void
+    {
+        $this->guard('cash.count');
+        $session = $this->openSession();
+        if (! $session) {
+            $this->message = 'No open register session.';
+
+            return;
+        }
+        try {
+            $counted = Money::parseDecimal($this->countedCash)->minor;
+        } catch (\InvalidArgumentException) {
+            $this->message = 'Enter the counted cash as a number.';
+
+            return;
+        }
+        app(CashActions::class)->recordCount($session, $counted, $this->membership());
+        $this->message = 'Count recorded: '.Money::of($counted)->format().'. A manager closes the register to finalize.';
+    }
+
     public function closeRegister(): void
     {
+        $this->guard('cash.close');
         $session = $this->openSession();
         if (! $session) {
             $this->message = 'No open register session.';
@@ -135,14 +185,24 @@ class CashPanel extends Component
     {
         $branch = app(TenantContext::class)->branch();
         $session = $this->openSession();
-        $zReport = $branch
-            ? app(CashActions::class)->zReport($branch->id, BusinessDate::forBranch($branch))
+        // Prefill the manager's close form with the recorded count.
+        if ($session?->counted_cash_minor !== null && $this->countedCash === '') {
+            $this->countedCash = number_format($session->counted_cash_minor / 100, 2, '.', '');
+        }
+        $canZReport = $this->can('cash.zreport');
+        $zReport = $branch && $canZReport
+            ? app(CashActions::class)->zReport($branch->id, BusinessDate::forBranch($branch), $this->membership())
             : null;
 
         return view('livewire.pos.cash-panel', [
             'session' => $session,
             'expectedCash' => $session?->expectedCashMinor(),
             'zReport' => $zReport,
+            'canOpen' => $this->can('cash.open'),
+            'canCount' => $this->can('cash.count'),
+            'canClose' => $this->can('cash.close'),
+            'canMove' => $this->can('cash.movements'),
+            'canZReport' => $canZReport,
         ]);
     }
 }

@@ -472,13 +472,23 @@ class PosScreen extends Component
         $this->paymentKey = (string) Str::uuid();
         $this->tendered = '';
 
-        // Reopening an invoice (e.g. after navigation/refresh) restores
-        // its table context so payment and close rules apply correctly.
+        // The transaction context is derived from the invoice
+        // itself, never inherited from whatever was on screen:
+        // a dine-in invoice restores its table/session; a
+        // takeaway invoice clears any stale table/session so
+        // payment can never close or modify an unrelated table.
         if ($invoice->table_session_id) {
             $this->sessionId = $invoice->table_session_id;
             $this->tableId = $invoice->tableSession?->table_id;
             $this->mode = 'dine_in';
+            $this->lastOrderId = $invoice->order_id;
+        } else {
+            $this->sessionId = null;
+            $this->tableId = null;
+            $this->mode = 'takeaway';
+            $this->lastOrderId = $invoice->order_id;
         }
+        $this->cart = [];
     }
 
     // ---- Payment & close (spec 8.2) ----
@@ -516,15 +526,20 @@ class PosScreen extends Component
 
         $change = $payment->change_minor > 0 ? ' Change: '.$this->money($payment->change_minor).'.' : '';
 
-        if ($this->mode === 'takeaway') {
+        // Payment follows the invoice's own context: a takeaway
+        // invoice (no table session) never touches a table, and
+        // a dine-in invoice acts on its own session only.
+        if ($invoice->table_session_id === null) {
             $this->message = 'Paid.'.$change;
             $this->invoiceId = null;
+            $this->sessionId = null;
+            $this->tableId = null;
             $this->clearCustomerState();
 
             return;
         }
 
-        $session = TableSession::query()->findOrFail($this->sessionId);
+        $session = TableSession::query()->findOrFail($invoice->table_session_id);
         if ($session->hasUnpaidInvoices()) {
             $this->message = 'Payment recorded.'.$change.' Other invoices on this table are still open.';
 
