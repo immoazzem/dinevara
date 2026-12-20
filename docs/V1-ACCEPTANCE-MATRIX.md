@@ -15,9 +15,13 @@ Consolidated acceptance state after the Phase 2C corrective pass
 GitHub Actions has been billing-blocked since 2026-12-18 (the
 account exhausted its 2,000 included minutes; they reset
 2027-01-01). Everything merged through Phase 2B's first five PRs
-is CI-verified; PRs #30/#31 and the Phase 2C stack (#32–#37 plus
-the corrective PR) are locally verified and stay unmerged until
-CI passes. Merge order: #31 → #30 → #32 → … → #37 → corrective.
+is CI-verified; PRs #30/#31 and the Phase 2C stack (#32–#38)
+are locally verified and stay unmerged until CI passes. Merge
+order: #31 → #30 → #32 → … → #37 → #38.
+
+Task IDs below (P0-01…, P1-01…, P2A-01…, P2B-01…, P2C-01…) are
+the original specification's phase task IDs, preserved as
+written in `docs/SPECIFICATION.md`.
 
 ## Phase 0 — Foundation (CI-verified, merged)
 
@@ -45,7 +49,7 @@ CI passes. Merge order: #31 → #30 → #32 → … → #37 → corrective.
 | P1-05 Billing (invoices, VAT modes, service charge, splits, allocations, refunds, voids) | CI-verified | `BillingTest`, `ConcurrencyTest` (PG forked) |
 | P1-06 Cash (registers, sessions, movements, reconciliation, Z-report) | CI-verified | Expected-cash formula per spec 8.5 |
 | P1-07 POS (Livewire POS, receipt/KOT print, Apple-inspired design) | CI-verified | `PosTest` E2E, `RoleAccessTest`, CI screenshots |
-| P1-08 Phase audit + three corrective rounds (POS completeness, visual, modifier display, billing) | CI-verified | Main CI #120 green, 106 tests / 387 assertions at acceptance |
+| P1-08 Phase audit + three corrective rounds (POS completeness, visual, modifier display, billing) | CI-verified | Main CI run #127 green at acceptance, 116 tests / 458 assertions (supersedes run #120's 108/395; `docs/PHASE-1-AUDIT.md`) |
 
 ## Phase 2A — Public site + CMS (CI-verified, merged; officially accepted 2026-12-18)
 
@@ -62,14 +66,14 @@ CI passes. Merge order: #31 → #30 → #32 → … → #37 → corrective.
 | Task | State | Evidence |
 |---|---|---|
 | P2B-01 Product editor (dietary tags, allergens, verification) — PR #26 | CI-verified (merged `57e0b6c`) | `docs/PHASE-2B-AUDIT.md` §1 |
-| P2B-02 Secure QR ordering + tracking + service requests — PR #27 | CI-verified (merged `d64568f`) | Session-bound guest identity, scan-time binding |
-| P2B-03 Interactive floor plan — PR #27 | CI-verified (merged) | States, open/bill/transfer/close, merge interface |
+| P2B-02 Secure QR ordering + tracking + service requests — PR #27 | CI-verified (merged `d64568f`) | Original QR ordering/tracking as merged |
+| P2B-03 Interactive floor plan — PR #27 | CI-verified (merged) | States, open/bill/transfer/close, merge interface as merged |
 | P2B-04 Full KDS (stations, expo, timers, 86 sync, sound) — PR #28 | CI-verified (merged `0dfee55`) | KDS E2E end-outcome assertions |
 | P2B-05 Reverb realtime + polling fallback + live badge — PR #29 | CI-verified (merged `9f24491`); realtime behaviour locally verified | Real-Reverb 11/11 local checks (`scripts/realtime-verify.mjs`) |
 | P2B-06 E2E evidence + portfolio release — PR #30 | Locally verified, CI pending | Playwright Visual CI green locally; PR open |
-| Phase 2B corrective rounds 1–3 — PR #31 | Locally verified, CI pending | PG 180/808, SQLite 174/788 (6 skipped), Reverb 11/11, E2E green at round 3; `docs/PHASE-2B-AUDIT.md` §7 |
+| Phase 2B corrective rounds 1–3 — PR #31 | Locally verified, CI pending | Corrective additions only (not part of the CI-verified merges above): scan-time session binding, client-bound submission UUID, merge rejection for issued invoices, Livewire authorization, realtime badge. PG 180/808, SQLite 174/788 (6 skipped at round 3; the current suite skips 8 PostgreSQL-only cases), Reverb 11/11, E2E green; `docs/PHASE-2B-AUDIT.md` §7 |
 
-## Phase 2C — Customer experience + management (conditionally accepted 2026-12-20; corrective pass in this PR)
+## Phase 2C — Customer experience + management (conditionally accepted 2026-12-20; corrective rounds 1–3 in PR #38)
 
 | Task | State | Evidence |
 |---|---|---|
@@ -78,7 +82,7 @@ CI passes. Merge order: #31 → #30 → #32 → … → #37 → corrective.
 | P2C-03 Reservations + waitlist (seat→linked session) — PR #34 | Locally verified, CI pending | `ReservationTest`; corrective: transactional table locking with PG forked concurrency test, locked state transitions |
 | P2C-04 Loyalty + verified reviews — PR #35 | Locally verified, CI pending | `LoyaltyReviewTest`; corrective: redemption capped to absorbable blocks, explicit shared-table redeemer, refund/void reversal, zero-total settlement, paid+completed review eligibility |
 | P2C-05 Management reports + CSV — PR #36 | Locally verified, CI pending | `ReportsTest`; corrective: invoice-line reconciliation net of refunds, voided/cancelled exclusion, branch-local peak hours, refunded/net columns, CSV formula sanitization |
-| P2C-06 v1 audit + release preparation — PR #37 + corrective PR | Locally verified, CI pending | `docs/PHASE-2C-AUDIT.md` (revised), this matrix, `docs/evidence/phase-2c/` |
+| P2C-06 v1 audit + release preparation — PR #37 + corrective PR #38 | Locally verified, CI pending | `docs/PHASE-2C-AUDIT.md` §7 (consolidated, incl. §7.13–§7.14), this matrix, `docs/evidence/phase-2c/` |
 
 ## Cross-cutting invariants
 
@@ -86,42 +90,48 @@ CI passes. Merge order: #31 → #30 → #32 → … → #37 → corrective.
 |---|---|---|
 | Tenant isolation on every query path | CI-verified through 2B merges; locally verified for 2C | Global scope + `withoutTenantScope()` only where explicit; cross-tenant tests per slice |
 | Money in integer paisa; issued history reversed, never edited | CI-verified / locally verified (2C) | `Money` value object; voids/refunds as reversals; loyalty reversals append-only |
-| Authorization per action (Livewire + policies + route middleware) | Locally verified (2C corrective) | `billing.charge` on cash collection, `DeliveryZonePolicy`, `ReviewPolicy`, `can:reports.view`; user-correct Gate membership resolution |
-| Concurrency safety (payments, QR submissions, reservations, OTP) | Locally verified on PostgreSQL (forked tests) | `ConcurrencyTest`, `Phase2cCorrectiveTest` forked cases; SQLite runs skip PG-only cases (6 skipped) |
+| Authorization per action (Livewire + policies + route middleware) | Locally verified (2C corrective) | `billing.charge` enforced server-side on POS bill/split/pay and online cash collection, with unauthorized controls hidden; branch ownership on POS invoice/table/payment selection and on `recordPayment` allocations; `DeliveryZonePolicy` + form-level branch enforcement, `ReviewPolicy`, `can:reports.view`; user-correct Gate membership resolution; `PosAuthorizationTest` |
+| Concurrency safety (payments, QR submissions, reservations, OTP) | Locally verified on PostgreSQL (forked tests) | `ConcurrencyTest`, `Phase2cCorrectiveTest` forked cases; SQLite runs skip the PostgreSQL-only cases (8 skipped in the current suite) |
 | Bilingual EN/BN UX with Bengali typography | Locally verified | `:lang(bn)` line-height + Noto Sans Bengali/Hind Siliguri stack; E2E font assertion |
 | Responsive layouts, 44px touch targets, no clipped/overlapping values | Locally verified | Playwright visual-regression assertions (stats layout incl. ৳1,234,567.89, active-tab contrast, overflow, touch targets) desktop + mobile |
 
 ## Unverified / pending (stated plainly)
 
-- **CI for PRs #30, #31, #32–#37 and the corrective PR** — blocked
-  by the GitHub Actions minutes limit until 2027-01-01 (or MH
-  raising the budget / providing a self-hosted runner). Local
-  runs mirror the CI gates (Pint, Larastan, Pest on PostgreSQL +
-  SQLite, Reverb, Playwright) but are not CI.
+- **GitHub Actions verification for PRs #30, #31, #32–#38** —
+  pending: blocked by the GitHub Actions minutes limit until
+  2027-01-01 (or MH raising the budget / providing a
+  self-hosted runner). Local runs mirror the CI gates (Pint,
+  Larastan, Pest on PostgreSQL + SQLite, Reverb, Playwright)
+  but are not CI. All listed PRs stay unmerged until required
+  CI checks pass.
 - **Physical thermal printing** — print views verified as
   rendered 80mm HTML, not on hardware.
-- **Production OTP delivery** — no SMS provider is configured;
-  production fails closed by design until MH chooses a provider.
+- **Production SMS / OTP delivery** — pending: no SMS provider
+  is configured; production fails closed by design until MH
+  chooses a provider.
 - **Real payment gateways** (bKash/Nagad/card online) — methods
   are recorded, not charged through a gateway; Phase 3 scope.
-- **Hosting/deployment** — not purchased or deployed; blocked
-  pending MH's explicit approval.
+- **Public deployment / hosting** — pending: not purchased or
+  deployed; blocked pending MH's explicit approval.
 
 ## Final verification numbers (Phase 2C corrective pass, local)
 
 From the corrective-pass runs recorded in
 `docs/evidence/phase-2c/`:
 
-- PostgreSQL suite: **247 passed / 1092 assertions, 0 failed**
-- SQLite suite: **239 passed / 1069 assertions, 8 skipped**
+- PostgreSQL suite: **252 passed / 1119 assertions, 0 failed**
+- SQLite suite: **244 passed / 1096 assertions, 8 skipped**
   (PostgreSQL-only concurrency tests)
 - Redis: healthy (PING/INFO); queue-survival and
   failover-recovery tests pass (`docs/evidence/phase-2c/redis.log`)
 - Reverb realtime checks: **11/11**
 - Playwright E2E Visual CI: **passed**, 56 screenshots
-  inspected; mobile perf within budget (home 304ms/164KB,
-  menu 267ms/160KB)
+  inspected; mobile perf within budget (home 274ms/171KB,
+  menu 249ms/160KB)
 - Pint + Larastan (level 5): clean
 - Round-2 regressions: `Phase2cFinalPassTest` (15 tests) —
   split quantities, refund business dates, POS isolation,
   Filament branch enforcement
+- Round-3 regressions: `PosAuthorizationTest` (5 tests) —
+  POS `billing.charge` enforcement, branch ownership,
+  `selectInvoice` loyalty-state clearing

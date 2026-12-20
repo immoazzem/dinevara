@@ -93,14 +93,23 @@ Updated: 2026-12-20 (Phase 2B officially accepted; Phase 2C implemented and cond
   validation and pages with Filament create/edit tests. Audit
   §7.13; regressions in `tests/Feature/Phase2cFinalPassTest.php`.
   Ships on PR #38 (`phase-2c-corrective`).
+- [x] Phase 2C final corrective pass (independent review
+  round 3, 2026-12-20): POS `billing.charge` enforced
+  server-side on bill/split/pay with unauthorized controls
+  hidden; branch ownership on table/invoice/payment selection
+  and `recordPayment` allocations; `selectInvoice()` clears
+  customer loyalty state; acceptance-matrix documentation
+  corrections. Audit §7.14; regressions in
+  `tests/Feature/Pos/PosAuthorizationTest.php`. Ships on
+  PR #38.
 
 ## Next task
 
 Final acceptance review of the consolidated v1 audit
-(`docs/PHASE-2C-AUDIT.md` §7 including §7.13). When GitHub Actions minutes reset (2027-01-01) or MH
+(`docs/PHASE-2C-AUDIT.md` §7 including §7.14). When GitHub Actions minutes reset (2027-01-01) or MH
 raises the budget / provides a runner, CI runs on the open stack
 and PRs merge only on green checks, in order #31 → #30 → #32 →
-… → #37 → corrective. Phase 3, hosting purchases and production
+… → #37 → #38. Phase 3, hosting purchases and production
 deployment stay blocked until MH explicitly approves.
 
 ## Known limitations

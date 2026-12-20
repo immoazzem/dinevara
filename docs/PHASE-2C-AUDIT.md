@@ -333,12 +333,12 @@ from inactive, no horizontal overflow, all buttons ≥44px.
 
 | Check | Result |
 | --- | --- |
-| PostgreSQL 16 full suite | **247 passed / 1092 assertions, 0 failed** (round-1 run: 232/1027) |
-| SQLite full suite | **239 passed / 1069 assertions, 8 skipped** (PostgreSQL-only concurrency tests; round-1 run: 224/1004) |
-| Corrective regression tests | `Phase2cCorrectiveTest` (19 tests incl. 2 forked PG concurrency cases) + `Phase2cFinalPassTest` (15 round-2 tests) |
+| PostgreSQL 16 full suite | **252 passed / 1119 assertions, 0 failed** (round-1 run: 232/1027; round-2 run: 247/1092) |
+| SQLite full suite | **244 passed / 1096 assertions, 8 skipped** (PostgreSQL-only concurrency tests; round-1 run: 224/1004; round-2 run: 239/1069) |
+| Corrective regression tests | `Phase2cCorrectiveTest` (19 tests incl. 2 forked PG concurrency cases) + `Phase2cFinalPassTest` (15 round-2 tests) + `PosAuthorizationTest` (5 round-3 tests) |
 | Redis | PING/INFO healthy; queue-survival and failover-recovery tests pass (`redis.log`) |
 | Real Reverb server | **11/11** |
-| Playwright E2E | **Visual CI validation passed** — 56 screenshots, all inspected; mobile perf within budget (home load 304ms / 164KB, menu 267ms / 160KB) |
+| Playwright E2E | **Visual CI validation passed** — 56 screenshots, all inspected; mobile perf within budget (home load 274ms / 171KB, menu 249ms / 160KB) |
 | Pint / Larastan (level 5) | clean |
 
 A consolidated v1 acceptance matrix covering Phase 0 through
@@ -349,12 +349,13 @@ screenshots are under `docs/evidence/phase-2c/`.
 
 ### 7.11 Evidence summary
 
-- `docs/evidence/phase-2c/pest-postgres.log` — 247 passed /
-  1092 assertions (includes the forked reservation and OTP
-  concurrency tests, which pass only on PostgreSQL, and the
-  15 round-2 regressions).
-- `docs/evidence/phase-2c/pest-sqlite.log` — 239 passed /
-  1069 assertions, 8 skipped (the PostgreSQL-only cases).
+- `docs/evidence/phase-2c/pest-postgres.log` — 252 passed /
+  1119 assertions (includes the forked reservation and OTP
+  concurrency tests, which pass only on PostgreSQL, the 15
+  round-2 regressions and the 5 round-3 POS authorization
+  regressions).
+- `docs/evidence/phase-2c/pest-sqlite.log` — 244 passed /
+  1096 assertions, 8 skipped (the PostgreSQL-only cases).
 - `docs/evidence/phase-2c/redis.log` — Redis PING/INFO plus
   the queue-survival and failover-recovery test results and
   the E2E queue-worker summary.
@@ -458,5 +459,54 @@ Final verification numbers for the complete submission are
 recorded in §7.10/§7.11 and `docs/V1-ACCEPTANCE-MATRIX.md`;
 evidence includes PostgreSQL and SQLite logs, Redis queue
 evidence, Reverb checks, Playwright logs with all 56
-screenshots, and Pint/Larastan results. This document, with
-§7.13, is the final consolidated v1 audit for Phase 2C.
+screenshots, and Pint/Larastan results.
+
+### 7.14 Round-3 final corrective pass (independent review of `d772e1a`)
+
+The final independent review accepted the round-2 corrections
+(financial calculations, split quantities, refund business
+dates, reservation concurrency, OTP, tracking transparency,
+visual improvements) and raised two blockers plus
+documentation corrections, all completed in one focused pass:
+
+1. **POS payment authorization (blocker).** `PosScreen::pay()`
+   now enforces `billing.charge` server-side (hard 403 before
+   any state change), as do `bill()`, `splitEvenly()` and
+   `splitByItems()`; `selectInvoice()` requires
+   `billing.view`. Unauthorized controls are hidden in the POS
+   UI (waiters see ordering only, with a handover notice; the
+   invoice lists require `billing.view`). Branch ownership is
+   enforced on table selection, invoice selection, payment,
+   billing/splits and table close, and `render()` never shows
+   another branch's invoice even if the component property is
+   tampered with. `BillingActions::recordPayment()` rejects
+   allocations involving invoices outside the supplied branch.
+   `PosAuthorizationTest` (5 tests) proves with real Livewire
+   calls that a waiter cannot collect payment or issue
+   invoices, an authorized cashier can, a branch-assigned
+   cashier cannot access or settle another branch's invoice
+   (POS and billing engine), an unassigned manager switching
+   branches moves the POS operating branch with the record,
+   and every denied attempt leaves payments, balances and
+   statuses unchanged.
+2. **POS loyalty state (blocker).** `selectInvoice()` clears
+   `customerPhone`/`loyaltyPoints` when reopening an invoice;
+   the remaining transaction-switch paths (table, mode, bill
+   issuance, payment completion, table close) already clear
+   the state. Regression test: opening another customer's
+   invoice retains neither the previous phone nor points.
+3. **Documentation.** The acceptance matrix's stale
+   six-skipped-tests reference is corrected to eight (the
+   round-3 Phase 2B figure is labelled historical); Phase 1 CI
+   totals corrected to run #127 (116 tests / 458 assertions);
+   original CI-verified Phase 2B features are now
+   distinguished from the locally verified corrective
+   additions; the specification's phase task IDs are
+   preserved and noted; public deployment, production SMS and
+   GitHub Actions verification remain explicitly pending.
+4. **Final verification** re-run in full; §7.10–§7.11 carry
+   the actual results and the evidence directory was
+   refreshed.
+
+This document, with §7.14, is the final consolidated v1
+audit for Phase 2C.

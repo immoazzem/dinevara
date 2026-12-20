@@ -1,5 +1,24 @@
 # Changelog
 
+## 2026-12-20 — Phase 2C final corrective pass (review round 3)
+
+- POS payment authorization: `billing.charge` enforced
+  server-side on bill/split/pay, `billing.view` on invoice
+  access, unauthorized controls hidden; branch ownership on
+  table/invoice/payment selection and on `recordPayment`
+  allocations. `PosAuthorizationTest` proves waiter denial,
+  cashier success, cross-branch denial, and unchanged records
+  after denied attempts.
+- `selectInvoice()` clears customer loyalty state when
+  reopening an invoice.
+- Acceptance matrix corrections: skipped-test count (eight),
+  Phase 1 CI totals (run #127, 116/458), CI-verified vs
+  locally verified Phase 2B split, specification task IDs
+  preserved, pending items (public deployment, production
+  SMS, GitHub Actions verification) explicit.
+- `billingWorld()` test helper now acts as a cashier
+  membership, matching real POS usage.
+
 ## 2026-12-20 — Phase 2C final focused pass (review round 2)
 
 - Split-bill reporting: item/category quantities count each
