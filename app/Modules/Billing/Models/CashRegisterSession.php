@@ -21,12 +21,13 @@ class CashRegisterSession extends Model
     protected $fillable = [
         'tenant_id', 'branch_id', 'cash_register_id', 'business_date', 'opened_by',
         'opened_at', 'opening_float_minor', 'closed_by', 'closed_at',
-        'expected_cash_minor', 'counted_cash_minor', 'variance_minor', 'status',
+        'expected_cash_minor', 'counted_cash_minor', 'counted_by', 'counted_at',
+        'variance_minor', 'status',
     ];
 
     protected function casts(): array
     {
-        return ['business_date' => 'date', 'opened_at' => 'datetime', 'closed_at' => 'datetime'];
+        return ['business_date' => 'date', 'opened_at' => 'datetime', 'closed_at' => 'datetime', 'counted_at' => 'datetime'];
     }
 
     /** @return BelongsTo<CashRegister, $this> */
