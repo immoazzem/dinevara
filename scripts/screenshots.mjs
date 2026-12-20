@@ -13,11 +13,16 @@ import { readFileSync } from 'node:fs';
 const base = process.env.APP_URL ?? 'http://127.0.0.1:8000';
 const out = process.env.SCREENSHOT_DIR ?? 'docs/screenshots';
 const failures = [];
+
+function parseMoney(text) {
+  return text ? parseFloat(text.replace(/,/g, '')) : 0;
+}
 const hashes = new Map();
 
-function fail(message) {
-  failures.push(message);
-  console.error(`ASSERTION FAILED: ${message}`);
+function fail(message, detail = '') {
+  const full = detail ? `${message}: ${detail}` : message;
+  failures.push(full);
+  console.error(`ASSERTION FAILED: ${full}`);
 }
 
 async function assertHealthy(page, label, { expectLogin = false } = {}) {
@@ -87,7 +92,10 @@ async function shot(page, name, { fullPage = false } = {}) {
   console.log(`captured ${name}`);
 }
 
-const browser = await chromium.launch();
+const browser = await chromium.launch({
+  executablePath: process.env.PLAYWRIGHT_CHROMIUM_PATH || undefined,
+  args: ['--no-sandbox'],
+});
 const desktop = await browser.newContext({ viewport: { width: 1440, height: 900 } });
 const page = await desktop.newPage();
 
@@ -186,10 +194,176 @@ await goto(page, '/print/kot/1', 'kot');
 await requireVisible(page, page.getByText('অতিরিক্ত ডিম').first(), 'kot modifier');
 await shot(page, 'kot');
 
+// Phase 2B end-to-end: QR guest order -> KDS -> served -> bill -> POS payment.
+{
+  const guestCtx = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const guest = await guestCtx.newPage();
+  await goto(guest, '/t/dhaka-darbar/1?k=demo-t1', 'qr menu');
+  await requireVisible(guest, guest.getByText('মাটন কাচ্চি বিরিয়ানি').first(), 'qr menu items');
+  await assertNoOverflow(guest, 'qr menu 390');
+  await shot(guest, 'qr-menu-mobile');
+
+  const kacchiCard = guest.locator('article', { hasText: 'মাটন কাচ্চি বিরিয়ানি' }).first();
+  await kacchiCard.getByRole('button', { name: 'যোগ করুন' }).click();
+  await guest.waitForTimeout(700);
+  await guest.locator('label', { hasText: 'অতিরিক্ত ডিম' }).first().click();
+  await guest.getByRole('button', { name: 'কার্টে যোগ করুন' }).click();
+  await guest.waitForTimeout(700);
+  await requireVisible(guest, guest.getByText('আপনার অর্ডার').first(), 'qr cart');
+  await shot(guest, 'qr-cart-mobile');
+
+  await guest.getByRole('button', { name: /অর্ডার পাঠান/ }).click();
+  await guest.waitForTimeout(1500);
+  await requireVisible(guest, guest.getByText('রান্নাঘরে পৌঁছেছে').first(), 'qr tracking received');
+  await shot(guest, 'qr-tracking-mobile');
+
+  // Kitchen: the QR ticket arrives; advance it to ready, then serve from expo.
+  await goto(page, '/staff/kitchen-display', 'kds qr ticket');
+  await page.getByRole('button', { name: 'Kitchen', exact: true }).click();
+  await page.waitForTimeout(600);
+  const qrItem = page.locator('button', { hasText: 'মাটন কাচ্চি বিরিয়ানি' }).filter({ hasText: 'queued' }).last();
+  await requireVisible(page, qrItem, 'kds qr item queued');
+  await shot(page, 'kds-stations');
+  await qrItem.click();
+  await page.waitForTimeout(800);
+  await page.locator('button', { hasText: 'মাটন কাচ্চি বিরিয়ানি' }).filter({ hasText: 'preparing' }).last().click();
+  await page.waitForTimeout(800);
+  await page.getByRole('button', { name: 'Expo' }).click();
+  await page.waitForTimeout(600);
+  await requireVisible(page, page.getByText('Ready to serve').first(), 'expo ready');
+  await shot(page, 'kds-expo');
+  await page.getByRole('button', { name: 'Serve all ready' }).last().click();
+  await page.waitForTimeout(800);
+
+  // Guest sees the served state and requests the bill.
+  await guest.reload({ waitUntil: 'domcontentloaded' });
+  await guest.waitForTimeout(1200);
+  await requireVisible(guest, guest.getByText('পরিবেশিত').first(), 'qr tracking served');
+  await guest.getByRole('button', { name: 'বিল চাই' }).click();
+  await guest.waitForTimeout(800);
+  await requireVisible(guest, guest.getByText('বিল চাওয়া হয়েছে').first(), 'qr bill requested');
+  await shot(guest, 'qr-tracking-served');
+
+  // Floor plan shows the bill-requested table; staff handles the request.
+  await goto(page, '/staff/floor-plan', 'floor plan');
+  await requireVisible(page, page.getByText('Bill requested').first(), 'floor plan bill state');
+  await shot(page, 'floor-plan');
+  await page.locator('button', { hasText: 'T1' }).first().click({ force: true });
+  await page.waitForTimeout(600);
+  await requireVisible(page, page.getByText('Bill requested').first(), 'floor plan request panel');
+  await page.getByRole('button', { name: 'Done' }).first().click({ force: true });
+  await page.waitForTimeout(600);
+
+  // Merge interface: open T2, merge it into T1, orders stay put.
+  // Floor-plan tables are absolutely positioned and can overlap, so
+  // click the T2 card directly rather than by hit-test.
+  await page.locator('button', { hasText: 'T2' }).first().click({ force: true });
+  await page.waitForTimeout(600);
+  await page.getByRole('button', { name: 'Open table' }).click({ force: true });
+  await page.waitForTimeout(800);
+  await page.locator('select[wire\\:model="mergeToId"]').selectOption({ label: 'T1' });
+  await page.getByRole('button', { name: 'Merge', exact: true }).click({ force: true });
+  await page.waitForTimeout(800);
+  await requireVisible(page, page.getByText('Sessions merged.').first(), 'floor plan merge');
+  await shot(page, 'floor-plan-merged');
+
+  // POS: the earlier Z-report section closed the register, so
+  // reopen it before accepting the QR cash payment.
+  await goto(page, '/staff/pos-screen', 'pos qr payment');
+  await page.getByRole('button', { name: 'Cash register' }).click();
+  await page.waitForTimeout(600);
+  await page.locator('input[wire\\:model="openingFloat"]').fill('1000');
+  await page.getByRole('button', { name: 'Open register' }).click();
+  await page.waitForTimeout(800);
+  await requireVisible(page, page.getByRole('button', { name: 'Close & reconcile' }).first(), 'register reopened');
+  const zBefore = await page.locator('[data-testid="z-report"]').locator('..').innerText().catch(() => '');
+  const collectedBefore = parseMoney(zBefore.match(/Collected\s*৳([\d,]+\.\d{2})/)?.[1]);
+
+  await page.getByRole('button', { name: /T1/ }).first().click();
+  await page.waitForTimeout(800);
+  await page.getByRole('button', { name: 'Issue invoice' }).click();
+  await page.waitForTimeout(1000);
+  await requireVisible(page, '[data-testid="payment-panel"]', 'qr payment panel');
+  await shot(page, 'pos-qr-payment');
+
+  // Capture the actual invoice being paid; the Close Table button
+  // alone proves nothing.
+  const panelText = await page.locator('[data-testid="payment-panel"]').innerText();
+  const invoiceNo = panelText.match(/Invoice #(\S+)/)?.[1];
+  const invoiceTotal = panelText.match(/Total\s*৳([\d,]+\.\d{2})/)?.[1];
+  const receiptHref = await page.locator('[data-testid="payment-panel"] a', { hasText: 'Print receipt' }).getAttribute('href');
+  if (!invoiceNo || !invoiceTotal || !receiptHref) fail('qr invoice capture', 'invoice number, total or receipt link missing');
+
+  await page.getByRole('button', { name: 'Take payment' }).click();
+  await page.waitForTimeout(1200);
+
+  // Paid in full: no further payment offered, and the panel (when
+  // it stays on screen) shows a zero balance. The receipt below
+  // carries the authoritative paid/zero-balance assertions.
+  if (await page.getByRole('button', { name: 'Take payment' }).count()) fail('qr payment completed', 'Take payment still offered after paying');
+  if (await page.locator('[data-testid="payment-panel"]').count()) {
+    const paidPanel = await page.locator('[data-testid="payment-panel"]').innerText();
+    if (!/Balance\s*৳0\.00/.test(paidPanel)) fail('qr invoice zero balance', paidPanel.slice(0, 200));
+  }
+
+  // The receipt is the same invoice, fully paid, with the modifier.
+  await goto(page, receiptHref, 'qr receipt');
+  await requireVisible(page, page.getByText(invoiceNo).first(), 'qr receipt invoice number');
+  await requireVisible(page, page.getByText(/Extra egg|অতিরিক্ত ডিম/).first(), 'qr receipt modifier');
+  const receiptText = await page.locator('body').innerText();
+  if (!new RegExp(`Paid\\s*৳${invoiceTotal.replace('.', '\\.')}`).test(receiptText)) fail('qr receipt paid amount', receiptText.slice(0, 200));
+  if (!/Balance\s*৳0\.00/.test(receiptText)) fail('qr receipt zero balance', receiptText.slice(0, 200));
+  await shot(page, 'qr-receipt');
+
+  // Fulfilment is complete: the expo board no longer lists T1.
+  await goto(page, '/staff/kitchen-display', 'kds after qr payment');
+  await page.getByRole('button', { name: 'Expo' }).click();
+  await page.waitForTimeout(600);
+  if (await page.getByText('T1', { exact: true }).count()) fail('qr fulfilment complete', 'T1 still on expo board');
+
+  // Close the table for real and verify it is free on the plan.
+  await goto(page, '/staff/pos-screen', 'pos qr close');
+  await page.getByRole('button', { name: /T1/ }).first().click();
+  await page.waitForTimeout(800);
+  await page.getByRole('button', { name: 'Close table' }).click();
+  await page.waitForTimeout(1000);
+  await goto(page, '/staff/floor-plan', 'floor plan after qr close');
+  await page.locator('button', { hasText: 'T1' }).first().click({ force: true });
+  await page.waitForTimeout(600);
+  await requireVisible(page, page.getByText('Free').first(), 'qr table closed and free');
+  await shot(page, 'floor-plan-closed');
+
+  // Reconciliation: Collected grew by exactly the QR invoice total,
+  // and closing with the expected cash yields zero variance.
+  await goto(page, '/staff/pos-screen', 'pos qr reconciliation');
+  await page.getByRole('button', { name: 'Cash register' }).click();
+  await page.waitForTimeout(600);
+  const zAfter = await page.locator('[data-testid="z-report"]').locator('..').innerText();
+  const collectedAfter = parseMoney(zAfter.match(/Collected\s*৳([\d,]+\.\d{2})/)?.[1]);
+  if (Math.abs(collectedAfter - collectedBefore - parseMoney(invoiceTotal)) > 0.005) {
+    fail('qr reconciliation collected', `before=${collectedBefore} after=${collectedAfter} invoice=${invoiceTotal}`);
+  }
+  const expectedCash = zAfter.match(/\(open\)\s*expected ৳([\d,]+\.\d{2})/)?.[1];
+  if (!expectedCash) fail('qr reconciliation expected cash', zAfter.slice(0, 200));
+  await page.locator('input[wire\\:model="countedCash"]').fill(expectedCash.replace(/,/g, ''));
+  await page.getByRole('button', { name: 'Close & reconcile' }).click();
+  await page.waitForTimeout(1000);
+  const zClosed = await page.locator('[data-testid="z-report"]').locator('..').innerText();
+  if (!/variance ৳0\.00/.test(zClosed)) fail('qr reconciliation zero variance', zClosed.slice(0, 300));
+  await shot(page, 'qr-reconciliation');
+
+  await guestCtx.close();
+}
+
 // Filament admin on tenant-aware slug routes.
 await goto(page, '/admin/dhaka-darbar/products', 'filament products');
 await requireVisible(page, page.getByText('Mutton Kacchi Biryani').first(), 'filament products list');
 await shot(page, 'filament-menu-admin');
+await page.locator('tr', { hasText: 'Mutton Kacchi Biryani' }).first().click();
+await page.waitForTimeout(1200);
+await requireVisible(page, page.getByLabel(/Dietary tags/).first(), 'product editor dietary');
+await requireVisible(page, page.getByText('Allergen information verified').first(), 'product editor allergen verification');
+await shot(page, 'product-editor-tags');
 await goto(page, '/admin/dhaka-darbar/table-sessions', 'filament table sessions');
 await requireVisible(page, page.getByText(/table sessions/i).first(), 'filament table sessions');
 await shot(page, 'filament-table-sessions');
@@ -329,6 +503,89 @@ await page.waitForTimeout(2500);
 await goto(page, '/admin/dhaka-darbar/media', 'cms media after upload');
 await requireVisible(page, page.getByText('Uploaded kebab evidence').first(), 'uploaded media listed');
 await shot(page, 'cms-media-uploaded');
+
+// ---- Phase 2C: online ordering, reservations, customer account,
+// loyalty, staff boards and reports. ----
+{
+  const guest2 = await browser.newContext({ viewport: { width: 390, height: 844 } });
+  const gp = await guest2.newPage();
+
+  // Guest online order with delivery.
+  await goto(gp, '/r/dhaka-darbar/order', 'online order');
+  await gp.getByRole('button', { name: /যোগ করুন|Add/ }).first().click();
+  await gp.waitForTimeout(800);
+  await gp.locator('#qty').fill('2'); // 2 × ৳280 clears the ৳300 Dhanmondi minimum
+  await gp.getByRole('button', { name: /কার্টে যোগ করুন|Add to cart/ }).click();
+  await gp.waitForTimeout(800);
+  await gp.getByRole('button', { name: /ডেলিভারি|Delivery/ }).click();
+  await gp.waitForTimeout(500);
+  await gp.locator('#zone').selectOption({ index: 1 });
+  await gp.locator('#address').fill('House 12, Road 5, Dhanmondi');
+  await gp.locator('#gname').fill('E2E Guest');
+  await gp.locator('#gphone').fill('01712345678');
+  await shot(gp, 'online-order-mobile');
+  await gp.getByRole('button', { name: /অর্ডার করুন|Place order/ }).click();
+  await gp.waitForTimeout(2000);
+  if (!gp.url().includes('/order/')) fail(`online order: expected tracking redirect, at ${gp.url()}`);
+  await requireVisible(gp, gp.getByText(/ট্র্যাক|Track|অর্ডার/).first(), 'online tracking status');
+  await shot(gp, 'online-tracking-mobile');
+
+  // Reservation booking for tomorrow evening.
+  await goto(gp, '/r/dhaka-darbar/reserve', 'reservation');
+  const tomorrow = new Date(Date.now() + 24 * 3600 * 1000).toISOString().slice(0, 10);
+  await gp.locator('#date').fill(tomorrow);
+  await gp.locator('#time').fill('19:00');
+  await gp.locator('#party').fill('2');
+  await gp.locator('#rname').fill('E2E Guest');
+  await gp.locator('#rphone').fill('01712345678');
+  await shot(gp, 'reservation-booking-mobile');
+  await gp.getByRole('button', { name: /রিজার্ভ করুন|Reserve/ }).click();
+  await gp.waitForTimeout(2000);
+  // Booking confirms in place with the manage card (token link).
+  await requireVisible(gp, gp.getByText(/আপনার রিজার্ভেশন|Your reservation/).first(), 'reservation manage card');
+  await shot(gp, 'reservation-manage-mobile');
+
+  // Customer phone+OTP login (demo customer; code from the local
+  // debug log, only present in local verification runs).
+  await goto(gp, '/r/dhaka-darbar/login', 'customer login', { expectLogin: true });
+  await gp.locator('input[type="tel"]').first().fill('01700000000');
+  await gp.getByRole('button', { name: /কোড|Send code/ }).click();
+  await gp.waitForTimeout(1200);
+  let otp = null;
+  try {
+    const log = readFileSync('storage/logs/laravel.log', 'utf8');
+    const matches = [...log.matchAll(/"phone":"\+8801700000000","code":"(\d{6})"/g)];
+    otp = matches.length ? matches[matches.length - 1][1] : null;
+  } catch { /* log unavailable in CI: OTP step skipped below */ }
+  if (otp) {
+    await gp.locator('#code').fill(otp);
+    await gp.getByRole('button', { name: /যাচাই|Verify|লগইন|Login/ }).click();
+    await gp.waitForTimeout(2000);
+    if (!gp.url().includes('/account')) fail(`customer login: expected account redirect, at ${gp.url()}`);
+    await shot(gp, 'customer-account-mobile');
+    await gp.getByRole('button', { name: /লয়ালটি|Loyalty/ }).click();
+    await gp.waitForTimeout(800);
+    await shot(gp, 'customer-loyalty-mobile');
+  } else {
+    console.log('OTP code not found in log; customer account screenshots skipped');
+  }
+  await guest2.close();
+}
+
+// Staff: online orders board, reservations board, reports.
+await goto(page, '/staff/online-orders', 'online orders board');
+await shot(page, 'staff-online-orders');
+await goto(page, '/staff/reservations', 'reservations board');
+await shot(page, 'staff-reservations');
+await goto(page, '/staff/reports', 'reports dashboard');
+await requireVisible(page, page.getByText('Gross sales').first(), 'reports dashboard');
+await shot(page, 'reports-dashboard');
+await page.getByRole('button', { name: 'Financial' }).click();
+await page.waitForTimeout(800);
+await shot(page, 'reports-financial');
+await page.getByRole('button', { name: 'Peak hours' }).click();
+await page.waitForTimeout(800);
+await shot(page, 'reports-peak-hours');
 
 // Mobile performance budget: measured navigation timing and
 // transferred bytes, not just overflow.
