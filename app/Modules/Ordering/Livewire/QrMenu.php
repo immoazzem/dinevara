@@ -71,6 +71,9 @@ class QrMenu extends Component
         $this->locale = session('qr_locale:'.$tenantModel->id, $tenantModel->default_locale ?? 'bn');
 
         $this->ensureSession();
+        // Prepare the submission UUID up front so concurrent first
+        // submissions share one logical-order key.
+        $this->submissionKey();
     }
 
     private function context(): TenantContext
@@ -111,15 +114,17 @@ class QrMenu extends Component
 
     private function tableSession(): ?TableSession
     {
-        // The guest's session is the bound session; before the first
-        // order it is the table's active session (staff-opened or
-        // auto-opened), which becomes bound at submit time.
+        // The guest's session is the bound session only. Binding
+        // happens at scan time when a session is active, on the
+        // first action after a staff/auto-open, and here after an
+        // auto-open — never by silently adopting whatever session
+        // happens to be active later.
         $bound = QrGuestBinding::get($this->tenantId);
         if (! empty($bound['session_id'])) {
             return TableSession::find((int) $bound['session_id']);
         }
 
-        return $this->table()->activeSession();
+        return null;
     }
 
     private function ensureSession(): void
@@ -137,7 +142,39 @@ class QrMenu extends Component
                 // A concurrent guest/staff open won the race; the
                 // table now has its one active session.
             }
+            // Bind the guest to the session that is now available,
+            // before their first order.
+            $active = $this->table()->activeSession();
+            if ($active !== null) {
+                QrGuestBinding::bindSession($this->tenantId, $active->id);
+            }
         }
+    }
+
+    /**
+     * The stable submission UUID for the guest's next logical
+     * order. It is generated before submitting, preserved across
+     * retries and concurrent submissions (double taps, lost
+     * responses), and rotated only after a confirmed success — so
+     * an intentional repeat order of the same dish gets a fresh
+     * UUID and is never mistaken for a retry.
+     */
+    private function submissionKey(): string
+    {
+        $stored = session('qr_submit:'.$this->tableId);
+        if (is_array($stored) && ! empty($stored['key'])) {
+            return (string) $stored['key'];
+        }
+
+        $key = (string) Str::uuid();
+        session(['qr_submit:'.$this->tableId => ['key' => $key]]);
+
+        return $key;
+    }
+
+    private function rotateSubmissionKey(): void
+    {
+        session(['qr_submit:'.$this->tableId => ['key' => (string) Str::uuid()]]);
     }
 
     public function setLocale(string $locale): void
@@ -220,12 +257,10 @@ class QrMenu extends Component
             return;
         }
 
-        $fingerprint = hash('sha256', json_encode([array_values($this->cart), $session->id]));
-        $stored = session('qr_submit:'.$this->tableId);
-        $idempotencyKey = (is_array($stored) && ($stored['fingerprint'] ?? null) === $fingerprint)
-            ? (string) $stored['key']
-            : (string) Str::uuid();
-        session(['qr_submit:'.$this->tableId => ['key' => $idempotencyKey, 'fingerprint' => $fingerprint]]);
+        // One stable UUID per logical order: retries and concurrent
+        // submissions of this attempt reuse it and PlaceOrder
+        // returns the original order; it rotates after success.
+        $idempotencyKey = $this->submissionKey();
 
         try {
             $order = app(PlaceOrder::class)->execute(
@@ -243,10 +278,10 @@ class QrMenu extends Component
             return;
         }
 
-        // Keep the key+fingerprint: a retry of this same cart (lost
-        // response, double tap, concurrent submit) reuses the key
-        // and PlaceOrder returns the original order. A changed cart
-        // produces a new fingerprint and therefore a new key.
+        // Success confirmed: rotate to a fresh submission UUID so
+        // the guest's next intentional order — even the same dish
+        // again — is a new logical order, not a retry.
+        $this->rotateSubmissionKey();
         QrGuestBinding::bindSession($this->tenantId, $session->id);
         $this->cart = [];
 
