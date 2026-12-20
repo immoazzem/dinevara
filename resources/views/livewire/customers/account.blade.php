@@ -19,7 +19,7 @@
     @endif
 
     <nav class="mt-5 flex flex-wrap gap-2 text-sm font-semibold">
-        @foreach (['orders' => $bn ? 'অর্ডার' : 'Orders', 'addresses' => $bn ? 'ঠিকানা' : 'Addresses', 'profile' => $bn ? 'প্রোফাইল' : 'Profile'] as $key => $label)
+        @foreach (['orders' => $bn ? 'অর্ডার' : 'Orders', 'reservations' => $bn ? 'রিজার্ভেশন' : 'Reservations', 'addresses' => $bn ? 'ঠিকানা' : 'Addresses', 'profile' => $bn ? 'প্রোফাইল' : 'Profile'] as $key => $label)
             <button type="button" wire:click="setTab('{{ $key }}')" class="min-h-[44px] rounded-full px-4 py-2 {{ $tab === $key ? 'bg-[var(--accent)] text-white' : 'border border-[var(--line)] bg-white' }}">{{ $label }}</button>
         @endforeach
         <button type="button" wire:click="logout" class="ml-auto min-h-[44px] rounded-full border border-[var(--line)] bg-white px-4 py-2">{{ $bn ? 'লগআউট' : 'Log out' }}</button>
@@ -49,6 +49,24 @@
                 </article>
             @empty
                 <p class="rounded-2xl border border-[var(--line)] bg-white p-5 text-sm opacity-70">{{ $bn ? 'এখনো কোনো অর্ডার নেই।' : 'No orders yet.' }}</p>
+            @endforelse
+        </div>
+    @elseif ($tab === 'reservations')
+        <div class="mt-5 space-y-3">
+            @forelse ($reservations as $r)
+                <article class="rounded-2xl border border-[var(--line)] bg-white p-4">
+                    <div class="flex items-start justify-between gap-3">
+                        <div>
+                            <h2 class="font-semibold">{{ $r->reserved_for->format('d M Y, h:i A') }}</h2>
+                            <p class="text-sm opacity-70">{{ $r->branch->name }} · {{ $r->party_size }} {{ $bn ? 'অতিথি' : 'guests' }}@if ($r->table) · {{ $bn ? 'টেবিল' : 'Table' }} {{ $r->table->name }}@endif · {{ $r->status }}</p>
+                        </div>
+                        @if ($r->status === 'confirmed')
+                            <button type="button" wire:click="cancelReservation({{ $r->id }})" class="min-h-[44px] rounded-xl border border-red-200 px-3 py-2 text-sm font-semibold text-red-700">{{ $bn ? 'বাতিল করুন' : 'Cancel' }}</button>
+                        @endif
+                    </div>
+                </article>
+            @empty
+                <p class="rounded-2xl border border-[var(--line)] bg-white p-5 text-sm opacity-70">{{ $bn ? 'এখনো কোনো রিজার্ভেশন নেই।' : 'No reservations yet.' }}</p>
             @endforelse
         </div>
     @elseif ($tab === 'addresses')
