@@ -42,6 +42,7 @@ class AdminPanelProvider extends PanelProvider
             ->discoverResources(in: app_path('Modules/Identity/Filament/Resources'), for: 'App\Modules\Identity\Filament\Resources')
             ->discoverResources(in: app_path('Modules/Tenancy/Filament/Resources'), for: 'App\Modules\Tenancy\Filament\Resources')
             ->discoverResources(in: app_path('Modules/Cms/Filament/Resources'), for: 'App\Modules\Cms\Filament\Resources')
+            ->discoverResources(in: app_path('Modules/Ordering/Filament/Resources'), for: 'App\Modules\Ordering\Filament\Resources')
             ->pages([
                 Dashboard::class,
             ])
