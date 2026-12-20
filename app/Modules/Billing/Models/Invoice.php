@@ -2,6 +2,7 @@
 
 namespace App\Modules\Billing\Models;
 
+use App\Modules\Customers\Models\Customer;
 use App\Modules\Floor\Models\Branch;
 use App\Modules\Floor\Models\TableSession;
 use App\Modules\Ordering\Models\Order;
@@ -25,7 +26,7 @@ class Invoice extends Model
     protected $fillable = [
         'tenant_id', 'branch_id', 'table_session_id', 'order_id', 'business_date',
         'invoice_no', 'status', 'subtotal_minor', 'discount_minor', 'service_charge_minor',
-        'vat_minor', 'delivery_fee_minor', 'total_minor', 'paid_minor_cache', 'balance_minor_cache', 'issued_at',
+        'vat_minor', 'delivery_fee_minor', 'loyalty_points_redeemed', 'loyalty_discount_minor', 'total_minor', 'paid_minor_cache', 'balance_minor_cache', 'issued_at',
         'voided_at', 'void_reason', 'tenant_name_snapshot', 'branch_name_snapshot',
         'currency_snapshot', 'vat_rate_snapshot', 'vat_mode_snapshot',
         'service_charge_rate_snapshot', 'customer_label_snapshot', 'receipt_footer_snapshot',
@@ -50,6 +51,22 @@ class Invoice extends Model
     }
 
     /** @return BelongsTo<Order, $this> */
+    /** The customer behind this invoice (direct order, or a session order). */
+    public function customer(): ?Customer
+    {
+        if ($this->order_id !== null) {
+            return $this->order()->first()?->customer()->first();
+        }
+        if ($this->table_session_id !== null) {
+            return Order::query()
+                ->where('table_session_id', $this->table_session_id)
+                ->whereNotNull('customer_id')
+                ->first()?->customer()->first();
+        }
+
+        return null;
+    }
+
     /** @return BelongsTo<Order, $this> */
     public function order(): BelongsTo
     {
