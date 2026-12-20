@@ -8,6 +8,7 @@ use App\Modules\Billing\Models\Payment;
 use App\Modules\Billing\Models\Refund;
 use App\Modules\Billing\Services\BillingSettings;
 use App\Modules\Customers\LoyaltyService;
+use App\Modules\Customers\Models\Customer;
 use App\Modules\Floor\Models\Branch;
 use App\Modules\Floor\Models\TableSession;
 use App\Modules\Identity\Models\TenantMembership;
@@ -37,16 +38,50 @@ class BillingActions
      * Issue one invoice for all billable (non-voided, not yet invoiced)
      * lines of a table session.
      */
-    public function issueForSession(TableSession $session, ?int $discountBp = null, ?int $discountMinor = null, ?string $customerLabel = null, int $loyaltyPoints = 0): Invoice
+    public function issueForSession(TableSession $session, ?int $discountBp = null, ?int $discountMinor = null, ?string $customerLabel = null, int $loyaltyPoints = 0, ?Customer $loyaltyCustomer = null): Invoice
     {
-        return DB::transaction(function () use ($session, $discountBp, $discountMinor, $customerLabel, $loyaltyPoints) {
+        return DB::transaction(function () use ($session, $discountBp, $discountMinor, $customerLabel, $loyaltyPoints, $loyaltyCustomer) {
             $items = $this->lockedBillableItemsForSession($session);
             if ($items->isEmpty()) {
                 throw ValidationException::withMessages(['session' => 'No billable items on this session.']);
             }
 
-            return $this->issueInvoice($session->branch()->firstOrFail(), $items, $discountBp, $discountMinor, $session, null, $customerLabel, 0, $loyaltyPoints);
+            $loyaltyCustomer = $this->resolveSessionLoyaltyCustomer($session, $loyaltyPoints, $loyaltyCustomer);
+
+            return $this->issueInvoice($session->branch()->firstOrFail(), $items, $discountBp, $discountMinor, $session, null, $customerLabel, 0, $loyaltyPoints, $loyaltyCustomer);
         });
+    }
+
+    /**
+     * Pin session-bill loyalty to one explicit customer. With a
+     * single customer across the session's orders that customer
+     * is unambiguous; with several, staff must choose who is
+     * redeeming — points never land on an arbitrary guest.
+     */
+    private function resolveSessionLoyaltyCustomer(TableSession $session, int $loyaltyPoints, ?Customer $explicit): ?Customer
+    {
+        if ($explicit !== null) {
+            if ($explicit->tenant_id !== $session->tenant_id) {
+                throw ValidationException::withMessages(['loyalty_points' => 'Customer belongs to another restaurant.']);
+            }
+
+            return $explicit;
+        }
+
+        $customerIds = Order::query()
+            ->where('table_session_id', $session->id)
+            ->whereNotNull('customer_id')
+            ->distinct()
+            ->pluck('customer_id');
+
+        if ($customerIds->count() === 1) {
+            return Customer::query()->find($customerIds->first());
+        }
+        if ($customerIds->count() > 1 && $loyaltyPoints > 0) {
+            throw ValidationException::withMessages(['loyalty_points' => 'Several customers share this table. Select which customer is redeeming points.']);
+        }
+
+        return null;
     }
 
     /** Issue an invoice for a single order (takeaway / counter sale). */
@@ -60,7 +95,7 @@ class BillingActions
                 throw ValidationException::withMessages(['order' => 'No billable items on this order.']);
             }
 
-            return $this->issueInvoice($order->branch()->firstOrFail(), $items, $discountBp, $discountMinor, $order->tableSession()->first(), $order, $customerLabel, (int) $order->delivery_fee_minor, $loyaltyPoints);
+            return $this->issueInvoice($order->branch()->firstOrFail(), $items, $discountBp, $discountMinor, $order->tableSession()->first(), $order, $customerLabel, (int) $order->delivery_fee_minor, $loyaltyPoints, $order->customer()->first());
         });
     }
 
@@ -355,7 +390,11 @@ class BillingActions
             }
 
             $locked->forceFill(['status' => 'paid', 'paid_at' => now(), 'cash_register_session_id' => $cashSessionId])->save();
-            $locked->invoice()->firstOrFail()->refreshPaymentCache();
+            $invoice = $locked->invoice()->firstOrFail();
+            $invoice->refreshPaymentCache();
+            // Refunds reverse loyalty: claw back earned points and
+            // restore redeemed ones for the refunded share.
+            app(LoyaltyService::class)->reverseForRefund($invoice->fresh(), $locked);
             $this->outbox->record('refund.paid', 'refund', (string) $locked->id, ['amount_minor' => $locked->amount_minor]);
 
             return $locked;
@@ -542,17 +581,21 @@ class BillingActions
         ];
     }
 
-    private function issueInvoice(Branch $branch, $items, ?int $discountBp, ?int $discountMinor, ?TableSession $session, ?Order $order, ?string $customerLabel, int $deliveryFeeMinor = 0, int $loyaltyPoints = 0): Invoice
+    private function issueInvoice(Branch $branch, $items, ?int $discountBp, ?int $discountMinor, ?TableSession $session, ?Order $order, ?string $customerLabel, int $deliveryFeeMinor = 0, int $loyaltyPoints = 0, ?Customer $loyaltyCustomer = null): Invoice
     {
         $loyalty = app(LoyaltyService::class);
-        $loyaltyDiscount = $loyaltyPoints > 0 ? $loyalty->discountFor($loyaltyPoints) : 0;
         // Resolve the percentage discount here so it combines with
         // (instead of being shadowed by) the loyalty discount.
         $subtotal = (int) collect($items)->sum('line_total_minor');
         $baseDiscount = $discountMinor ?? ($discountBp ? Money::of($subtotal)->percentage($discountBp)->minor : 0);
-        $totals = $this->computeTotals($items, null, $baseDiscount + $loyaltyDiscount, $deliveryFeeMinor);
-        $totals['loyalty_discount'] = min($loyaltyDiscount, $totals['discount']);
-        $totals['loyalty_points'] = $loyaltyDiscount > 0 ? intdiv($loyaltyPoints, $loyalty->redeemPoints()) * $loyalty->redeemPoints() : 0;
+        // Spend only the point blocks the remaining discount room
+        // can absorb; unabsorbed points stay with the customer.
+        $room = max(0, $subtotal - min($baseDiscount, $subtotal));
+        $plan = $loyalty->planRedemption($loyaltyPoints, $room);
+        $totals = $this->computeTotals($items, null, $baseDiscount + $plan['discount'], $deliveryFeeMinor);
+        $totals['loyalty_discount'] = $plan['discount'];
+        $totals['loyalty_points'] = $plan['points'];
+        $totals['loyalty_customer_id'] = $loyaltyCustomer?->id;
 
         return $this->issueInvoiceWithTotals($branch, $items, $totals, $session, $order, $customerLabel);
     }
@@ -564,7 +607,7 @@ class BillingActions
             $this->writeLines($invoice, $items, $totals);
 
             if (($totals['loyalty_points'] ?? 0) > 0) {
-                $customer = $invoice->customer();
+                $customer = $invoice->loyaltyCustomer();
                 if ($customer === null) {
                     throw ValidationException::withMessages(['loyalty_points' => 'Loyalty redemption needs a customer account on this bill.']);
                 }
@@ -626,9 +669,11 @@ class BillingActions
             'branch_id' => $branch->id,
             'table_session_id' => $session?->id,
             'order_id' => $order?->id,
+            'loyalty_customer_id' => $totals['loyalty_customer_id'] ?? null,
             'business_date' => $businessDate,
             'invoice_no' => $nextNo,
-            'status' => 'issued',
+            // A zero-total invoice (full discount) is settled at issue.
+            'status' => $totalMinor === 0 ? 'paid' : 'issued',
             'subtotal_minor' => $totals['subtotal'],
             'discount_minor' => $totals['discount'],
             'service_charge_minor' => $totals['service'],
