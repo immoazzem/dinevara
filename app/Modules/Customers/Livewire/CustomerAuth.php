@@ -8,6 +8,7 @@ use App\Modules\Platform\Models\Tenant;
 use App\Modules\Tenancy\TenantContext;
 use App\Support\BdPhone;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\RateLimiter;
 use Livewire\Attributes\Layout;
 use Livewire\Attributes\Locked;
@@ -48,7 +49,12 @@ class CustomerAuth extends Component
         $this->tenantId = $tenantModel->id;
         $this->locale = session('customer_locale:'.$tenantModel->id, $tenantModel->default_locale ?? 'bn');
 
-        if (Auth::guard('customer')->check()) {
+        // Only bounce to the account page when the signed-in
+        // customer belongs to THIS restaurant; a session from
+        // another tenant must see this tenant's login form, not
+        // loop between login and account.
+        $signedIn = Auth::guard('customer')->user();
+        if ($signedIn instanceof Customer && $signedIn->tenant_id === $tenantModel->id) {
             $this->redirectRoute('public.account', ['tenant' => $tenantModel->slug]);
         }
     }
@@ -97,6 +103,29 @@ class CustomerAuth extends Component
     {
         app(TenantContext::class)->set($this->tenant());
         $normalized = BdPhone::normalize($this->phone);
+
+        // Bound verification attempts per phone + IP on top of the
+        // per-code attempt cap inside OtpService.
+        $limiterKey = 'customer-otp-verify:'.$this->tenantId.':'.($normalized ?? 'invalid').':'.request()->ip();
+        if (RateLimiter::tooManyAttempts($limiterKey, 10)) {
+            $this->notice = $this->locale === 'en'
+                ? 'Too many attempts. Please wait a minute.'
+                : 'অনেকবার চেষ্টা হয়েছে। এক মিনিট অপেক্ষা করুন।';
+
+            return;
+        }
+        RateLimiter::hit($limiterKey, 60);
+
+        // Validate the new-customer name BEFORE consuming the
+        // code, so a correct code is never burned by a missing
+        // name.
+        $existing = $normalized === null ? null : Customer::query()->where('phone', $normalized)->first();
+        if ($normalized !== null && $existing === null && trim($this->name) === '') {
+            $this->notice = $this->locale === 'en' ? 'Please tell us your name.' : 'আপনার নামটি বলুন।';
+
+            return;
+        }
+
         if ($normalized === null || ! app(OtpService::class)->verify($this->tenantId, $normalized, trim($this->code))) {
             $this->notice = $this->locale === 'en'
                 ? 'That code is not correct or has expired.'
@@ -105,18 +134,22 @@ class CustomerAuth extends Component
             return;
         }
 
-        $customer = Customer::query()->where('phone', $normalized)->first();
+        $customer = $existing;
         if ($customer === null) {
-            if (trim($this->name) === '') {
-                $this->notice = $this->locale === 'en' ? 'Please tell us your name.' : 'আপনার নামটি বলুন।';
-
-                return;
-            }
             $customer = Customer::create([
                 'tenant_id' => $this->tenantId,
                 'name' => trim($this->name),
                 'phone' => $normalized,
+                'status' => 'active',
             ]);
+        }
+
+        if ($customer->fresh()->status !== 'active') {
+            $this->notice = $this->locale === 'en'
+                ? 'This account is not active. Please contact the restaurant.'
+                : 'এই অ্যাকাউন্টটি সক্রিয় নয়। রেস্তোরাঁর সঙ্গে যোগাযোগ করুন।';
+
+            return;
         }
 
         Auth::guard('customer')->login($customer);
@@ -128,16 +161,35 @@ class CustomerAuth extends Component
     {
         app(TenantContext::class)->set($this->tenant());
         $normalized = BdPhone::normalize($this->phone);
+
+        // Rate-limit credential attempts per phone + IP.
+        $limiterKey = 'customer-password:'.$this->tenantId.':'.($normalized ?? 'invalid').':'.request()->ip();
+        if (RateLimiter::tooManyAttempts($limiterKey, 5)) {
+            $this->notice = $this->locale === 'en'
+                ? 'Too many attempts. Please wait a minute.'
+                : 'অনেকবার চেষ্টা হয়েছে। এক মিনিট অপেক্ষা করুন।';
+
+            return;
+        }
+        RateLimiter::hit($limiterKey, 60);
+
         $customer = $normalized === null ? null : Customer::query()->where('phone', $normalized)->first();
 
-        if ($customer === null || $customer->password === null
-            || ! Auth::guard('customer')->attempt(['id' => $customer->id, 'password' => $this->password])) {
+        // Always run a bcrypt comparison (against a dummy hash
+        // when the account or password is missing) so response
+        // timing does not reveal registered numbers.
+        $hash = ($customer !== null && $customer->password !== null) ? $customer->password : '$2y$12$Bqqf4nZXAWwFlBaM.wW8m.RRtcz86AQyNUhvCcQeheGjnleaVsk6q';
+        $passwordOk = Hash::check($this->password, $hash);
+
+        if ($customer === null || $customer->password === null || ! $passwordOk || $customer->status !== 'active') {
             $this->notice = $this->locale === 'en'
                 ? 'Phone or password is not correct.'
                 : 'মোবাইল নম্বর বা পাসওয়ার্ড সঠিক নয়।';
 
             return;
         }
+
+        Auth::guard('customer')->login($customer);
 
         session()->regenerate();
         $this->redirectRoute('public.account', ['tenant' => $this->tenant()->slug]);
