@@ -17,6 +17,7 @@ use Database\Seeders\ScreenshotSeeder;
 use Illuminate\Support\Str;
 use Livewire\Features\SupportLockedProperties\CannotUpdateLockedPropertyException;
 use Livewire\Livewire;
+use Symfony\Component\HttpKernel\Exception\HttpException;
 
 /**
  * Phase 2B corrective pass: guest authorization is bound to one
@@ -154,7 +155,33 @@ test('tampered livewire identifiers cannot reach another tenant, table or order'
     }
 });
 
-test('resubmitting the same cart reuses the submission key and never duplicates', function () {
+test('a genuine retry reuses the submission uuid and never duplicates the order', function () {
+    [$tenant, $table, $kacchi] = qrSecurityWorld();
+    QrGuestBinding::bind($tenant, $table);
+
+    $component = Livewire::test(QrMenu::class, ['tenant' => 'dhaka-darbar', 'table' => $table->id]);
+    $submissionKey = session('qr_submit:'.$table->id)['key'];
+
+    $component->call('selectProduct', $kacchi->id)
+        ->call('addToCart')
+        ->call('submitOrder')
+        ->assertRedirect();
+
+    $first = Order::query()->where('channel', 'qr')->latest('id')->firstOrFail();
+    expect($first->idempotency_key)->toBe($submissionKey)
+        // Success rotates the key for the next logical order.
+        ->and(session('qr_submit:'.$table->id)['key'])->not->toBe($submissionKey);
+
+    // Simulate a lost response: the client retries the same
+    // logical submission with the same UUID and the same cart.
+    session(['qr_submit:'.$table->id => ['key' => $submissionKey]]);
+    $component->call('selectProduct', $kacchi->id)->call('addToCart')->call('submitOrder');
+
+    expect(Order::query()->where('channel', 'qr')->count())->toBe(1)
+        ->and(Order::query()->where('channel', 'qr')->latest('id')->firstOrFail()->id)->toBe($first->id);
+});
+
+test('an intentional identical repeat order creates a second order', function () {
     [$tenant, $table, $kacchi] = qrSecurityWorld();
     QrGuestBinding::bind($tenant, $table);
 
@@ -164,14 +191,58 @@ test('resubmitting the same cart reuses the submission key and never duplicates'
         ->call('submitOrder')
         ->assertRedirect();
 
-    $first = Order::query()->where('channel', 'qr')->latest('id')->firstOrFail();
-    $stored = session('qr_submit:'.$table->id);
-    expect($stored['key'])->toBe($first->idempotency_key);
+    // The guest deliberately orders the same dish again: the
+    // rotated submission UUID makes this a new logical order.
+    $component->call('selectProduct', $kacchi->id)
+        ->call('addToCart')
+        ->call('submitOrder')
+        ->assertRedirect();
 
-    // A retry of the identical cart (lost response) reuses the key.
-    $component->call('selectProduct', $kacchi->id)->call('addToCart')->call('submitOrder');
+    $orders = Order::query()->where('channel', 'qr')->orderBy('id')->get();
+    expect($orders)->toHaveCount(2)
+        ->and($orders[0]->idempotency_key)->not->toBe($orders[1]->idempotency_key)
+        ->and($orders[0]->table_session_id)->toBe($orders[1]->table_session_id);
+});
 
-    expect(Order::query()->where('channel', 'qr')->count())->toBe(1);
+test('guest binds to the active session at scan time, before any order', function () {
+    [$tenant, $table] = qrSecurityWorld();
+    $session = app(TableSessionActions::class)->open($table, 2, null, 'staff');
+
+    QrGuestBinding::bind($tenant, $table);
+
+    $binding = QrGuestBinding::get($tenant->id);
+    expect($binding['session_id'])->toBe($session->id)
+        ->and(QrGuestBinding::authorizesSession($tenant->id, $session->id))->toBeTrue()
+        ->and(Order::query()->where('channel', 'qr')->count())->toBe(0);
+});
+
+test('a browser scanned before any session binds to the first session staff open', function () {
+    [$tenant, $table] = qrSecurityWorld();
+
+    QrGuestBinding::bind($tenant, $table);
+    expect(QrGuestBinding::get($tenant->id)['session_id'])->toBeNull();
+
+    $session = app(TableSessionActions::class)->open($table, 2, null, 'staff');
+    $bound = QrGuestBinding::validate($tenant, $table, true);
+
+    expect($bound?->id)->toBe($session->id)
+        ->and(QrGuestBinding::get($tenant->id)['session_id'])->toBe($session->id);
+});
+
+test('a previously scanned browser cannot silently inherit a subsequent session', function () {
+    [$tenant, $table] = qrSecurityWorld();
+
+    // Scan while no session exists; a session opens and ends
+    // before the guest acts; a new session opens afterwards.
+    QrGuestBinding::bind($tenant, $table);
+    $first = app(TableSessionActions::class)->open($table, 2, null, 'staff');
+    app(TableSessionActions::class)->close($first, null);
+    $second = app(TableSessionActions::class)->open($table, 2, null, 'staff');
+
+    expect(fn () => QrGuestBinding::validate($tenant, $table, true))
+        ->toThrow(HttpException::class)
+        ->and(QrGuestBinding::get($tenant->id))->toBeNull()
+        ->and(QrGuestBinding::authorizesSession($tenant->id, $second->id))->toBeFalse();
 });
 
 test('duplicate service requests collapse to one open row', function () {
