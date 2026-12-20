@@ -132,6 +132,25 @@
     </section>
 @endif
 
+{{-- Verified customer reviews (P2C-04) --}}
+@if (! empty($reviews) && $reviews->isNotEmpty())
+<section id="reviews" class="mx-auto max-w-6xl px-4 py-14 sm:px-6" aria-labelledby="reviews-heading">
+    <h2 id="reviews-heading" class="display text-3xl font-semibold">{{ $locale === 'en' ? 'What our guests say' : 'অতিথিরা যা বলছেন' }}</h2>
+    @if ($averageRating)
+        <p class="mt-2 text-lg">{{ number_format((float) $averageRating, 1) }} / 5 · {{ $locale === 'en' ? 'from verified orders' : 'যাচাইকৃত অর্ডার থেকে' }}</p>
+    @endif
+    <div class="mt-6 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+        @foreach ($reviews as $review)
+            <article class="rounded-2xl border border-[var(--line)] bg-white p-5">
+                <p class="font-semibold">{{ str_repeat('★', $review->rating) }}{{ str_repeat('☆', 5 - $review->rating) }}</p>
+                @if ($review->body)<p class="mt-2">{{ $review->body }}</p>@endif
+                <p class="mt-3 text-sm opacity-70">{{ $review->customer?->name ?? ($locale === 'en' ? 'Verified guest' : 'যাচাইকৃত অতিথি') }} · {{ $review->created_at->format('d M Y') }}</p>
+            </article>
+        @endforeach
+    </div>
+</section>
+@endif
+
 {{-- Visit --}}
 <section id="visit" class="mx-auto max-w-6xl px-4 py-14 sm:px-6" aria-labelledby="visit-heading">
     <h2 id="visit-heading" class="display text-3xl font-semibold">{{ $visit['heading'] ?? ($locale === 'en' ? 'Visit us' : 'আসুন') }}</h2>
