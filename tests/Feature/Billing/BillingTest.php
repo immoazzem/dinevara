@@ -11,6 +11,7 @@ use App\Modules\Identity\Models\User;
 use App\Modules\Kitchen\Actions\KitchenActions;
 use App\Modules\Ordering\Actions\PlaceOrder;
 use App\Modules\Ordering\Models\Order;
+use App\Modules\Tenancy\TenantContext;
 use App\Modules\Tenancy\TenantSettings;
 use App\Support\Money;
 use Illuminate\Support\Str;
@@ -19,6 +20,16 @@ use Illuminate\Validation\ValidationException;
 function billingWorld(): array
 {
     [$tenant, $branch, $biryani, $kebab] = orderWorld();
+    // The POS always runs as an authenticated staff member; the
+    // acting membership here is a cashier (billing.charge).
+    $cashier = TenantMembership::create([
+        'tenant_id' => $tenant->id,
+        'user_id' => User::create(['name' => 'Cashier', 'email' => 'cashier@test.local', 'password' => 'password'])->id,
+        'role' => 'cashier',
+        'status' => 'active',
+        'branch_id' => $branch->id,
+    ]);
+    app(TenantContext::class)->setMembership($cashier);
     $table = DiningTable::create(['tenant_id' => $tenant->id, 'branch_id' => $branch->id, 'name' => 'T1']);
     $session = app(TableSessionActions::class)->open($table, 2, null);
     $register = CashRegister::create(['tenant_id' => $tenant->id, 'branch_id' => $branch->id, 'name' => 'Counter']);
