@@ -133,6 +133,11 @@ test('concurrent duplicate qr submissions create exactly one order', function ()
     $orderIds = array_unique(array_map(fn ($r) => str_replace('order:', '', $r), $results));
     expect(Order::query()->where('idempotency_key', $key)->count())->toBe(1)
         ->and($orderIds)->toHaveCount(1);
+
+    // Exactly one kitchen ticket set was created for the order.
+    $order = Order::query()->where('idempotency_key', $key)->firstOrFail();
+    expect($order->kitchenTickets)->toHaveCount(1)
+        ->and($order->kitchenTickets->first()->items)->toHaveCount(1);
 });
 
 test('simultaneous session opening yields exactly one active session', function () {

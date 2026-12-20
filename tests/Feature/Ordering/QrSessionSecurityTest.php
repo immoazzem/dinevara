@@ -155,27 +155,35 @@ test('tampered livewire identifiers cannot reach another tenant, table or order'
     }
 });
 
-test('a genuine retry reuses the submission uuid and never duplicates the order', function () {
+test('a retry after a lost response reuses the client-held uuid and never duplicates', function () {
     [$tenant, $table, $kacchi] = qrSecurityWorld();
     QrGuestBinding::bind($tenant, $table);
 
-    $component = Livewire::test(QrMenu::class, ['tenant' => 'dhaka-darbar', 'table' => $table->id]);
-    $submissionKey = session('qr_submit:'.$table->id)['key'];
+    $browser = Livewire::test(QrMenu::class, ['tenant' => 'dhaka-darbar', 'table' => $table->id]);
+    // The UUID bound to this logical client request, held by the
+    // browser in its component state before submission.
+    $clientUuid = $browser->get('submissionUuid');
+    expect(Str::isUuid($clientUuid))->toBeTrue();
 
-    $component->call('selectProduct', $kacchi->id)
+    $browser->call('selectProduct', $kacchi->id)
         ->call('addToCart')
         ->call('submitOrder')
         ->assertRedirect();
 
     $first = Order::query()->where('channel', 'qr')->latest('id')->firstOrFail();
-    expect($first->idempotency_key)->toBe($submissionKey)
-        // Success rotates the key for the next logical order.
-        ->and(session('qr_submit:'.$table->id)['key'])->not->toBe($submissionKey);
+    expect($first->idempotency_key)->toBe($clientUuid);
 
-    // Simulate a lost response: the client retries the same
-    // logical submission with the same UUID and the same cart.
-    session(['qr_submit:'.$table->id => ['key' => $submissionKey]]);
-    $component->call('selectProduct', $kacchi->id)->call('addToCart')->call('submitOrder');
+    // The server committed, but the response never reached the
+    // browser: it never received the rotated UUID, so its
+    // component state still carries the original one. The retry
+    // is the same browser state submitting again — no server
+    // session state is touched or reset.
+    $retry = Livewire::test(QrMenu::class, ['tenant' => 'dhaka-darbar', 'table' => $table->id])
+        ->set('submissionUuid', $clientUuid)
+        ->call('selectProduct', $kacchi->id)
+        ->call('addToCart')
+        ->call('submitOrder')
+        ->assertRedirect();
 
     expect(Order::query()->where('channel', 'qr')->count())->toBe(1)
         ->and(Order::query()->where('channel', 'qr')->latest('id')->firstOrFail()->id)->toBe($first->id);
@@ -185,23 +193,53 @@ test('an intentional identical repeat order creates a second order', function ()
     [$tenant, $table, $kacchi] = qrSecurityWorld();
     QrGuestBinding::bind($tenant, $table);
 
-    $component = Livewire::test(QrMenu::class, ['tenant' => 'dhaka-darbar', 'table' => $table->id])
-        ->call('selectProduct', $kacchi->id)
+    $browser = Livewire::test(QrMenu::class, ['tenant' => 'dhaka-darbar', 'table' => $table->id]);
+    $firstUuid = $browser->get('submissionUuid');
+
+    $browser->call('selectProduct', $kacchi->id)
         ->call('addToCart')
         ->call('submitOrder')
         ->assertRedirect();
 
-    // The guest deliberately orders the same dish again: the
-    // rotated submission UUID makes this a new logical order.
-    $component->call('selectProduct', $kacchi->id)
+    // The browser received the success response, including the
+    // rotated UUID for its next logical order.
+    expect($browser->get('submissionUuid'))->not->toBe($firstUuid);
+
+    // The guest deliberately orders the same dish again.
+    $browser->call('selectProduct', $kacchi->id)
         ->call('addToCart')
         ->call('submitOrder')
         ->assertRedirect();
 
     $orders = Order::query()->where('channel', 'qr')->orderBy('id')->get();
     expect($orders)->toHaveCount(2)
-        ->and($orders[0]->idempotency_key)->not->toBe($orders[1]->idempotency_key)
+        ->and($orders[0]->idempotency_key)->toBe($firstUuid)
+        ->and($orders[1]->idempotency_key)->not->toBe($firstUuid)
         ->and($orders[0]->table_session_id)->toBe($orders[1]->table_session_id);
+});
+
+test('simultaneous submissions with the same uuid produce one order and one ticket set', function () {
+    [$tenant, $table, $kacchi] = qrSecurityWorld();
+    QrGuestBinding::bind($tenant, $table);
+
+    $sharedUuid = (string) Str::uuid();
+    $submit = fn () => Livewire::test(QrMenu::class, ['tenant' => 'dhaka-darbar', 'table' => $table->id])
+        ->set('submissionUuid', $sharedUuid)
+        ->call('selectProduct', $kacchi->id)
+        ->call('addToCart')
+        ->call('submitOrder');
+
+    // Two in-flight submissions of the same logical request
+    // (double tap / two tabs racing): both carry the same UUID.
+    $submit()->assertRedirect();
+    $submit()->assertRedirect();
+
+    $orders = Order::query()->where('channel', 'qr')->get();
+    expect($orders)->toHaveCount(1);
+
+    $order = $orders->first();
+    expect($order->kitchenTickets)->toHaveCount(1)
+        ->and($order->kitchenTickets->first()->items)->toHaveCount(1);
 });
 
 test('guest binds to the active session at scan time, before any order', function () {
