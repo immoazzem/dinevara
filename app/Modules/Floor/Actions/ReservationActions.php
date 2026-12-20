@@ -62,57 +62,88 @@ class ReservationActions
         });
     }
 
-    /** Smallest table that fits the party and has no overlapping confirmed reservation. */
+    /**
+     * Smallest table that fits the party and is free in the
+     * window. Candidate table rows are locked inside the booking
+     * transaction so concurrent bookings serialize on them: two
+     * simultaneous requests for the last free table cannot both
+     * confirm. Tables occupied by a live session are excluded
+     * for near-term bookings the session would still overlap.
+     */
     public function assignTable(Branch $branch, int $partySize, CarbonInterface $reservedFor): ?DiningTable
     {
         $windowStart = $reservedFor->copy()->subMinutes(self::WINDOW_MINUTES);
         $windowEnd = $reservedFor->copy()->addMinutes(self::WINDOW_MINUTES);
 
+        $candidates = DiningTable::query()
+            ->where('branch_id', $branch->id)
+            ->where('seats', '>=', $partySize)
+            ->orderBy('seats')
+            ->orderBy('id')
+            ->lockForUpdate()
+            ->get();
+
+        if ($candidates->isEmpty()) {
+            return null;
+        }
+
         $busyTableIds = Reservation::query()
             ->where('branch_id', $branch->id)
             ->where('status', 'confirmed')
             ->whereBetween('reserved_for', [$windowStart, $windowEnd])
+            ->lockForUpdate()
             ->pluck('table_id')
             ->filter()
             ->all();
 
-        return DiningTable::query()
-            ->where('branch_id', $branch->id)
-            ->where('seats', '>=', $partySize)
-            ->whereNotIn('id', $busyTableIds)
-            ->orderBy('seats')
-            ->orderBy('id')
-            ->first();
+        // A table with a live session cannot host a booking that
+        // starts before the session could plausibly end.
+        if ($reservedFor->lessThan(now()->addMinutes(self::WINDOW_MINUTES))) {
+            $occupied = TableSession::query()
+                ->whereIn('table_id', $candidates->pluck('id'))
+                ->whereIn('status', TableSession::ACTIVE_STATUSES)
+                ->pluck('table_id')
+                ->all();
+            $busyTableIds = array_merge($busyTableIds, $occupied);
+        }
+
+        return $candidates->first(fn (DiningTable $t) => ! in_array($t->id, $busyTableIds, true));
     }
 
     public function cancel(Reservation $reservation): Reservation
     {
-        if (! in_array($reservation->status, ['confirmed'], true)) {
-            throw ValidationException::withMessages(['status' => 'Only a confirmed reservation can be cancelled.']);
-        }
-        $reservation->forceFill(['status' => 'cancelled', 'version' => $reservation->version + 1])->save();
+        return DB::transaction(function () use ($reservation) {
+            $locked = Reservation::query()->lockForUpdate()->findOrFail($reservation->id);
+            if ($locked->status !== 'confirmed') {
+                throw ValidationException::withMessages(['status' => 'Only a confirmed reservation can be cancelled.']);
+            }
+            $locked->forceFill(['status' => 'cancelled', 'version' => $locked->version + 1])->save();
 
-        return $reservation;
+            return $locked;
+        });
     }
 
     public function markNoShow(Reservation $reservation): Reservation
     {
-        if ($reservation->status !== 'confirmed') {
-            throw ValidationException::withMessages(['status' => 'Only a confirmed reservation can be marked no-show.']);
-        }
-        $reservation->forceFill(['status' => 'no_show', 'version' => $reservation->version + 1])->save();
+        return DB::transaction(function () use ($reservation) {
+            $locked = Reservation::query()->lockForUpdate()->findOrFail($reservation->id);
+            if ($locked->status !== 'confirmed') {
+                throw ValidationException::withMessages(['status' => 'Only a confirmed reservation can be marked no-show.']);
+            }
+            $locked->forceFill(['status' => 'no_show', 'version' => $locked->version + 1])->save();
 
-        return $reservation;
+            return $locked;
+        });
     }
 
     /** Seat a confirmed reservation: opens its table session (source=reservation). */
     public function seat(Reservation $reservation, ?TenantMembership $actor, ?DiningTable $table = null): TableSession
     {
-        if ($reservation->status !== 'confirmed') {
-            throw ValidationException::withMessages(['status' => 'Only a confirmed reservation can be seated.']);
-        }
-
         return DB::transaction(function () use ($reservation, $actor, $table) {
+            $reservation = Reservation::query()->lockForUpdate()->findOrFail($reservation->id);
+            if ($reservation->status !== 'confirmed') {
+                throw ValidationException::withMessages(['status' => 'Only a confirmed reservation can be seated.']);
+            }
             $table ??= $reservation->table()->firstOrFail();
             if ($table->branch_id !== $reservation->branch_id) {
                 throw ValidationException::withMessages(['table_id' => 'Table belongs to another branch.']);
@@ -149,26 +180,30 @@ class ReservationActions
 
     public function notify(WaitlistEntry $entry): WaitlistEntry
     {
-        if ($entry->status !== 'waiting') {
-            throw ValidationException::withMessages(['status' => 'Only a waiting entry can be notified.']);
-        }
-        $entry->forceFill(['status' => 'notified', 'notified_at' => now()])->save();
+        return DB::transaction(function () use ($entry) {
+            $locked = WaitlistEntry::query()->lockForUpdate()->findOrFail($entry->id);
+            if ($locked->status !== 'waiting') {
+                throw ValidationException::withMessages(['status' => 'Only a waiting entry can be notified.']);
+            }
+            $locked->forceFill(['status' => 'notified', 'notified_at' => now()])->save();
 
-        return $entry;
+            return $locked;
+        });
     }
 
     public function seatFromWaitlist(WaitlistEntry $entry, DiningTable $table, ?TenantMembership $actor): TableSession
     {
-        if (! in_array($entry->status, ['waiting', 'notified'], true)) {
-            throw ValidationException::withMessages(['status' => 'This waitlist entry cannot be seated.']);
-        }
         if ($table->branch_id !== $entry->branch_id) {
             throw ValidationException::withMessages(['table_id' => 'Table belongs to another branch.']);
         }
 
         return DB::transaction(function () use ($entry, $table, $actor) {
-            $session = $this->sessions->open($table, $entry->party_size, $actor, 'waitlist');
-            $entry->forceFill(['status' => 'seated', 'seated_table_session_id' => $session->id])->save();
+            $locked = WaitlistEntry::query()->lockForUpdate()->findOrFail($entry->id);
+            if (! in_array($locked->status, ['waiting', 'notified'], true)) {
+                throw ValidationException::withMessages(['status' => 'This waitlist entry cannot be seated.']);
+            }
+            $session = $this->sessions->open($table, $locked->party_size, $actor, 'waitlist');
+            $locked->forceFill(['status' => 'seated', 'seated_table_session_id' => $session->id])->save();
 
             return $session;
         });
@@ -176,11 +211,14 @@ class ReservationActions
 
     public function expire(WaitlistEntry $entry): WaitlistEntry
     {
-        if (! in_array($entry->status, ['waiting', 'notified'], true)) {
-            throw ValidationException::withMessages(['status' => 'This waitlist entry cannot be expired.']);
-        }
-        $entry->forceFill(['status' => 'expired'])->save();
+        return DB::transaction(function () use ($entry) {
+            $locked = WaitlistEntry::query()->lockForUpdate()->findOrFail($entry->id);
+            if (! in_array($locked->status, ['waiting', 'notified'], true)) {
+                throw ValidationException::withMessages(['status' => 'This waitlist entry cannot be expired.']);
+            }
+            $locked->forceFill(['status' => 'expired'])->save();
 
-        return $entry;
+            return $locked;
+        });
     }
 }
