@@ -343,3 +343,46 @@ complete and locally verified. Remaining gates, in order:
 purchase or public deployment. Known limitations from §4 stand
 (demo QR tokens, browser-session guest identity, reservations
 informational, physical printer unverified).
+
+
+---
+
+## 8. Third corrective pass (2026-12-20) — client-bound submission UUID
+
+The merge financial protection, QR session binding and evidence
+improvements were accepted. One idempotency flaw remained: the
+submission UUID lived in mutable server session storage and was
+rotated during the committing request, so a browser that never
+received the success response would retry with the rotated UUID
+and duplicate the order; the regression test also simulated the
+retry by manually restoring the server session value.
+
+Fix: the submission UUID is now bound to the logical client
+request. It is held in the QrMenu component state the browser
+carries (generated at page load, sent with every submission) and
+is never stored in or read from the server session. The server
+rotates it only inside the success response: a browser that
+receives the response starts its next intentional order with a
+fresh UUID, while a browser that never receives it still holds
+the original UUID and its retry is deduplicated by PlaceOrder.
+
+Regression coverage (no server-session manipulation anywhere):
+- Lost response: the browser submits with its client-held UUID;
+  the server commits; the retry submits from browser state that
+  still carries the original UUID → exactly one order.
+- Intentional repeat: after receiving the success response
+  (rotated UUID), ordering the same dish again → second order.
+- Simultaneous same-UUID submissions through the QR interface →
+  exactly one order and one kitchen ticket set; the forked
+  PostgreSQL concurrency test asserts the same at the action
+  level (one order, one ticket, one ticket item).
+
+Local re-verification (2026-12-20, local totals — not CI):
+PostgreSQL 16 **180 tests / 808 assertions, 0 failed**; SQLite
+**174 passed / 788 assertions** (6 skipped); real-Reverb
+**11/11**; Playwright E2E green (**42 screenshots**, inspected);
+Pint and Larastan clean. Updated sanitized evidence is published
+under `docs/evidence/phase-2b/` on PR #30. Everything previously
+accepted remains accepted; PR #30 and PR #31 stay open until
+required CI checks pass; Phase 2C remains pending MH's explicit
+approval.
