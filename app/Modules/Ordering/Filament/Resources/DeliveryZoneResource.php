@@ -4,6 +4,7 @@ namespace App\Modules\Ordering\Filament\Resources;
 
 use App\Modules\Ordering\Filament\Resources\DeliveryZoneResource\Pages;
 use App\Modules\Ordering\Models\DeliveryZone;
+use App\Modules\Tenancy\TenantContext;
 use Filament\Forms\Components\Select;
 use Filament\Forms\Components\TextInput;
 use Filament\Forms\Components\Toggle;
@@ -12,6 +13,7 @@ use Filament\Schemas\Schema;
 use Filament\Tables\Columns\IconColumn;
 use Filament\Tables\Columns\TextColumn;
 use Filament\Tables\Table;
+use Illuminate\Database\Eloquent\Builder;
 
 class DeliveryZoneResource extends Resource
 {
@@ -52,5 +54,17 @@ class DeliveryZoneResource extends Resource
             'create' => Pages\CreateDeliveryZone::route('/create'),
             'edit' => Pages\EditDeliveryZone::route('/{record}/edit'),
         ];
+    }
+
+    /** Branch-assigned staff see only their branch's zones. */
+    public static function getEloquentQuery(): Builder
+    {
+        $query = parent::getEloquentQuery();
+        $membership = app(TenantContext::class)->membership();
+        if ($membership !== null && $membership->branch_id !== null) {
+            $query->where('branch_id', $membership->branch_id);
+        }
+
+        return $query;
     }
 }
