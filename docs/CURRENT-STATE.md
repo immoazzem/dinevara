@@ -140,12 +140,15 @@ proposed Phase 3 plan in `docs/PHASE-3-PLAN.md`)
 
 v1 technical acceptance is recorded; v1 functionality is
 frozen. MH approved the overall Phase 3 direction on
-2026-12-20 subject to the revised plan in
-`docs/PHASE-3-PLAN.md` (planning only — implementation not
-started and not approved; begins only after the v1 stack
-merges on green CI and MH explicitly approves). MH reviews
-`docs/V1-RELEASE-READINESS.md` (v1 release-readiness
-checklist) and the revised Phase 3 plan. When GitHub Actions
+2026-12-20; independent review of plan `e50bb3d` accepted
+the direction, architecture, task IDs and sequence, with
+the plan conditionally accepted pending corrections — now
+applied in `docs/PHASE-3-PLAN.md` (planning only;
+implementation not authorized; begins only after the v1
+stack merges on green CI and MH explicitly approves). MH
+reviews `docs/V1-RELEASE-READINESS.md` (v1
+release-readiness checklist), the corrected Phase 3 plan
+and its recommended operating defaults (section 11). When GitHub Actions
 minutes reset (2027-01-01) or MH raises the budget / provides
 a runner, CI runs on the open stack and PRs merge only on
 green checks, in order #31 → #30 → #32 → #33 → #34 → #35 →

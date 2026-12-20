@@ -28,6 +28,24 @@
   lifecycle, attendance rules, catalogue/ERD/permissions/
   test plan/migration strategy). Planning only: no
   implementation started, accepted v1 unchanged.
+- Independent review of plan `e50bb3d` accepted the
+  direction, architecture, task IDs and sequence; the plan
+  remains conditionally accepted. A consolidated
+  documentation-only pass applied the ten outstanding
+  corrections (overflow-safe valuation and cumulative
+  proportional rounding; atomic serve+deduction; physical
+  vs management reconciliation with in-transit valuation
+  and cost snapshots; settled-invoice refund semantics
+  with payment- and allocation-level limits; multi-station
+  tickets and full delivery lifecycle; per-batch transfer
+  allocations; expiry/alert/count-concurrency/supplier-
+  credit rules; versioned modifier effects and
+  missing-recipe/cost behaviour; attendance uniqueness
+  and approval separation; spec-reconciled permissions
+  with flagged expansions), recorded the recommended
+  operating defaults awaiting MH confirmation, and added
+  hand-calculated fixtures (Appendix A). Implementation
+  remains unauthorized.
 
 ## 2026-12-20 — Phase 2C financial-control corrective pass (review round 4)
 
