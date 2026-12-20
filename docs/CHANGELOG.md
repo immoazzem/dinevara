@@ -18,6 +18,16 @@
 - Prepared for MH's review: `docs/V1-RELEASE-READINESS.md`
   (release-readiness checklist) and `docs/PHASE-3-PLAN.md`
   (proposed Phase 3 implementation plan, not started).
+- MH approved the overall Phase 3 direction on 2026-12-20
+  subject to a revised plan; `docs/PHASE-3-PLAN.md` was
+  revised to incorporate the independent review findings
+  (quantity/cost precision, immutable recipe versions,
+  exactly-once deductions, shortage/FEFO/transfer rules,
+  purchasing depth, food-cost acceptance milestone,
+  preserved v1 financial semantics, scheduled-order
+  lifecycle, attendance rules, catalogue/ERD/permissions/
+  test plan/migration strategy). Planning only: no
+  implementation started, accepted v1 unchanged.
 
 ## 2026-12-20 — Phase 2C financial-control corrective pass (review round 4)
 
