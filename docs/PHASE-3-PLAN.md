@@ -1,34 +1,21 @@
 # Dinevara Phase 3 — Revised Implementation Plan
 
-Status: **planning only — not started.** Overall direction,
-architecture, original task IDs and implementation sequence
-accepted by independent review on 2026-12-20; the plan
-remains **conditionally accepted** pending the corrections
-in this consolidated documentation-only pass (overflow-safe
-valuation with cumulative proportional rounding, atomic
-serve+deduction, physical vs management reconciliation,
-settled-invoice refund semantics with dual refund limits,
-multi-station tickets and full delivery lifecycle, transfer
-allocations, expiry/alert/count/supplier-credit rules,
-versioned modifier effects with missing-recipe/cost
-behaviour, attendance uniqueness and approval separation,
-and spec-reconciled catalogue/permissions with flagged
-expansions). A final consistency patch (review of
-`b467125a`) aligned section 10.3 with the atomic
-serve+deduction rule, corrected expiry to branch-local
-calendar/timestamp semantics, removed the obsolete
-outstanding-balance formula, corrected Fixture C
-(aggregate-before-rounding; theoretical ৳4,807.50, price
-variance ৳25.50), added overflow Fixture E2, valued
-damaged-goods supplier credit from receipt price
-snapshots, made delivery failure recoverable, and closed
-the remaining consistency items. After this patch the
-design is ready for freeze subject to MH's
-operating-policy decisions (section 11). Implementation
-is not authorized. Phase 3
-implementation begins only after (a) the v1 PR stack merges
-on green CI and (b) MH explicitly approves implementation.
-The accepted v1 implementation is not changed by this plan.
+Status: **DESIGN FROZEN — approved by MH on 2026-12-21 at
+commit `be93273`**, with the documentation cleanup and
+operating-policy decisions recorded in ADR-0012 (section
+11). Overall direction, architecture, original task IDs
+and implementation sequence were accepted by independent
+review on 2026-12-20; the consolidated corrections and
+final consistency patch (atomic serve+deduction, expiry
+semantics, corrected Fixture C, overflow Fixture E2,
+receipt-snapshot supplier credit, recoverable delivery
+failure) are incorporated. No further scope expansion or
+planning rounds are needed unless a material contradiction
+is discovered. **This approves the design only.**
+Implementation is not authorized: Phase 3 implementation
+begins only after (a) the v1 PR stack merges on green CI
+and (b) MH explicitly authorizes implementation. The
+accepted v1 implementation is not changed by this plan.
 
 Scope follows the specification (`docs/SPECIFICATION.md`,
 Phase 3 — Inventory and advanced operations; inventory rules
@@ -230,12 +217,15 @@ batch value under cumulative proportional rounding.
 
 - **Physical inventory reconciliation** is exact and
   ledger-based: per batch and per ingredient,
-  `received − deductions − waste − spoilage − expiry
-  write-offs − transfers out + transfers in ± approved
-  count adjustments = remaining`. It involves only real
-  movements of real batches; its identity must hold to the
-  milli-unit and to the paisa (via cumulative proportional
-  rounding).
+  `received − deductions − waste − spoilage − physical
+  supplier returns − transfers out + transfers in
+  ± approved count adjustments = remaining`. Expiry
+  write-offs are spoilage movements with reason `expiry`
+  targeted at the expired batch — they are counted **once**,
+  inside spoilage, never again as a separate term. The
+  identity involves only real movements of real batches
+  and must hold to the milli-unit and to the paisa (via
+  cumulative proportional rounding).
 - **Management shortage estimates** are reporting figures,
   not stock: unresolved shortages (section 4.1) are valued
   at the period reference cost for management reports and
@@ -463,9 +453,13 @@ For a branch and business-date range:
   recipe-version quantities (with wastage and modifier
   effects) × reference unit cost (weighted-average batch
   cost at period end).
-- **Actual cost** = Σ deduction allocation costs for items
-  served in the period + waste + spoilage + expiry
-  write-offs in the period, each shown as its own line.
+- **Actual (recorded consumption) cost** = Σ deduction
+  allocation costs for items served in the period + waste
+  + spoilage in the period. Expiry write-offs are spoilage
+  movements with reason `expiry`, shown as a spoilage
+  sub-line and counted once. **Approved count adjustments
+  are not consumption cost**: they appear as their own
+  reconciling line below actual cost (section 6.2).
 - **Variance** = actual − theoretical, split into:
   - *usage variance* (quantity differences incl. waste and
     shortages), and
@@ -498,8 +492,9 @@ For a branch and business-date range:
 
 ### 6.2 Treatment rules
 
-- Waste/spoilage/expiry: inside actual cost, itemised —
-  never hidden inside usage variance.
+- Waste/spoilage (incl. expiry write-offs, counted once):
+  inside actual consumption cost, itemised — never hidden
+  inside usage variance.
 - Transfers: excluded from tenant-level cost; shown as
   in/out lines per branch; in-transit stock counts in
   neither branch's closing stock but is listed.
@@ -517,9 +512,15 @@ For a branch and business-date range:
   resolved; they are **not** part of physical actual cost
   (section 4.0 separation) and the report shows both
   figures distinctly.
-- Count adjustments: included in actual cost as their own
-  line (approved variances only), so physical
-  reconciliation and the report agree.
+- Count adjustments: **kept separate from recorded
+  consumption cost**. Approved count variances appear as
+  their own reconciling line between actual cost and
+  closing stock, each applied **exactly once** (Fixture C:
+  the −৳23.00 rice adjustment reconciles stock without
+  entering the ৳4,998.00 consumption cost or the food-cost
+  % numerator). Physical reconciliation and the report
+  agree because the identity carries the adjustment as its
+  own term.
 
 ## 7. Advanced billing on preserved v1 semantics (P3-04)
 
@@ -547,9 +548,13 @@ depth without redefining them:
   payment never exceeds the payment amount; (b)
   **allocation-level** — Σ refund reversals against one
   invoice never exceeds that invoice's allocated amount
-  from the payment. Refund approval thresholds by role
-  (spec section 10): cashier requests, manager approves up
-  to a configurable limit, owner above it.
+  from the payment. Refund permissions are separate:
+  `billing.refunds.request` (cashier and above) creates a
+  request; `billing.refunds.approve` approves it — manager
+  up to a **BDT 2,000 cumulative ceiling across related
+  refunds** (refunds on the same payment/invoice aggregate
+  against the ceiling, so splitting cannot bypass it),
+  owner above it. Cashiers never approve refunds.
 - **Concurrent refund safety**: forked PostgreSQL tests —
   two workers refund the same payment simultaneously;
   exactly the valid subset succeeds, the limit holds, and
@@ -747,23 +752,23 @@ deduction itself.
 
 | Ability | Owner | Manager | Cashier | Waiter | Kitchen | Accountant |
 |---|---|---|---|---|---|---|
-| `inventory.view` | ✓ | ✓ | ✓ | — | ✓ | ✓ |
+| `inventory.view` | ✓ | ✓ | ✓ (availability only, no costs) | — | ✓ | ✓ (read-only) |
 | `inventory.recipes.manage` | ✓ | ✓ | — | — | — | — |
-| `inventory.movements.record` (waste/spoilage) | ✓ | ✓ | ✓ | — | ✓ | — |
+| `inventory.movements.record` (waste/spoilage) | ✓ | ✓ | ✓ (within thresholds) | — | ✓ (within thresholds) | — |
 | `inventory.writeoff` (above threshold) | ✓ | ✓ | — | — | — | — |
 | `inventory.counts.record` | ✓ | ✓ | ✓ | — | ✓ | — |
 | `inventory.counts.approve` | ✓ | ✓ | — | — | — | — |
 | `inventory.transfers.manage` | ✓ | ✓ | — | — | — | — |
-| `purchasing.view` | ✓ | ✓ | — | — | — | ✓ |
+| `purchasing.view` | ✓ | ✓ | — | — | — | ✓ (read-only) |
 | `purchasing.orders.manage` | ✓ | ✓ | — | — | — | — |
-| `purchasing.receipts.record` | ✓ | ✓ | ✓ | — | — | — |
+| `purchasing.receipts.record` | ✓ | ✓ | config (default off) | — | — | — |
 | `billing.refunds.request` | ✓ | ✓ | ✓ | — | — | — |
 | `billing.refunds.approve` | ✓ | ✓ (limit) | — | — | — | — |
 | `billing.credits.manage` | ✓ | ✓ | — | — | — | — |
 | `orders.schedule.manage` | ✓ | ✓ | ✓ | — | — | — |
 | `staff.shifts.manage` | ✓ | ✓ | — | — | — | — |
 | `attendance.correct.approve` | ✓ | ✓ | — | — | — | — |
-| `reports.foodcost.view` | ✓ | ✓ | — | — | — | ✓ |
+| `reports.foodcost.view` | ✓ | ✓ | — | — | — | ✓ (read-only) |
 
 Branch assignment restricts every branch-scoped ability,
 as in v1. Denied operations throw before any record
@@ -781,34 +786,32 @@ Manager ✓, Waiter/Cashier: day summary"; "Refund — Owner
 - Aligned with spec: `inventory.recipes.manage`,
   `inventory.writeoff`, `inventory.counts.approve`,
   `inventory.transfers.manage`, `purchasing.orders.manage`
-  (owner/manager); `inventory.movements.record` for
-  kitchen (waste entry) and cashier; `billing.refunds.approve`
-  (manager threshold, cashier request-only);
-  `staff.shifts.manage` and `attendance.correct.approve`
-  (manager, limited); `orders.schedule.manage` for cashier
-  (reservations row).
-- **Expansions requiring MH approval** (beyond the spec
-  matrix), each flagged explicitly:
-  - **Cashier expansions**: `inventory.view` (spec grants
-    inventory to owner/manager, kitchen waste entry only);
-    `inventory.movements.record` for cashier (spec waste
-    entry is kitchen-only); `inventory.counts.record` for
-    cashier (spec silent on counts);
-    `purchasing.receipts.record` for cashier (spec grants
-    purchases to owner/manager only). Cashier
-    `billing.refunds.request` and `orders.schedule.manage`
-    are **not** expansions (spec: request-only refunds,
-    reservations ✓).
-  - **Kitchen expansion**: `inventory.counts.record` for
-    kitchen (spec silent on counts); kitchen
-    `inventory.view`/`movements.record` align with the
-    spec's waste-entry row.
-  - **Accountant expansions**: `inventory.view`,
-    `purchasing.view` and `reports.foodcost.view` (the spec
-    matrix has no accountant column; v1 already grants
-    accountant `billing.view`/`reports.view`).
-  Each expansion is implemented only if MH approves it;
-  otherwise the ability narrows to the spec row.
+  (owner/manager); kitchen `inventory.movements.record`
+  (spec waste entry); refunds — cashier requests via
+  `billing.refunds.request`, approval via
+  `billing.refunds.approve` (owner, manager to the
+  cumulative ceiling); `staff.shifts.manage` and
+  `attendance.correct.approve` (manager, limited);
+  `orders.schedule.manage` for cashier (reservations row).
+- **Expansions beyond the spec matrix — decided by MH on
+  2026-12-21** (ADR-0012):
+  - **Cashier**: `inventory.view` approved as
+    **availability-only visibility without purchase costs**
+    (quantities and stock state; unit costs and batch
+    values hidden). `inventory.movements.record` (waste
+    recording) is an **approved expansion**, allowed within
+    the approved thresholds. `inventory.counts.record`
+    approved (counting without adjustment approval).
+    `purchasing.receipts.record` **disabled by default**,
+    configurable by the owner. No cashier refund approval
+    and no inventory adjustment approval
+    (`inventory.writeoff`, `inventory.counts.approve`,
+    `inventory.transfers.manage` denied).
+  - **Kitchen**: `inventory.counts.record` approved
+    (counting without adjustment approval);
+    `inventory.movements.record` within thresholds.
+  - **Accountant**: `inventory.view`, `purchasing.view`
+    and `reports.foodcost.view` approved **read-only**.
 
 ### 10.5 Concurrency and idempotency rules (global)
 
@@ -926,36 +929,47 @@ Manager ✓, Waiter/Cashier: day summary"; "Refund — Owner
 - Phase 3 branches stack on the merged v1 `main` only —
   no Phase 3 code lands on the v1 PR stack.
 
-## 11. Risks and decisions requiring MH approval
+## 11. Operating-policy decisions (approved by MH, 2026-12-21)
 
-Recommended operating defaults **awaiting MH confirmation**
-(all tenant-configurable settings, not hard-coded):
+MH approved and froze this design at commit `be93273` on
+2026-12-21, with the operating defaults below (ADR-0012).
+All values are tenant-configurable settings, not
+hard-coded:
 
 1. **Strict mode** — permissive inventory default (shortage
    records), strict opt-in per branch.
-2. **Waste/write-off thresholds** — BDT 500 (recording) and
-   BDT 5,000 (write-off approval ceiling).
+2. **Waste/write-off thresholds** — BDT 500 operational
+   waste threshold; BDT 5,000 manager write-off ceiling.
 3. **Independent count review** — required above BDT 1,000
    **or** 2% absolute variance, whichever triggers first;
    counter ≠ approver above the trigger.
 4. **Reference cost** — weighted-average with historical
    period snapshots (section 6).
-5. **Refund approval** — manager ceiling BDT 2,000; owner
-   above it.
-6. **Slot capacity** — 8 orders per 30-minute slot per
-   branch; **30-minute preparation lead time**; free
-   cancellation before release, no cancellation fee.
+5. **Refund approval** — BDT 2,000 **cumulative** manager
+   ceiling for related refunds; owner above it.
+6. **Slot capacity** — 8 scheduled orders per 30-minute
+   branch slot; **30-minute preparation lead time**; free
+   cancellation before kitchen release; no cancellation
+   fee.
 7. **Over-receipt tolerance** — 0%.
 8. **Food-cost denominator** — net food sales excluding
    VAT, service and delivery (section 6.1).
-9. **Permission expansions** listed in section 10.4 —
-   each implemented only on MH approval.
+9. **Recipe tooling** — recipe cloning included in P3-01;
+   bulk import deferred.
+10. **Permissions** — per section 10.4 as decided:
+    accountant read-only (inventory, purchasing, food-cost
+    reports); kitchen and cashier counting allowed without
+    adjustment approval; kitchen and cashier waste
+    recording within thresholds; cashier stock availability
+    visibility without purchase costs; cashier purchasing
+    receipts disabled by default, owner-configurable; no
+    cashier refund or inventory adjustment approval.
 
 Risks:
 
 - **Data-entry burden**: recipes for the full menu are the
-  long pole; mitigated by recipe cloning and bulk import
-  in P3-01 if MH approves the scope.
+  long pole; mitigated by recipe cloning in P3-01 (bulk
+  import deferred by MH's decision, ADR-0012).
 - **Cost accuracy depends on count discipline**: the
   milestone report makes variance visible rather than
   hiding it; unresolved shortages stay flagged.

@@ -139,16 +139,16 @@ proposed Phase 3 plan in `docs/PHASE-3-PLAN.md`)
 ## Next task
 
 v1 technical acceptance is recorded; v1 functionality is
-frozen. MH approved the overall Phase 3 direction on
-2026-12-20; independent reviews accepted the direction,
-architecture, task IDs and sequence, and the plan's
-corrections plus final consistency patch are applied in
-`docs/PHASE-3-PLAN.md` — the design is ready for freeze
-subject to MH's operating-policy decisions (section 11).
-Planning only; implementation not authorized; begins only
-after the v1 stack merges on green CI and MH explicitly
-approves. MH reviews `docs/V1-RELEASE-READINESS.md` (v1
-release-readiness checklist) and the Phase 3 plan. When GitHub Actions
+frozen. **Phase 3 design frozen**: MH approved and froze
+the Phase 3 engineering design at commit `be93273` on
+2026-12-21 (ADR-0012), including the operating-policy
+defaults and permission decisions in plan section 11. No
+further planning rounds unless a material contradiction
+appears. Implementation is **not authorized**: it begins
+only after the v1 stack merges on green CI and MH
+explicitly authorizes it. MH reviews
+`docs/V1-RELEASE-READINESS.md` (v1 release-readiness
+checklist). When GitHub Actions
 minutes reset (2027-01-01) or MH raises the budget / provides
 a runner, CI runs on the open stack and PRs merge only on
 green checks, in order #31 → #30 → #32 → #33 → #34 → #35 →

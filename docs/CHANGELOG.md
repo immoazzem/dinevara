@@ -64,6 +64,19 @@
   and explicit cashier expansion flags. Design ready for
   freeze subject to MH's operating-policy decisions;
   implementation remains unauthorized.
+- **Phase 3 design frozen (2026-12-21)**: MH approved and
+  froze the Phase 3 engineering design at `be93273` with a
+  documentation cleanup (count adjustments separate from
+  recorded consumption cost, applied exactly once;
+  physical supplier returns in the reconciliation identity
+  with expiry write-offs counted once as spoilage;
+  permission wording reconciled — cashier waste recording
+  is an approved expansion, cashier refund requests use
+  `billing.refunds.request`). Operating defaults and
+  permission decisions recorded in ADR-0012 and plan
+  section 11. Design approval only: implementation remains
+  unauthorized until the v1 stack merges on green CI and
+  MH explicitly authorizes it.
 
 ## 2026-12-20 — Phase 2C financial-control corrective pass (review round 4)
 
