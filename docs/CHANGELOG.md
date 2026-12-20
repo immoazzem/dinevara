@@ -46,6 +46,24 @@
   operating defaults awaiting MH confirmation, and added
   hand-calculated fixtures (Appendix A). Implementation
   remains unauthorized.
+- Final documentation consistency patch after independent
+  review of `b467125a` (architecture accepted; no redesign):
+  section 10.3 aligned with atomic serve+deduction;
+  branch-local calendar/timestamp expiry with non-expiring
+  batches sorting last, batch-targeted write-offs and
+  served-waste duplicate prevention; obsolete outstanding
+  formula removed; Fixture C corrected (theoretical
+  ৳4,807.50, price variance ৳25.50, weighted-average
+  agreement, count adjustment applied once); Fixture E2
+  overflow case added; damaged-goods supplier credit from
+  receipt price snapshots; delivery failure recoverable;
+  `no_recipe` status, transfer paisa preservation, refund
+  request/approve permission split, zero/negative
+  net-sales reporting, count approval-window
+  reconciliation, idempotency payload-conflict rejection
+  and explicit cashier expansion flags. Design ready for
+  freeze subject to MH's operating-policy decisions;
+  implementation remains unauthorized.
 
 ## 2026-12-20 — Phase 2C financial-control corrective pass (review round 4)
 

@@ -13,7 +13,19 @@ allocations, expiry/alert/count/supplier-credit rules,
 versioned modifier effects with missing-recipe/cost
 behaviour, attendance uniqueness and approval separation,
 and spec-reconciled catalogue/permissions with flagged
-expansions). Implementation is not authorized. Phase 3
+expansions). A final consistency patch (review of
+`b467125a`) aligned section 10.3 with the atomic
+serve+deduction rule, corrected expiry to branch-local
+calendar/timestamp semantics, removed the obsolete
+outstanding-balance formula, corrected Fixture C
+(aggregate-before-rounding; theoretical ৳4,807.50, price
+variance ৳25.50), added overflow Fixture E2, valued
+damaged-goods supplier credit from receipt price
+snapshots, made delivery failure recoverable, and closed
+the remaining consistency items. After this patch the
+design is ready for freeze subject to MH's
+operating-policy decisions (section 11). Implementation
+is not authorized. Phase 3
 implementation begins only after (a) the v1 PR stack merges
 on green CI and (b) MH explicitly approves implementation.
 The accepted v1 implementation is not changed by this plan.
@@ -159,7 +171,8 @@ Publishing requires `inventory.recipes.manage`.
   signed, batch_id nullable, reference type+id, actor,
   business_date)
 - `stock_deductions` (order_item_id **unique**, recipe
-  version snapshot, status pending/posted/shortage,
+  version snapshot, status
+  pending/posted/shortage/**no_recipe**,
   idempotency_key unique)
 - `stock_allocations` (deduction_id, batch_id,
   quantity_milli, cost_paisa) — the FEFO split of one
@@ -194,11 +207,13 @@ Publishing requires `inventory.recipes.manage`.
 ### 3.3 Deterministic FEFO
 
 Candidate batches: same tenant+branch+ingredient,
-`status = active`, `remaining_milli > 0`,
-`expiry_date >= business_date` (expired batches are
-excluded, section 4.2). Order: `expiry_date ASC,
-received_at ASC, id ASC`. Same inputs always produce the
-same allocation split.
+`status = active`, `remaining_milli > 0`, and not expired
+under the expiry rule of section 4.2 (branch-local calendar
+expiry or explicit expiry timestamp, independent of the
+business-day cutoff). Order: `expiry_date ASC NULLS LAST,
+received_at ASC, id ASC` — **non-expiring batches
+(`expiry_date = null`) always sort last**. Same inputs
+always produce the same allocation split.
 
 ### 3.4 Concurrency tests (genuine PostgreSQL)
 
@@ -206,8 +221,8 @@ Forked-process tests on PostgreSQL (the v1 pattern):
 two workers serve items competing for the last batch
 quantity; assertions: total allocated ≤ batch quantity,
 exactly one deduction per order item, no negative
-`remaining_milli`, allocation costs sum to batch value
-under the residual-to-last rule.
+`remaining_milli`, allocation costs sum to the preserved
+batch value under cumulative proportional rounding.
 
 ## 4. Shortages, expiry, waste, counts, transfers (P3-02)
 
@@ -251,27 +266,41 @@ under the residual-to-last rule.
 
 ### 4.2 Expired batches
 
-- Expiry is evaluated against the **branch business date**:
-  a batch is allocatable while `expiry_date >= business_date`
-  of the deduction. A start-of-business-day job marks
-  batches past expiry as `expired`, and the allocation
-  query independently re-checks the date inside the
-  deduction transaction, so a missed job run can never
-  allocate expired stock.
+- Expiry uses **branch-local calendar dates or explicit
+  expiry timestamps**, independent of the 04:00 business-day
+  cutoff: a batch with `expiry_date = D` is allocatable
+  until the end of calendar date D in the branch timezone;
+  a batch with `expires_at` is allocatable while the
+  current instant is before `expires_at`. A daily job marks
+  expired batches as `expired`, and the allocation query
+  independently re-checks expiry inside the deduction
+  transaction, so a missed job run can never allocate
+  expired stock.
 - Expired batches are excluded from FEFO and from
-  available-stock figures. Expiry write-off is a `spoilage`
-  movement requiring `inventory.writeoff` above a
-  configurable value threshold; below it, cashier-level
-  recording is allowed with reason. Expired quantity is
-  reported in the food-cost milestone (section 6).
+  available-stock figures. An expiry write-off is a
+  `spoilage` movement that **targets the actual expired
+  batch** (the movement references that batch and consumes
+  its remaining quantity) — it never FEFO-allocates across
+  other batches. Write-off requires `inventory.writeoff`
+  above a configurable value threshold; below it,
+  cashier-level recording is allowed with reason. Expired
+  quantity is reported in the food-cost milestone
+  (section 6).
 
 ### 4.3 Waste, spoilage and low-stock alerts
 
 - `waste` (preparation loss, dropped food) and `spoilage`
   (expired/damaged stock) are distinct movement types, each
-  requiring a reason code; both allocate FEFO at recording
-  time so cost is real, and both appear in reports
-  separately from sales consumption. Waste never creates a
+  requiring a reason code; both appear in reports
+  separately from sales consumption. Waste of unserved
+  stock allocates FEFO at recording time so cost is real.
+  **Waste recorded against an already-served order item
+  never deducts again**: the item's deduction already
+  consumed the ingredients, so such waste is an
+  informational record linked to the existing deduction,
+  with no new allocation — duplicate deduction for served
+  waste is structurally impossible (the unique deduction
+  per order item, section 3.2). Waste never creates a
   shortage record; shortages arise only from deductions
   (section 4.1).
 - **Low-stock alerts**: each ingredient/branch has a
@@ -296,10 +325,18 @@ under the residual-to-last rule.
   (`expected_at_submit = snapshot + post-snapshot
   movements`), so concurrent trading never corrupts the
   count and the count never blocks trading.
-- Submitting computes variance; approval posts
-  `count_variance` movements (positive variance creates a
-  batch at weighted-average cost; negative variance
-  allocates FEFO). Approval requires
+- Submitting computes variance. **Movements between
+  observation and approval are handled explicitly**:
+  movements posted after submission (and after the
+  snapshot) are reconciled at approval time —
+  `expected_at_approval = snapshot + all movements up to
+  approval` — and the variance is recomputed against the
+  counted quantity before approval posts anything; if the
+  recomputed variance crosses the review trigger, the
+  count returns for re-review instead of approving stale
+  figures. Approval then posts `count_variance` movements
+  (positive variance creates a batch at weighted-average
+  cost; negative variance allocates FEFO). Approval requires
   `inventory.counts.approve` with **separation**: the
   counter cannot approve their own count when absolute
   variance value exceeds BDT 1,000 **or** 2% of counted
@@ -321,10 +358,15 @@ under the residual-to-last rule.
 - Approval locks source batches FEFO and writes one
   transfer allocation **per source batch**, preserving that
   batch's individual unit cost and expiry — costs are never
-  blended across batches. Receipt creates **one destination
-  batch per transfer allocation**, each carrying its source
-  batch's cost, expiry and a `source_batch_id` identity
-  link, writing `transfer_in` movements per batch.
+  blended across batches. Each transfer allocation stores
+  its **allocated value in paisa** (cumulative proportional
+  rounding against the source batch), and receipt creates
+  **one destination batch per transfer allocation** whose
+  `batch_value_paisa` equals that preserved paisa value,
+  carrying its source batch's cost, expiry and a
+  `source_batch_id` identity link, writing `transfer_in`
+  movements per batch. Transferred value is preserved to
+  the paisa across branches.
 - **In-transit valuation**: in-transit quantity is valued
   at its source batch costs, counted in tenant stock value
   and listed separately in reports; it is available at
@@ -378,13 +420,19 @@ under the residual-to-last rule.
   allocations. Returns are idempotent by key.
 - **Supplier credit accounting**: damaged goods and
   accepted returns create **supplier credit** entries in
-  `supplier_credit_ledger` (valued at the receipt line's
-  batch cost, cumulative proportional rounding). Credit is
-  applied against future purchase payments as explicit
-  ledger entries — never as a mutable balance field — and
-  the supplier credit balance is always derivable from the
-  ledger. Credit application is idempotent and cannot
-  exceed the outstanding credit or the payable amount.
+  `supplier_credit_ledger`. Valuation: returns of received
+  stock use the batch's cumulative proportional value;
+  **damaged goods have no physical batch**, so their credit
+  is valued from the receipt line's **immutable price
+  snapshot** (snapshot unit price × damaged quantity,
+  cumulative proportional rounding against the receipt
+  line value) — never from a batch that does not exist.
+  Credit is applied against future purchase payments as
+  explicit ledger entries — never as a mutable balance
+  field — and the supplier credit balance is always
+  derivable from the ledger. Credit application is
+  idempotent and cannot exceed the outstanding credit or
+  the payable amount.
 - **Duplicate prevention**: unique idempotency key per
   receipt submission; unique `(supplier_id,
   supplier_invoice_no)` when an invoice number is given;
@@ -424,6 +472,14 @@ For a branch and business-date range:
   - *price variance* (batch cost vs reference cost).
 - **Food-cost %** = actual cost ÷ net food sales × 100.
   Theoretical food-cost % is reported alongside.
+  **Zero or negative net food sales**: when net food sales
+  are zero (no sales, or refunds equal sales) or negative
+  (refunds exceed sales in the period), percentages are
+  **not presented** — the report shows "n/a — no net food
+  sales" (or "n/a — net refunds exceed sales"), while all
+  cost lines, variances in paisa and the reconciliation
+  identity are still reported in full. A percentage is
+  never computed against a zero or negative denominator.
 - **Reconciliation identity** (must hold exactly, physical
   reconciliation per section 4.0):
   opening stock value + purchases − supplier returns
@@ -474,8 +530,10 @@ depth without redefining them:
   payments** (captured), **allocations** (payment→invoice),
   **paid refunds**, **net collections** (gross − paid
   refunds), **outstanding balances** (invoice totals −
-  allocations + refund reversals), **refundable credits**
-  (overpayments and credit notes as a ledger).
+  allocations; refund reversals never add back to
+  collectible balances — a settled invoice stays settled,
+  Fixture D), **refundable credits** (overpayments and
+  credit notes as a ledger).
 - **Settled-invoice semantics preserved (v1)**: a paid
   invoice stays settled after a refund. Refunds reverse
   allocations for reporting and move the invoice to
@@ -553,13 +611,15 @@ cancel + new reservation pair linked by
 
 Delivery orders (scheduled or immediate) follow the full
 lifecycle: `confirmed → preparing → ready → picked_up →
-delivered`, with `failed` (rider could not deliver, with
-reason) and `cancelled` as terminal branches. Each
-transition is timestamped and visible on the customer
-tracking page and the staff board; `picked_up` requires a
-rider assignment (manual in this slice), and `failed`
-orders return to `ready` for re-dispatch or move to
-cancelled by manager decision.
+delivered`. `delivered` and `cancelled` are terminal.
+**`failed` (rider could not deliver, with reason) is a
+recoverable state, not terminal**: a failed order returns
+to `ready` for re-dispatch (new rider assignment) or moves
+to `cancelled` by manager decision; each failure attempt
+is recorded. Each transition is timestamped and visible on
+the customer tracking page and the staff board;
+`picked_up` requires a rider assignment (manual in this
+slice).
 
 Zone refinements on the P2C-02 foundation: per-zone
 preparation lead time and delivery windows, minimum order
@@ -675,8 +735,13 @@ allocation semantics. `Ordering` gains slots and the
 release job. New module `Staff` (shifts, clock events,
 adjustments, exports). `Reports` gains the food-cost
 report (section 6). Cross-module writes go through action
-classes and the outbox, as in v1; Inventory listens for
-fulfilment-completion events to post deductions.
+classes, as in v1. **Section 3.2 is authoritative for
+deductions**: the Ordering fulfilment action calls the
+Inventory deduction service inside the same database
+transaction as the served transition, so serve and
+deduction commit atomically; the outbox carries only
+after-commit notifications and projections, never the
+deduction itself.
 
 ### 10.4 Authorization matrix (new abilities)
 
@@ -692,7 +757,8 @@ fulfilment-completion events to post deductions.
 | `purchasing.view` | ✓ | ✓ | — | — | — | ✓ |
 | `purchasing.orders.manage` | ✓ | ✓ | — | — | — | — |
 | `purchasing.receipts.record` | ✓ | ✓ | ✓ | — | — | — |
-| `billing.refunds.approve` | ✓ | ✓ (limit) | request | — | — | — |
+| `billing.refunds.request` | ✓ | ✓ | ✓ | — | — | — |
+| `billing.refunds.approve` | ✓ | ✓ (limit) | — | — | — | — |
 | `billing.credits.manage` | ✓ | ✓ | — | — | — | — |
 | `orders.schedule.manage` | ✓ | ✓ | ✓ | — | — | — |
 | `staff.shifts.manage` | ✓ | ✓ | — | — | — | — |
@@ -722,25 +788,38 @@ Manager ✓, Waiter/Cashier: day summary"; "Refund — Owner
   (manager, limited); `orders.schedule.manage` for cashier
   (reservations row).
 - **Expansions requiring MH approval** (beyond the spec
-  matrix): `inventory.view` and `purchasing.view` for
-  accountant (the spec matrix has no accountant column;
-  v1 already grants accountant `billing.view`/`reports.view`);
-  `purchasing.receipts.record` for cashier (spec grants
-  purchases to owner/manager only); `inventory.counts.record`
-  for cashier/kitchen (spec silent on counts);
-  `reports.foodcost.view` for accountant (consistent with
-  v1 reports access but an expansion of the spec's
-  day-summary-only cashier row in reverse — cashier is
-  excluded). Each expansion is implemented only if MH
-  approves it; otherwise the ability narrows to the spec
-  row.
+  matrix), each flagged explicitly:
+  - **Cashier expansions**: `inventory.view` (spec grants
+    inventory to owner/manager, kitchen waste entry only);
+    `inventory.movements.record` for cashier (spec waste
+    entry is kitchen-only); `inventory.counts.record` for
+    cashier (spec silent on counts);
+    `purchasing.receipts.record` for cashier (spec grants
+    purchases to owner/manager only). Cashier
+    `billing.refunds.request` and `orders.schedule.manage`
+    are **not** expansions (spec: request-only refunds,
+    reservations ✓).
+  - **Kitchen expansion**: `inventory.counts.record` for
+    kitchen (spec silent on counts); kitchen
+    `inventory.view`/`movements.record` align with the
+    spec's waste-entry row.
+  - **Accountant expansions**: `inventory.view`,
+    `purchasing.view` and `reports.foodcost.view` (the spec
+    matrix has no accountant column; v1 already grants
+    accountant `billing.view`/`reports.view`).
+  Each expansion is implemented only if MH approves it;
+  otherwise the ability narrows to the spec row.
 
 ### 10.5 Concurrency and idempotency rules (global)
 
 - Every externally retriable write carries a tenant-scoped
   unique idempotency key: deductions, receipts, returns,
   refunds, credit operations, slot reservations, transfer
-  receipts.
+  receipts. Each key stores a **payload hash**: the same
+  key with the same payload returns the original result;
+  the same key with a **different payload is rejected as
+  a conflict (409)** and changes nothing — a key can never
+  silently replay a different operation.
 - Lock ordering is fixed to prevent deadlocks: order item →
   deduction → batches (FEFO order) → movements; payment →
   refunds → allocations; slot → order.
@@ -759,10 +838,14 @@ Manager ✓, Waiter/Cashier: day summary"; "Refund — Owner
   recipe edits; versioned modifier effects; missing-recipe
   and missing-cost reporting; theoretical cost fixture with
   hand-computed expected paisa.
-- **P3-02**: FEFO order determinism; expired-batch
-  exclusion at the business-date boundary; **atomic
-  serve+deduction** (strict-mode failure leaves the item
-  unserved and undeducted; success posts both or neither);
+- **P3-02**: FEFO order determinism incl. non-expiring
+  batches sorting last; expired-batch exclusion at the
+  branch-local calendar/timestamp boundary (independent of
+  the 04:00 cutoff); expiry write-off targets the actual
+  expired batch; served-item waste never re-deducts;
+  **atomic serve+deduction** (strict-mode failure leaves
+  the item unserved and undeducted; success posts both or
+  neither);
   exactly-once deduction under retries; forked PostgreSQL
   concurrency (competing serves, last-batch race); shortage
   creation + resolution with physical/management
@@ -774,12 +857,14 @@ Manager ✓, Waiter/Cashier: day summary"; "Refund — Owner
   valuation; double-receipt prevention; ledger
   reconciliation identity per batch.
 - **P3-03**: partial/multiple receipts; over-receipt
-  rejection at 0% tolerance; damaged-goods split; return
-  of consumed vs unconsumed stock; supplier credit grant/
-  apply/reverse with balance derivation and over-application
-  rejection; duplicate receipt (same key, same supplier
-  invoice) returns original; price history append-only
-  with as-of reads.
+  rejection at 0% tolerance; damaged-goods split with
+  supplier credit valued from the immutable receipt price
+  snapshot (no batch exists); return of consumed vs
+  unconsumed stock; supplier credit grant/apply/reverse
+  with balance derivation and over-application rejection;
+  duplicate receipt (same key + same payload returns
+  original; same key + different payload rejected as a
+  conflict); price history append-only with as-of reads.
 - **Food-cost milestone**: seeded week reconciles exactly
   (opening + purchases − returns − actual ± count
   adjustments = closing, in-transit itemised); theoretical
@@ -944,30 +1029,44 @@ VAT/service/delivery excluded. Net food sales =
 Recipe (per biryani): rice 250 g, chicken 150 g, oil
 20 ml, wastage 2% on rice. Reference costs: rice
 ৳45/kg (4.5 paisa/g), chicken ৳220/kg (22 paisa/g), oil
-৳180/L (18 paisa/ml). Theoretical per biryani =
-250×1.02×4.5 + 150×22 + 20×18 = 1,147.5 + 3,300 + 360
-= **4,808 paisa (৳48.08)** after half-up rounding of the
-rice line (1,148 paisa).
+৳180/L (18 paisa/ml). Theoretical per biryani (exact,
+unrounded) = 250×1.02×4.5 + 150×22 + 20×18 =
+1,147.5 + 3,300 + 360 = **4,807.5 paisa**.
 
-Served: 100 biryanis (incl. the refunded one — food was
-consumed). Theoretical cost = 100 × 4,808 = **৳4,808.00**.
-Actual allocations: rice batches at 4.6 paisa/g →
-100×255×4.6 = 117,300 paisa; chicken 100×150×22 =
-330,000; oil 100×20×18 = 36,000. Deduction actual =
-**৳4,833.00**. Waste ৳120, spoilage ৳45. Actual cost =
-4,833 + 120 + 45 = **৳4,998.00**.
+Theoretical cost is aggregated **before** final rounding:
+per biryani 1,147.5 + 3,300 + 360 = 4,807.5 paisa;
+× 100 served = **480,750 paisa = ৳4,807.50** (rounding
+per item first would overstate it as ৳4,808.00).
+
+Actual allocations: rice FEFO from batches at 4.6
+paisa/g → 25,500 g × 4.6 = 117,300 paisa; chicken
+15,000 g × 22 = 330,000; oil 2,000 ml × 18 = 36,000.
+Deduction actual = **৳4,833.00**. Waste ৳120, spoilage
+৳45. Actual cost = 4,833 + 120 + 45 = **৳4,998.00**.
 Food-cost % = 4,998 / 28,200 = **17.72%**.
-Theoretical % = 4,808 / 28,200 = **17.05%**.
-Variance = ৳190 = price variance ৳25 (rice 4.6 vs 4.5)
-+ usage/waste variance ৳165 (waste 120 + spoilage 45).
+Theoretical % = 4,807.50 / 28,200 = **17.05%**.
+Variance = 4,998 − 4,807.50 = **৳190.50** = price
+variance **৳25.50** (rice 4.6 vs reference 4.5:
+25,500 g × 0.1 paisa = 2,550 paisa) + usage/waste
+variance ৳165.00 (waste 120 + spoilage 45).
 
-Reconciliation check (rice, exact batch values): opening
-20 kg (৳900.00) + purchases 50 kg (৳2,300.00) −
-deductions 25.5 kg (৳1,173.00) − waste 2 kg (৳92.00) −
-count adjustment 0.5 kg (৳23.00) = closing 42 kg
-(**৳1,912.00**). The identity — opening + purchases −
-returns − actual ± count adjustments = closing — must
-hold to the paisa in tests, per ingredient and in total.
+Rice dataset (reference cost must agree with closing
+inventory): opening batch 20 kg @ ৳46/kg = ৳920.00;
+purchases batch P1 10 kg @ ৳46/kg = ৳460.00 and batch P2
+40 kg @ ৳44.95/kg = ৳1,798.00 (purchases total ৳2,258.00).
+FEFO consumption: deductions 25.5 kg = 20 kg opening +
+5.5 kg P1 = ৳1,173.00; waste 2 kg from P1 = ৳92.00;
+approved count adjustment −0.5 kg from P1 = −৳23.00,
+applied **exactly once**. Closing: P1 2 kg (৳92.00) + P2
+40 kg (৳1,798.00) = 42 kg, **৳1,890.00**. Weighted-average
+closing cost = 1,890 / 42 kg = ৳45/kg = 4.5 paisa/g —
+exactly the reference cost used above. Chicken and oil
+batches are all at their reference prices, so their
+weighted averages agree trivially. Identity check:
+920 + 2,258 − 1,173 − 92 − 23 = **1,890** ✓. The identity
+— opening + purchases − returns − actual ± count
+adjustments = closing — must hold to the paisa in tests,
+per ingredient and in total.
 
 ### Fixture D — Refund limits (payment + allocation)
 
@@ -993,7 +1092,19 @@ saffron-grade). The milli × micro product is
 All valuation paths therefore use arbitrary-precision
 integers (section 1.2); the test asserts exact paisa at
 10,000 kg × ৳9,000/kg = ৳90,000,000.00 =
-9,000,000,000 paisa.
+9,000,000,000 paisa. Fixture E is retained as the
+near-boundary case.
+
+### Fixture E2 — Genuine 64-bit overflow
+
+Batch 11,000 kg (11,000,000,000 milli-g) at
+900,000,000 micro-paisa/g (৳9,000/kg). Intermediate
+product = 11×10^9 × 9×10^8 = **9.9 × 10^18**, which
+genuinely exceeds native signed 64-bit range
+(9.22 × 10^18) — a 64-bit implementation overflows or
+wraps here. Expected result with arbitrary-precision
+arithmetic: 11,000 × ৳9,000 = ৳99,000,000.00 =
+**9,900,000,000 paisa**.
 
 ### Fixture F — Transfer preserving batch identity
 
