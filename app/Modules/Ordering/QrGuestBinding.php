@@ -28,7 +28,7 @@ class QrGuestBinding
         return 'qr_guest:'.$tenantId;
     }
 
-    /** @return array{table_id: int, token_hash: string, session_id: ?int}|null */
+    /** @return array{table_id: int, token_hash: string, session_id: ?int, scan_max_session_id?: int}|null */
     public static function get(int $tenantId): ?array
     {
         $binding = session(self::key($tenantId));
@@ -53,10 +53,23 @@ class QrGuestBinding
             }
         }
 
+        // Bind to the table's active dining session as soon as one
+        // is available — including before the guest's first order —
+        // so tracking and realtime authorization work immediately.
+        if ($sessionId === null) {
+            $sessionId = $table->activeSession()?->id;
+        }
+
         session([self::key($tenant->id) => [
             'table_id' => $table->id,
             'token_hash' => (string) $table->qr_token_hash,
             'session_id' => $sessionId,
+            // Highest session id that existed at scan time. Sessions
+            // created later have higher ids; if one of those has
+            // already ended, this browser must rescan instead of
+            // silently inheriting a subsequent session.
+            'scan_max_session_id' => (int) TableSession::withoutTenantScope()
+                ->where('table_id', $table->id)->max('id'),
         ]]);
     }
 
@@ -97,6 +110,30 @@ class QrGuestBinding
         }
 
         if (empty($binding['session_id'])) {
+            // No session was active at scan time. Bind to the first
+            // session opened after the scan as soon as it is
+            // available — but never silently inherit a subsequent
+            // session: if a post-scan session has already ended, the
+            // guest must rescan the table QR.
+            $scanMax = (int) ($binding['scan_max_session_id'] ?? 0);
+            $endedSinceScan = TableSession::withoutTenantScope()
+                ->where('tenant_id', $tenant->id)
+                ->where('table_id', $table->id)
+                ->where('id', '>', $scanMax)
+                ->where('status', 'closed')
+                ->exists();
+            if ($endedSinceScan) {
+                self::revoke($tenant->id);
+                abort(403, 'Your table session has ended. Please scan the QR code on your table.');
+            }
+
+            $active = $table->activeSession();
+            if ($active !== null && $active->id > $scanMax) {
+                self::bindSession($tenant->id, $active->id);
+
+                return $active;
+            }
+
             return null;
         }
 
