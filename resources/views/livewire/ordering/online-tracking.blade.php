@@ -15,8 +15,8 @@
             <p class="mt-1 text-sm opacity-70">{{ $bn ? 'অর্ডার' : 'Order' }} #{{ $order->id }} · {{ $order->branch->name }} · {{ $order->placed_at?->format('d M Y, h:i A') }}</p>
         </div>
         <div class="flex overflow-hidden rounded-full border border-[var(--line)] text-sm">
-            <button type="button" wire:click="setLocale('bn')" class="px-3 py-1.5 {{ $bn ? 'bg-[var(--accent)] text-white' : 'bg-white' }}">বাংলা</button>
-            <button type="button" wire:click="setLocale('en')" class="px-3 py-1.5 {{ ! $bn ? 'bg-[var(--accent)] text-white' : 'bg-white' }}">EN</button>
+            <button type="button" wire:click="setLocale('bn')" class="min-h-[44px] px-3 py-1.5 {{ $bn ? 'bg-[var(--accent)] text-white' : 'bg-white' }}">বাংলা</button>
+            <button type="button" wire:click="setLocale('en')" class="min-h-[44px] px-3 py-1.5 {{ ! $bn ? 'bg-[var(--accent)] text-white' : 'bg-white' }}">EN</button>
         </div>
     </header>
 
@@ -46,13 +46,32 @@
             @endforeach
         </ul>
         @if ($invoice)
-            <div class="mt-3 space-y-1 border-t border-[var(--line)] pt-3 text-sm">
-                <div class="flex justify-between"><span>{{ $bn ? 'সাবটোটাল' : 'Subtotal' }}</span><span>{{ $money($invoice->subtotal_minor) }}</span></div>
-                @if ($invoice->delivery_fee_minor > 0)
-                    <div class="flex justify-between"><span>{{ $bn ? 'ডেলিভারি চার্জ' : 'Delivery fee' }}</span><span>{{ $money($invoice->delivery_fee_minor) }}</span></div>
+            @php
+                $otherDiscount = max(0, $invoice->discount_minor - $invoice->loyalty_discount_minor);
+                $vatInclusive = $invoice->vat_mode_snapshot === 'inclusive';
+            @endphp
+            <div class="mt-3 space-y-1 border-t border-[var(--line)] pt-3 text-sm" data-testid="tracking-breakdown">
+                <div class="flex justify-between gap-3" data-kind="subtotal" data-amount="{{ $invoice->subtotal_minor }}"><span>{{ $bn ? 'সাবটোটাল' : 'Subtotal' }}</span><span class="tabular-nums">{{ $money($invoice->subtotal_minor) }}</span></div>
+                @if ($otherDiscount > 0)
+                    <div class="flex justify-between gap-3" data-kind="discount" data-amount="{{ $otherDiscount }}"><span>{{ $bn ? 'ছাড়' : 'Discount' }}</span><span class="tabular-nums">−{{ $money($otherDiscount) }}</span></div>
                 @endif
-                <div class="flex justify-between font-bold"><span>{{ $bn ? 'মোট' : 'Total' }}</span><span>{{ $money($invoice->total_minor) }}</span></div>
-                <div class="flex justify-between"><span>{{ $bn ? 'বাকি' : 'Balance due' }}</span><span>{{ $money($invoice->balance_minor_cache) }}</span></div>
+                @if ($invoice->loyalty_discount_minor > 0)
+                    <div class="flex justify-between gap-3" data-kind="loyalty" data-amount="{{ $invoice->loyalty_discount_minor }}"><span>{{ $bn ? 'লয়ালটি ছাড়' : 'Loyalty discount' }} ({{ $invoice->loyalty_points_redeemed }} {{ $bn ? 'পয়েন্ট' : 'pts' }})</span><span class="tabular-nums">−{{ $money($invoice->loyalty_discount_minor) }}</span></div>
+                @endif
+                @if ($invoice->service_charge_minor > 0)
+                    <div class="flex justify-between gap-3" data-kind="service" data-amount="{{ $invoice->service_charge_minor }}"><span>{{ $bn ? 'সার্ভিস চার্জ' : 'Service charge' }}</span><span class="tabular-nums">{{ $money($invoice->service_charge_minor) }}</span></div>
+                @endif
+                @if ($invoice->vat_minor > 0)
+                    <div class="flex justify-between gap-3" data-kind="vat" data-amount="{{ $invoice->vat_minor }}" data-inclusive="{{ $vatInclusive ? 1 : 0 }}"><span>{{ $bn ? 'ভ্যাট' : 'VAT' }}{{ $vatInclusive ? ($bn ? ' (অন্তর্ভুক্ত)' : ' (included)') : '' }}</span><span class="tabular-nums">{{ $vatInclusive ? '' : '+' }}{{ $money($invoice->vat_minor) }}</span></div>
+                @endif
+                @if ($invoice->delivery_fee_minor > 0)
+                    <div class="flex justify-between gap-3" data-kind="delivery" data-amount="{{ $invoice->delivery_fee_minor }}"><span>{{ $bn ? 'ডেলিভারি চার্জ' : 'Delivery fee' }}</span><span class="tabular-nums">{{ $money($invoice->delivery_fee_minor) }}</span></div>
+                @endif
+                <div class="flex justify-between gap-3 border-t border-[var(--line)] pt-2 font-bold" data-kind="total" data-amount="{{ $invoice->total_minor }}"><span>{{ $bn ? 'মোট' : 'Total' }}</span><span class="tabular-nums">{{ $money($invoice->total_minor) }}</span></div>
+                @if ($invoice->paid_minor_cache > 0)
+                    <div class="flex justify-between gap-3"><span>{{ $bn ? 'পরিশোধিত' : 'Paid' }}</span><span class="tabular-nums">{{ $money($invoice->paid_minor_cache) }}</span></div>
+                @endif
+                <div class="flex justify-between gap-3" data-kind="balance" data-amount="{{ $invoice->balance_minor_cache }}"><span>{{ $bn ? 'বাকি' : 'Balance due' }}</span><span class="tabular-nums">{{ $money($invoice->balance_minor_cache) }}</span></div>
             </div>
         @endif
     </section>

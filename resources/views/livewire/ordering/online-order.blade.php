@@ -9,8 +9,8 @@
             <p class="mt-1 text-sm opacity-70">{{ $bn ? 'অনলাইন অর্ডার — পিকআপ বা ডেলিভারি' : 'Online ordering — pickup or delivery' }}</p>
         </div>
         <div class="flex overflow-hidden rounded-full border border-[var(--line)] text-sm">
-            <button type="button" wire:click="setLocale('bn')" class="px-3 py-1.5 {{ $bn ? 'bg-[var(--accent)] text-white' : 'bg-white' }}">বাংলা</button>
-            <button type="button" wire:click="setLocale('en')" class="px-3 py-1.5 {{ ! $bn ? 'bg-[var(--accent)] text-white' : 'bg-white' }}">EN</button>
+            <button type="button" wire:click="setLocale('bn')" class="min-h-[44px] px-3 py-1.5 {{ $bn ? 'bg-[var(--accent)] text-white' : 'bg-white' }}">বাংলা</button>
+            <button type="button" wire:click="setLocale('en')" class="min-h-[44px] px-3 py-1.5 {{ ! $bn ? 'bg-[var(--accent)] text-white' : 'bg-white' }}">EN</button>
         </div>
     </header>
 
