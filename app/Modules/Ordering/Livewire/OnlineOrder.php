@@ -2,17 +2,17 @@
 
 namespace App\Modules\Ordering\Livewire;
 
-use App\Modules\Billing\Actions\BillingActions;
 use App\Modules\Customers\LoyaltyService;
 use App\Modules\Customers\Models\Customer;
 use App\Modules\Floor\Models\Branch;
 use App\Modules\Menu\Services\MenuService;
-use App\Modules\Ordering\Actions\PlaceOrder;
+use App\Modules\Ordering\Actions\OnlineCheckout;
 use App\Modules\Ordering\Models\DeliveryZone;
 use App\Modules\Platform\Models\Tenant;
 use App\Modules\Tenancy\TenantContext;
 use App\Support\BdPhone;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 use Livewire\Attributes\Layout;
@@ -116,6 +116,34 @@ class OnlineOrder extends Component
         app(TenantContext::class)->set($this->tenant());
         $this->branchId = Branch::findOrFail($branchId)->id;
         $this->zoneId = null;
+        $this->pruneUnavailableLines();
+    }
+
+    /**
+     * Drop cart lines the current branch cannot price (product
+     * deactivated, not sold here, modifier gone) instead of
+     * failing the whole page; the customer is told what changed.
+     */
+    private function pruneUnavailableLines(): void
+    {
+        $branch = $this->branch();
+        $kept = [];
+        $dropped = 0;
+        foreach ($this->cart as $line) {
+            try {
+                app(MenuService::class)->priceLine($branch, (int) $line['product_id'], (int) $line['qty'], $line['modifiers']);
+                $kept[] = $line;
+            } catch (ValidationException) {
+                $dropped++;
+            }
+        }
+        if ($dropped > 0) {
+            $this->cart = $kept;
+            $this->persistCart();
+            $this->notice = $this->locale === 'en'
+                ? 'Some items are no longer available at this branch and were removed from your cart.'
+                : 'কিছু আইটেম এই ব্রাঞ্চে আর পাওয়া যাচ্ছে না, কার্ট থেকে সরিয়ে দেওয়া হয়েছে।';
+        }
     }
 
     public function selectProduct(int $productId): void
@@ -131,11 +159,11 @@ class OnlineOrder extends Component
             return;
         }
         // Validate pricing server-side before accepting the line.
-        app(MenuService::class)->priceLine($this->branch(), $this->selectedProductId, max(1, $this->selectedQty), $this->selectedModifiers);
+        app(MenuService::class)->priceLine($this->branch(), $this->selectedProductId, min(100, max(1, $this->selectedQty)), $this->selectedModifiers);
 
         $this->cart[] = [
             'product_id' => $this->selectedProductId,
-            'qty' => max(1, $this->selectedQty),
+            'qty' => min(100, max(1, $this->selectedQty)),
             'modifiers' => array_values(array_map('intval', $this->selectedModifiers)),
             'note' => '',
         ];
@@ -190,43 +218,46 @@ class OnlineOrder extends Component
             $this->submissionUuid = (string) Str::uuid();
         }
 
+        // Public endpoint abuse guard: bound submissions per
+        // phone + IP. Duplicate submissions of the same logical
+        // order stay safe through the submission UUID.
+        $limiterKey = 'online-order:'.$this->tenantId.':'.$phone.':'.request()->ip();
+        if (RateLimiter::tooManyAttempts($limiterKey, 10)) {
+            $this->notice = $this->locale === 'en'
+                ? 'Too many order attempts. Please wait a minute.'
+                : 'অনেকবার অর্ডারের চেষ্টা হয়েছে। এক মিনিট অপেক্ষা করুন।';
+
+            return;
+        }
+        RateLimiter::hit($limiterKey, 60);
+
+        // Request the full balance; billing spends only the blocks
+        // this bill can absorb and preserves the rest.
+        $points = 0;
+        if ($this->redeemPoints && $customer !== null) {
+            $points = app(LoyaltyService::class)->balance($customer);
+        }
+
         try {
-            $order = app(PlaceOrder::class)->execute(
+            // Order, kitchen tickets, invoice and loyalty
+            // redemption commit or roll back together.
+            $order = app(OnlineCheckout::class)->execute(
                 $branch,
                 array_values($this->cart),
                 $this->submissionUuid,
-                null,
-                null,
-                'online',
                 $this->fulfilment === 'delivery' ? 'delivery' : 'takeaway',
                 $name,
                 $phone,
-                true,
                 $customer,
                 $zone,
                 $address,
+                $this->notes,
+                $points,
             );
         } catch (ValidationException $e) {
             $this->notice = collect($e->errors())->flatten()->first() ?? '';
 
             return;
-        }
-
-        // Invoice is issued at placement; payment is collected at
-        // pickup/delivery by staff (cash on delivery/pickup).
-        if ($order->invoices()->doesntExist()) {
-            $points = 0;
-            if ($this->redeemPoints && $customer !== null) {
-                $loyalty = app(LoyaltyService::class);
-                $points = intdiv($loyalty->balance($customer), $loyalty->redeemPoints()) * $loyalty->redeemPoints();
-            }
-            try {
-                app(BillingActions::class)->issueForOrder($order, null, null, $name, $points);
-            } catch (ValidationException $e) {
-                $this->notice = collect($e->errors())->flatten()->first() ?? '';
-
-                return;
-            }
         }
 
         $this->cart = [];
@@ -246,10 +277,23 @@ class OnlineOrder extends Component
         $priced = [];
         $subtotal = 0;
         foreach ($this->cart as $i => $line) {
-            $p = app(MenuService::class)->priceLine($branch, $line['product_id'], $line['qty'], $line['modifiers']);
+            try {
+                $p = app(MenuService::class)->priceLine($branch, $line['product_id'], $line['qty'], $line['modifiers']);
+            } catch (ValidationException) {
+                // Stale line (deactivated or branch-mismatched):
+                // prune it instead of failing the page.
+                unset($this->cart[$i]);
+                $this->notice = $this->locale === 'en'
+                    ? 'Some items are no longer available and were removed from your cart.'
+                    : 'কিছু আইটেম আর পাওয়া যাচ্ছে না, কার্ট থেকে সরিয়ে দেওয়া হয়েছে।';
+
+                continue;
+            }
             $priced[$i] = $p;
             $subtotal += $p['line_total_minor'];
         }
+        $this->cart = array_values($this->cart);
+        $priced = array_values($priced);
 
         $zones = DeliveryZone::query()->where('branch_id', $branch->id)->where('is_active', true)
             ->orderBy('sort_order')->orderBy('id')->get();

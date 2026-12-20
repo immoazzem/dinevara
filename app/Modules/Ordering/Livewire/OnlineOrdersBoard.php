@@ -18,7 +18,7 @@ use Livewire\Component;
  * orders picked up / delivered. Kitchen progress flows through
  * the KDS as usual.
  */
-#[Layout('layouts.staff')]
+#[Layout('layouts.staff-wide')]
 class OnlineOrdersBoard extends Component
 {
     public string $notice = '';
@@ -37,6 +37,11 @@ class OnlineOrdersBoard extends Component
     public function collectCash(int $orderId): void
     {
         $branch = $this->authorizeBoard();
+        // Taking money needs the billing.charge ability, not just
+        // floor access (Phase 2C corrective pass).
+        if (! RolePermissions::allows(app(TenantContext::class)->membership(), 'billing.charge')) {
+            abort(403);
+        }
         $order = Order::query()->where('branch_id', $branch->id)->where('channel', 'online')->findOrFail($orderId);
         $invoice = $order->invoices()->where('status', 'issued')->first();
         if ($invoice === null || $invoice->balance_minor_cache < 1) {
@@ -62,7 +67,33 @@ class OnlineOrdersBoard extends Component
         $branch = $this->authorizeBoard();
         $order = Order::query()->where('branch_id', $branch->id)->where('channel', 'online')->findOrFail($orderId);
 
-        // Handover completes the order; kitchen items are served via KDS.
+        if ($order->order_status === 'completed') {
+            $this->notice = 'Order #'.$order->id.' is already completed.';
+
+            return;
+        }
+        if ($order->order_status === 'cancelled') {
+            $this->notice = 'Order #'.$order->id.' was cancelled and cannot be completed.';
+
+            return;
+        }
+
+        // Handover requires the kitchen to have finished every
+        // live item and the bill to be settled (cash on
+        // delivery/pickup is collected first).
+        $unserved = $order->items()->whereNull('voided_at')->where('fulfilment_status', '!=', 'served')->count();
+        if ($unserved > 0) {
+            $this->notice = 'Order #'.$order->id.' still has items in the kitchen.';
+
+            return;
+        }
+        $invoice = $order->invoices()->where('status', '!=', 'voided')->first();
+        if ($invoice === null || $invoice->balance_minor_cache > 0) {
+            $this->notice = 'Collect payment for order #'.$order->id.' before completing it.';
+
+            return;
+        }
+
         $order->forceFill([
             'order_status' => 'completed',
             'fulfilment_status' => 'completed',
