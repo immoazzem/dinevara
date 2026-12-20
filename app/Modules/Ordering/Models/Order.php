@@ -2,6 +2,7 @@
 
 namespace App\Modules\Ordering\Models;
 
+use App\Modules\Customers\Models\Customer;
 use App\Modules\Floor\Models\Branch;
 use App\Modules\Floor\Models\TableSession;
 use App\Modules\Identity\Models\TenantMembership;
@@ -24,7 +25,7 @@ class Order extends Model
     use BelongsToTenant;
 
     protected $fillable = [
-        'tenant_id', 'branch_id', 'table_session_id', 'channel', 'type', 'business_date',
+        'tenant_id', 'branch_id', 'table_session_id', 'customer_id', 'channel', 'type', 'business_date',
         'order_status', 'fulfilment_status', 'payment_status_cache', 'idempotency_key',
         'placed_by_membership_id', 'guest_name', 'guest_phone', 'notes', 'placed_at',
     ];
@@ -38,6 +39,12 @@ class Order extends Model
     public function branch(): BelongsTo
     {
         return $this->belongsTo(Branch::class);
+    }
+
+    /** @return BelongsTo<Customer, $this> */
+    public function customer(): BelongsTo
+    {
+        return $this->belongsTo(Customer::class);
     }
 
     /** @return BelongsTo<TableSession, $this> */
