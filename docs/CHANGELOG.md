@@ -1,5 +1,37 @@
 # Changelog
 
+## 2026-12-20 — Phase 2C (customer experience + management)
+
+- P2C-01 Customer accounts: tenant-scoped customers with
+  phone-first OTP authentication (hashed, expiring, single-use
+  codes; BD phone normalization), optional password login, saved
+  addresses with a single default, order history and reorder.
+  QR and online orders link to the signed-in customer.
+- P2C-02 Online ordering: pickup and delivery with per-branch
+  delivery zones (fee + minimum order enforced server-side),
+  guest checkout, client-bound submission UUID idempotency,
+  token-based order tracking, staff online-orders board with
+  cash collection. Delivery fee is a pass-through added after
+  VAT/service charge.
+- P2C-03 Reservations and waitlist: smallest-fit table
+  assignment over a 90-minute window, token-based guest
+  management, waitlist with notify/seat flow, seating opens a
+  linked table session.
+- P2C-04 Loyalty and reviews: 1 point per ৳100 on fully paid
+  invoices (once per invoice), 100 points = ৳50 redemption in
+  whole blocks at billing (online + POS), voided invoices refund
+  redeemed points; verified reviews (own completed orders only,
+  one per order) with Filament moderation and a public reviews
+  section.
+- P2C-05 Reports: management dashboard, financial report by
+  business date, item/category sales, peak-hour analytics,
+  payments by method, CSV exports — restricted to reports roles.
+- Fixes found by full-suite verification: percentage discounts
+  now combine with loyalty discounts instead of being shadowed;
+  the SQLite table rebuild when adding `table_sessions.
+  reservation_id` dropped the partial predicate from the
+  one-active-session index — the migration now recreates it.
+
 ## 2026-12-20 — Phase 2B third corrective pass
 
 - QR idempotency: the submission UUID is bound to the logical

@@ -1,6 +1,6 @@
 # Current State
 
-Updated: 2026-12-20 (Phase 2A officially accepted; Phase 2B implemented and conditionally accepted — both corrective passes complete and locally verified: QR session binding incl. scan-time binding and no silent inheritance, submission-UUID idempotency, merge invoice guard, Livewire authorization, PostgreSQL concurrency tests, real-Reverb 11/11, Playwright E2E green; PRs #26–#29 merged, PR #30 + corrective PR #31 open and unmerged; GitHub Actions billing-blocked so verification is local until CI can run; Phase 2C/hosting/deployment blocked)
+Updated: 2026-12-20 (Phase 2B officially accepted after three corrective rounds; Phase 2C approved and implemented: P2C-01 customer accounts with phone-first OTP auth, P2C-02 online pickup/delivery ordering with zones/fees/minimums and token tracking, P2C-03 reservations + waitlist with seat-to-session integration, P2C-04 loyalty earn/redeem with void refunds and verified reviews with moderation, P2C-05 management reports with CSV exports, P2C-06 v1 audit; stacked PRs on the corrected Phase 2B code; PRs #30/#31 and the 2C stack stay unmerged until required CI checks pass — GitHub Actions billing-blocked (included minutes exhausted, reset 2027-01-01), so verification is local: PostgreSQL + SQLite suites, real-Reverb 11/11, Playwright E2E with inspected screenshots; merge order #31 → #30 → 2C stack; Phase 3/hosting/deployment blocked pending MH approval)
 
 ## Versions (verified)
 
