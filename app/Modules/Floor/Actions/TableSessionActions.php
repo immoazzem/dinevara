@@ -2,6 +2,7 @@
 
 namespace App\Modules\Floor\Actions;
 
+use App\Modules\Billing\Models\Invoice;
 use App\Modules\Floor\Models\DiningTable;
 use App\Modules\Floor\Models\TableSession;
 use App\Modules\Identity\Models\TenantMembership;
@@ -87,6 +88,20 @@ class TableSessionActions
             }
             if ($src->branch_id !== $dst->branch_id) {
                 throw ValidationException::withMessages(['session' => 'Sessions must be in the same branch to merge.']);
+            }
+
+            // Financial integrity: an issued invoice stays attached
+            // to its session, so merging would strand its balance
+            // on a closed session. Reject merges involving issued
+            // (non-voided) invoices — unpaid, partially paid or
+            // paid — until invoice transfer is supported. No
+            // outstanding balance can be bypassed through a merge.
+            $hasIssuedInvoice = Invoice::query()
+                ->whereIn('table_session_id', [$src->id, $dst->id])
+                ->where('status', '!=', 'voided')
+                ->exists();
+            if ($hasIssuedInvoice) {
+                throw ValidationException::withMessages(['session' => 'Sessions with issued invoices cannot be merged. Settle or void the invoices first.']);
             }
 
             $orderIds = $src->orders()->pluck('id');
