@@ -4,6 +4,7 @@ namespace App\Modules\Pos\Livewire;
 
 use App\Modules\Billing\Actions\BillingActions;
 use App\Modules\Billing\Models\Invoice;
+use App\Modules\Customers\Models\Customer;
 use App\Modules\Floor\Actions\TableSessionActions;
 use App\Modules\Floor\Models\DiningTable;
 use App\Modules\Floor\Models\TableSession;
@@ -14,6 +15,7 @@ use App\Modules\Ordering\Actions\PlaceOrder;
 use App\Modules\Ordering\Models\Order;
 use App\Modules\Ordering\Models\OrderItem;
 use App\Modules\Tenancy\TenantContext;
+use App\Support\BdPhone;
 use App\Support\Money;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
@@ -59,6 +61,9 @@ class PosScreen extends Component
     public string $discountPercent = '';
 
     public string $loyaltyPoints = '';
+
+    /** Optional customer mobile for loyalty earn/redeem at the counter. */
+    public string $customerPhone = '';
 
     public int $splitCount = 2;
 
@@ -227,6 +232,17 @@ class PosScreen extends Component
 
     // ---- Ordering ----
 
+    /** Resolve the optional loyalty customer by mobile number. */
+    private function loyaltyCustomer(): ?Customer
+    {
+        $phone = BdPhone::normalize($this->customerPhone);
+        if ($phone === null) {
+            return null;
+        }
+
+        return Customer::query()->where('phone', $phone)->first();
+    }
+
     public function placeOrder(): void
     {
         $branch = app(TenantContext::class)->branch();
@@ -234,12 +250,25 @@ class PosScreen extends Component
             ? TableSession::query()->find($this->sessionId)
             : null;
 
+        // Attach the counter customer (when staff entered their
+        // mobile) so loyalty earn/redeem works for counter sales.
+        $customer = $this->loyaltyCustomer();
+        if (trim($this->customerPhone) !== '' && $customer === null) {
+            $this->message = 'No customer account found for that mobile number; order placed without loyalty.';
+        }
+
         $order = app(PlaceOrder::class)->execute(
             $branch,
             array_values($this->cart),
             $this->idempotencyKey,
             $session,
             app(TenantContext::class)->membership(),
+            'pos',
+            $this->mode === 'takeaway' ? 'takeaway' : 'dine_in',
+            $customer?->name,
+            $customer?->phone,
+            true,
+            $customer,
         );
 
         $this->lastOrderId = $order->id;
@@ -273,7 +302,7 @@ class PosScreen extends Component
             } else {
                 $session = TableSession::query()->findOrFail($this->sessionId);
                 $this->ensureBillRequested($session);
-                $invoice = app(BillingActions::class)->issueForSession($session->fresh(), $discountBp, null, null, $loyaltyPoints);
+                $invoice = app(BillingActions::class)->issueForSession($session->fresh(), $discountBp, null, null, $loyaltyPoints, $this->loyaltyCustomer());
             }
         } catch (ValidationException $e) {
             $this->message = collect($e->errors())->flatten()->first() ?? 'Billing failed.';
@@ -287,6 +316,11 @@ class PosScreen extends Component
 
     public function splitEvenly(): void
     {
+        if (max(0, (int) $this->loyaltyPoints) > 0) {
+            $this->message = 'Loyalty redemption applies to a single bill. Clear the points or issue one invoice instead of splitting.';
+
+            return;
+        }
         $session = TableSession::query()->findOrFail($this->sessionId);
         $this->ensureBillRequested($session);
         $invoices = app(BillingActions::class)->splitEvenly($session->fresh(), max(2, $this->splitCount), $this->discountBp());
@@ -307,6 +341,11 @@ class PosScreen extends Component
 
     public function splitByItems(): void
     {
+        if (max(0, (int) $this->loyaltyPoints) > 0) {
+            $this->message = 'Loyalty redemption applies to a single bill. Clear the points or issue one invoice instead of splitting.';
+
+            return;
+        }
         $session = TableSession::query()->findOrFail($this->sessionId);
         $groups = [1 => [], 2 => []];
         foreach ($this->billableItems($session) as $item) {
