@@ -18,6 +18,7 @@ use App\Modules\Ordering\Livewire\OnlineOrdersBoard;
 use App\Modules\Ordering\Livewire\OnlineTracking;
 use App\Modules\Ordering\Livewire\QrMenu;
 use App\Modules\Ordering\Livewire\QrTracking;
+use App\Modules\Platform\Livewire\ReportsDashboard;
 use App\Modules\Pos\Livewire\PosScreen;
 use App\Modules\Tenancy\Livewire\TenantSwitcher;
 use App\Modules\Tenancy\TenantContext;
@@ -141,6 +142,8 @@ Route::middleware(['auth', 'tenant.resolve', 'tenant.member'])->group(function (
     Route::get('/staff/reservations', ReservationsBoard::class)
         ->middleware('can:order.place')
         ->name('staff.reservations');
+    Route::get('/staff/reports', ReportsDashboard::class)
+        ->name('staff.reports');
     Route::get('/print/receipt/{invoice}', function (Invoice $invoice, TenantContext $context) {
         abort_unless($invoice->tenant_id === $context->get()?->id, 404);
 
