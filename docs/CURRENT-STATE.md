@@ -1,6 +1,20 @@
 # Current State
 
-Updated: 2026-12-20 (Phase 2B officially accepted; Phase 2C implemented and conditionally accepted after independent ChatGPT review; the ten-item corrective pass is complete and locally verified — atomic checkout, loyalty integrity, reservation/OTP concurrency, authorization policies, lifecycle guards, reporting reconciliation, tracking transparency, responsive UI with visual-regression assertions; revised audit `docs/PHASE-2C-AUDIT.md` §7 and `docs/V1-ACCEPTANCE-MATRIX.md` submitted for final review; PRs #30/#31, the 2C stack #32–#37 and the corrective PR stay unmerged until required CI checks pass — GitHub Actions billing-blocked (included minutes exhausted, reset 2027-01-01), so verification is local: PostgreSQL + SQLite suites, real-Reverb 11/11, Playwright E2E with inspected screenshots; merge order #31 → #30 → #32 → … → #37 → corrective; Phase 3/hosting/deployment blocked pending MH approval)
+Updated: 2026-12-20 (**Dinevara v1 technical implementation
+officially accepted by MH on 2026-12-20** following independent
+ChatGPT review of PR #38 at commit `79e498d8`; all four Phase 2C
+corrective rounds accepted; v1 functionality frozen — no
+additional development or unrelated refactoring; PRs #30/#31 and
+the 2C stack #32–#38 stay unmerged until required CI checks pass
+— GitHub Actions billing-blocked (included minutes exhausted,
+reset 2027-01-01), so verification is local: PostgreSQL + SQLite
+suites, real-Reverb 11/11, Playwright E2E with inspected
+screenshots; merge order #31 → #30 → #32 → #33 → #34 → #35 →
+#36 → #37 → #38; public release approval remains separate —
+Phase 3, hosting purchases, billing changes and public
+deployment blocked pending MH's explicit approval;
+release-readiness checklist in `docs/V1-RELEASE-READINESS.md`,
+proposed Phase 3 plan in `docs/PHASE-3-PLAN.md`)
 
 ## Versions (verified)
 
@@ -124,12 +138,17 @@ Updated: 2026-12-20 (Phase 2B officially accepted; Phase 2C implemented and cond
 
 ## Next task
 
-Final acceptance review of the consolidated v1 audit
-(`docs/PHASE-2C-AUDIT.md` §7 including §7.15). When GitHub Actions minutes reset (2027-01-01) or MH
-raises the budget / provides a runner, CI runs on the open stack
-and PRs merge only on green checks, in order #31 → #30 → #32 →
-… → #37 → #38. Phase 3, hosting purchases and production
-deployment stay blocked until MH explicitly approves.
+v1 technical acceptance is recorded; v1 functionality is
+frozen. MH reviews `docs/V1-RELEASE-READINESS.md` (v1
+release-readiness checklist) and `docs/PHASE-3-PLAN.md`
+(proposed Phase 3 implementation plan). When GitHub Actions
+minutes reset (2027-01-01) or MH raises the budget / provides
+a runner, CI runs on the open stack and PRs merge only on
+green checks, in order #31 → #30 → #32 → #33 → #34 → #35 →
+#36 → #37 → #38. Phase 3, hosting purchases, billing changes
+and public deployment stay blocked until MH explicitly
+approves; public release approval is separate from technical
+acceptance.
 
 ## Known limitations
 

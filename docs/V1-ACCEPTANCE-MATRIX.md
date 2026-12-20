@@ -1,7 +1,15 @@
 # Dinevara v1 Acceptance Matrix — Phase 0 through Phase 2C
 
-Consolidated acceptance state after the Phase 2C corrective pass
-(2026-12-20). Verification is split into three honest buckets:
+**Dinevara v1 technical implementation officially accepted by
+MH on 2026-12-20** following independent ChatGPT review of
+PR #38 at commit `79e498d8`. All four Phase 2C corrective
+rounds are accepted. v1 functionality is frozen: no
+additional development or unrelated refactoring. Public
+release approval remains separate and pending.
+
+Consolidated acceptance state after the Phase 2C corrective
+rounds 1–4 (2026-12-20). Verification is split into three
+honest buckets:
 
 - **CI-verified** — proven by GitHub Actions runs on `main` or
   merged PRs.
@@ -73,7 +81,7 @@ written in `docs/SPECIFICATION.md`.
 | Additional, no specification task ID: product-editor improvements (dietary tags, allergens, verification) — PR #26 | CI-verified (merged `57e0b6c`) | `docs/PHASE-2B-AUDIT.md` §1 |
 | Phase 2B corrective rounds 1–3 — PR #31 | Locally verified, CI pending | Corrective additions only (not part of the CI-verified merges above): scan-time session binding, client-bound submission UUID, merge rejection for issued invoices, Livewire authorization, realtime badge. PG 180/808, SQLite 174/788 (6 skipped at round 3; the current suite skips 8 PostgreSQL-only cases), Reverb 11/11, E2E green; `docs/PHASE-2B-AUDIT.md` §7 |
 
-## Phase 2C — Customer experience + management (conditionally accepted 2026-12-20; corrective rounds 1–3 in PR #38)
+## Phase 2C — Customer experience + management (technically accepted 2026-12-20; corrective rounds 1–4 in PR #38)
 
 | Task | State | Evidence |
 |---|---|---|
@@ -82,7 +90,7 @@ written in `docs/SPECIFICATION.md`.
 | P2C-03 Reservations + waitlist (seat→linked session) — PR #34 | Locally verified, CI pending | `ReservationTest`; corrective: transactional table locking with PG forked concurrency test, locked state transitions |
 | P2C-04 Loyalty + verified reviews — PR #35 | Locally verified, CI pending | `LoyaltyReviewTest`; corrective: redemption capped to absorbable blocks, explicit shared-table redeemer, refund/void reversal, zero-total settlement, paid+completed review eligibility |
 | P2C-05 Management reports + CSV — PR #36 | Locally verified, CI pending | `ReportsTest`; corrective: invoice-line reconciliation net of refunds, voided/cancelled exclusion, branch-local peak hours, refunded/net columns, CSV formula sanitization |
-| P2C-06 v1 audit + release preparation — PR #37 + corrective PR #38 | Locally verified, CI pending | `docs/PHASE-2C-AUDIT.md` §7 (consolidated, incl. §7.13–§7.14), this matrix, `docs/evidence/phase-2c/` |
+| P2C-06 v1 audit + release preparation — PR #37 + corrective PR #38 | Locally verified, CI pending | `docs/PHASE-2C-AUDIT.md` §7 (consolidated, incl. §7.13–§7.15), this matrix, `docs/evidence/phase-2c/` |
 
 ## Cross-cutting invariants
 
@@ -103,7 +111,9 @@ written in `docs/SPECIFICATION.md`.
   self-hosted runner). Local runs mirror the CI gates (Pint,
   Larastan, Pest on PostgreSQL + SQLite, Reverb, Playwright)
   but are not CI. All listed PRs stay unmerged until required
-  CI checks pass.
+  CI checks pass, then merge in dependency order
+  (#31 → #30 → #32 → #33 → #34 → #35 → #36 → #37 → #38).
+  Technical acceptance does not waive the CI gate.
 - **Physical thermal printing** — print views verified as
   rendered 80mm HTML, not on hardware.
 - **Production SMS / OTP delivery** — pending: no SMS provider

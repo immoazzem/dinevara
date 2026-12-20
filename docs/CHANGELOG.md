@@ -1,5 +1,24 @@
 # Changelog
 
+## 2026-12-20 — Dinevara v1 technical implementation accepted
+
+- MH officially accepted Phase 2C and the v1 technical
+  implementation on 2026-12-20 following independent ChatGPT
+  review of PR #38 at commit `79e498d8`. All four corrective
+  rounds are accepted.
+- v1 functionality is frozen: no additional development or
+  unrelated refactoring. Outstanding PRs (#30, #31, #32–#38)
+  stay unmerged until required CI checks pass, then merge in
+  dependency order #31 → #30 → #32 → #33 → #34 → #35 → #36 →
+  #37 → #38. All verification evidence and documentation are
+  preserved.
+- Public release approval remains separate: no hosting
+  purchase, billing change, public deployment or paid service
+  without MH's explicit approval.
+- Prepared for MH's review: `docs/V1-RELEASE-READINESS.md`
+  (release-readiness checklist) and `docs/PHASE-3-PLAN.md`
+  (proposed Phase 3 implementation plan, not started).
+
 ## 2026-12-20 — Phase 2C financial-control corrective pass (review round 4)
 
 - Cash register authorization (spec section 10): new
