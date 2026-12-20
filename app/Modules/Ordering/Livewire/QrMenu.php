@@ -2,6 +2,7 @@
 
 namespace App\Modules\Ordering\Livewire;
 
+use App\Modules\Customers\Models\Customer;
 use App\Modules\Floor\Actions\TableSessionActions;
 use App\Modules\Floor\Models\Branch;
 use App\Modules\Floor\Models\DiningTable;
@@ -14,6 +15,7 @@ use App\Modules\Ordering\QrGuestBinding;
 use App\Modules\Platform\Models\Tenant;
 use App\Modules\Tenancy\TenantContext;
 use App\Modules\Tenancy\TenantSettings;
+use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
@@ -253,6 +255,7 @@ class QrMenu extends Component
         $idempotencyKey = $this->submissionUuid;
 
         try {
+            $customer = Auth::guard('customer')->user();
             $order = app(PlaceOrder::class)->execute(
                 $this->branch(),
                 array_values($this->cart),
@@ -261,6 +264,10 @@ class QrMenu extends Component
                 null,
                 'qr',
                 'dine_in',
+                null,
+                null,
+                true,
+                $customer instanceof Customer && $customer->tenant_id === $this->tenantId ? $customer : null,
             );
         } catch (ValidationException $e) {
             $this->notice = collect($e->errors())->flatten()->first() ?? 'Order failed.';
