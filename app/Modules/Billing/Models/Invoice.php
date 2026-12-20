@@ -25,7 +25,7 @@ class Invoice extends Model
     protected $fillable = [
         'tenant_id', 'branch_id', 'table_session_id', 'order_id', 'business_date',
         'invoice_no', 'status', 'subtotal_minor', 'discount_minor', 'service_charge_minor',
-        'vat_minor', 'total_minor', 'paid_minor_cache', 'balance_minor_cache', 'issued_at',
+        'vat_minor', 'delivery_fee_minor', 'total_minor', 'paid_minor_cache', 'balance_minor_cache', 'issued_at',
         'voided_at', 'void_reason', 'tenant_name_snapshot', 'branch_name_snapshot',
         'currency_snapshot', 'vat_rate_snapshot', 'vat_mode_snapshot',
         'service_charge_rate_snapshot', 'customer_label_snapshot', 'receipt_footer_snapshot',
@@ -43,11 +43,13 @@ class Invoice extends Model
     }
 
     /** @return BelongsTo<TableSession, $this> */
+    /** @return BelongsTo<TableSession, $this> */
     public function tableSession(): BelongsTo
     {
         return $this->belongsTo(TableSession::class);
     }
 
+    /** @return BelongsTo<Order, $this> */
     /** @return BelongsTo<Order, $this> */
     public function order(): BelongsTo
     {
