@@ -1,15 +1,15 @@
-Redis evidence — 2026-12-20T15:36:43Z
+Redis evidence — 2026-12-20T16:12:37Z
 PING -> +PONG
 INFO server -> $652
 
 Redis-backed tests (PostgreSQL run):
    PASS  Tests\Feature\RedisFailureTest
-  ✓ redis recovery restores service through the failover store           0.10s  
+  ✓ redis recovery restores service through the failover store           0.14s  
    PASS  Tests\Feature\RedisQueueSurvivalTest
-  ✓ queued work survives a redis outage and processes once after recove… 3.16s  
+  ✓ queued work survives a redis outage and processes once after recove… 3.14s  
 
 Queue worker during E2E: see queue log summary
 14
-  2026-12-20 15:34:04 App\Modules\Ordering\Events\ServiceRequestChanged  5.87ms DONE
-  2026-12-20 15:35:49 App\Modules\Ordering\Events\OrderPlaced ........ RUNNING
-  2026-12-20 15:35:49 App\Modules\Ordering\Events\OrderPlaced .... 6.64ms DONE
+  2026-12-20 16:09:55 App\Modules\Ordering\Events\ServiceRequestChanged  6.80ms DONE
+  2026-12-20 16:11:38 App\Modules\Ordering\Events\OrderPlaced ........ RUNNING
+  2026-12-20 16:11:38 App\Modules\Ordering\Events\OrderPlaced .... 8.06ms DONE
