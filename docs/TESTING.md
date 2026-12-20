@@ -66,3 +66,18 @@ no-double-count cash, allocation sums, transition legality. A claim of
 - Local results while CI is billing-blocked: PostgreSQL 16 full
   suite 172 tests / 765 assertions; realtime 11/11; E2E green with
   inspected screenshots. CI rerun pending.
+
+
+## Second corrective pass (2026-12-20)
+
+- QR idempotency regressions: lost-response retry with the same
+  submission UUID returns the original order; an intentional
+  identical repeat after success creates a second order.
+- Merge financial-integrity regressions: unpaid, partially paid
+  and paid invoices block merges with balances unchanged;
+  voided-invoice merges proceed.
+- Binding regressions: scan-time binding before any order;
+  first-post-scan-session binding; ended-then-reopened sessions
+  require a rescan.
+- Full local re-verification (PostgreSQL, Redis, Reverb,
+  Playwright) with sanitized evidence in `docs/evidence/phase-2b/`.

@@ -48,3 +48,20 @@ Livewire identifiers for tenant/table/order are locked and
 re-derived server-side; KDS and floor-plan actions enforce
 role abilities (`kitchen.operate`, `floor.session`) and branch
 scope on every call.
+
+
+## Second corrective pass (2026-12-20)
+
+- Guests bind to the active dining session at QR scan time,
+  before their first order. A browser scanned while no session
+  exists binds to the first session opened after the scan; if a
+  post-scan session has already ended, the binding is revoked
+  and a rescan is required — no silent inheritance of a
+  subsequent session.
+- QR submission uses one stable UUID per logical order: retries
+  and concurrent submits reuse it (the original order is
+  returned), and it rotates after a confirmed success so an
+  intentional identical repeat order is a new order.
+- Session merges are rejected while either session has an issued
+  (non-voided) invoice, so no outstanding balance can be
+  bypassed or stranded by a merge.
