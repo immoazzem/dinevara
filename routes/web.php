@@ -143,6 +143,7 @@ Route::middleware(['auth', 'tenant.resolve', 'tenant.member'])->group(function (
         ->middleware('can:order.place')
         ->name('staff.reservations');
     Route::get('/staff/reports', ReportsDashboard::class)
+        ->middleware('can:reports.view')
         ->name('staff.reports');
     Route::get('/print/receipt/{invoice}', function (Invoice $invoice, TenantContext $context) {
         abort_unless($invoice->tenant_id === $context->get()?->id, 404);
