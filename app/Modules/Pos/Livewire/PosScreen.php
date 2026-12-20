@@ -58,6 +58,8 @@ class PosScreen extends Component
     // Billing inputs (decimal strings, parsed to integers server-side).
     public string $discountPercent = '';
 
+    public string $loyaltyPoints = '';
+
     public int $splitCount = 2;
 
     /** @var array<int, int> order item id => guest number (1 or 2) */
@@ -263,14 +265,22 @@ class PosScreen extends Component
     public function bill(): void
     {
         $discountBp = $this->discountBp();
-        if ($this->mode === 'takeaway') {
-            $order = Order::query()->findOrFail($this->lastOrderId);
-            $invoice = app(BillingActions::class)->issueForOrder($order, $discountBp);
-        } else {
-            $session = TableSession::query()->findOrFail($this->sessionId);
-            $this->ensureBillRequested($session);
-            $invoice = app(BillingActions::class)->issueForSession($session->fresh(), $discountBp);
+        $loyaltyPoints = max(0, (int) $this->loyaltyPoints);
+        try {
+            if ($this->mode === 'takeaway') {
+                $order = Order::query()->findOrFail($this->lastOrderId);
+                $invoice = app(BillingActions::class)->issueForOrder($order, $discountBp, null, null, $loyaltyPoints);
+            } else {
+                $session = TableSession::query()->findOrFail($this->sessionId);
+                $this->ensureBillRequested($session);
+                $invoice = app(BillingActions::class)->issueForSession($session->fresh(), $discountBp, null, null, $loyaltyPoints);
+            }
+        } catch (ValidationException $e) {
+            $this->message = collect($e->errors())->flatten()->first() ?? 'Billing failed.';
+
+            return;
         }
+        $this->loyaltyPoints = '';
         $this->selectInvoice($invoice->id);
         $this->message = 'Invoice #'.$invoice->invoice_no.' issued: '.$this->money($invoice->total_minor);
     }
