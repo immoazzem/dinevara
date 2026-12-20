@@ -4,6 +4,7 @@ namespace App\Modules\Customers\Filament\Resources;
 
 use App\Modules\Customers\Filament\Resources\ReviewResource\Pages;
 use App\Modules\Customers\Models\Review;
+use App\Modules\Tenancy\TenantContext;
 use Filament\Forms\Components\Textarea;
 use Filament\Forms\Components\TextInput;
 use Filament\Forms\Components\Toggle;
@@ -12,6 +13,7 @@ use Filament\Schemas\Schema;
 use Filament\Tables\Columns\IconColumn;
 use Filament\Tables\Columns\TextColumn;
 use Filament\Tables\Table;
+use Illuminate\Database\Eloquent\Builder;
 
 class ReviewResource extends Resource
 {
@@ -47,5 +49,17 @@ class ReviewResource extends Resource
             'index' => Pages\ListReviews::route('/'),
             'edit' => Pages\EditReview::route('/{record}/edit'),
         ];
+    }
+
+    /** Branch-assigned staff moderate only their branch's reviews. */
+    public static function getEloquentQuery(): Builder
+    {
+        $query = parent::getEloquentQuery();
+        $membership = app(TenantContext::class)->membership();
+        if ($membership !== null && $membership->branch_id !== null) {
+            $query->where('branch_id', $membership->branch_id);
+        }
+
+        return $query;
     }
 }
