@@ -333,11 +333,12 @@ from inactive, no horizontal overflow, all buttons ≥44px.
 
 | Check | Result |
 | --- | --- |
-| PostgreSQL 16 full suite | **232 passed / 1027 assertions, 0 failed** |
-| SQLite full suite | **224 passed / 1004 assertions, 8 skipped** (PostgreSQL-only concurrency tests) |
-| Corrective regression tests | `Phase2cCorrectiveTest` (19 tests incl. 2 forked PG concurrency cases) |
+| PostgreSQL 16 full suite | **247 passed / 1092 assertions, 0 failed** (round-1 run: 232/1027) |
+| SQLite full suite | **239 passed / 1069 assertions, 8 skipped** (PostgreSQL-only concurrency tests; round-1 run: 224/1004) |
+| Corrective regression tests | `Phase2cCorrectiveTest` (19 tests incl. 2 forked PG concurrency cases) + `Phase2cFinalPassTest` (15 round-2 tests) |
+| Redis | PING/INFO healthy; queue-survival and failover-recovery tests pass (`redis.log`) |
 | Real Reverb server | **11/11** |
-| Playwright E2E | **Visual CI validation passed** — 56 screenshots, all inspected; mobile perf within budget (home load 349ms / 167KB, menu 348ms / 160KB) |
+| Playwright E2E | **Visual CI validation passed** — 56 screenshots, all inspected; mobile perf within budget (home load 304ms / 164KB, menu 267ms / 160KB) |
 | Pint / Larastan (level 5) | clean |
 
 A consolidated v1 acceptance matrix covering Phase 0 through
@@ -348,11 +349,15 @@ screenshots are under `docs/evidence/phase-2c/`.
 
 ### 7.11 Evidence summary
 
-- `docs/evidence/phase-2c/pest-postgres.log` — 232 passed /
-  1027 assertions (includes the forked reservation and OTP
-  concurrency tests, which pass only on PostgreSQL).
-- `docs/evidence/phase-2c/pest-sqlite.log` — 224 passed /
-  1004 assertions, 8 skipped (the PostgreSQL-only cases).
+- `docs/evidence/phase-2c/pest-postgres.log` — 247 passed /
+  1092 assertions (includes the forked reservation and OTP
+  concurrency tests, which pass only on PostgreSQL, and the
+  15 round-2 regressions).
+- `docs/evidence/phase-2c/pest-sqlite.log` — 239 passed /
+  1069 assertions, 8 skipped (the PostgreSQL-only cases).
+- `docs/evidence/phase-2c/redis.log` — Redis PING/INFO plus
+  the queue-survival and failover-recovery test results and
+  the E2E queue-worker summary.
 - `docs/evidence/phase-2c/realtime.log` — 11/11 real-Reverb
   checks.
 - `docs/evidence/phase-2c/e2e.log` — Playwright Visual CI
@@ -365,11 +370,10 @@ screenshots are under `docs/evidence/phase-2c/`.
 - `docs/evidence/phase-2c/screenshots/` — 56 screenshots.
   Inspected end outcomes: tracking page shows subtotal ৳560,
   service charge ৳28, VAT (included) ৳28, delivery ৳60, total
-  ৳648; reports dashboard reconciles (gross ৳2,748 =
-  collected ৳2,100 + outstanding ৳648, the outstanding being
-  exactly the E2E online order) with Refunded/Net cards;
-  financial table reconciles (subtotal ৳2,560 + service ৳128
-  + delivery ৳60 = ৳2,748, VAT ৳128 included).
+  ৳648; reports dashboard reconciles (gross ৳3,220.50 =
+  collected ৳2,572.50 + outstanding ৳648, the outstanding
+  being exactly the E2E online order) with Refunded/Net
+  cards; financial table reconciles from invoice components.
 - Two test-expectation corrections were made for the new
   semantics, both documented in the tests: a refund no longer
   reopens an invoice balance (BillingTest), and the delivery
@@ -390,3 +394,69 @@ screenshots are under `docs/evidence/phase-2c/`.
   Phase 3 remains blocked pending MH's explicit approval.
 - Requested decision: independent review of this revised
   Phase 2C audit for final acceptance.
+
+### 7.13 Round-2 focused pass (independent review, 2026-12-20)
+
+The independent review accepted the majority of §7.1–§7.12 and
+the paid-total loyalty earning policy (including VAT, service
+and delivery) as a documented configurable business decision;
+explicit refusal of loyalty redemption on split bills is
+accepted for v1. Four remaining issues were corrected in one
+focused pass on the same corrective branch (PR #38), with
+regressions in `tests/Feature/Phase2cFinalPassTest.php`
+(15 tests):
+
+1. **Split-bill quantities.** Even-split invoice lines repeat
+   the order item with its full quantity on every share (for
+   receipt display) while money is allocated. Item and
+   category reporting now count each order item's physical
+   quantity exactly once (first non-voided line wins) while
+   revenue sums the allocated shares, net of discounts and
+   refund food-shares. Two biryanis split three ways report
+   as 2 sold. Tests cover even splits, item splits,
+   discounted splits, partial refund on one share, full
+   refunds of all shares (revenue nets to zero), and voiding
+   one/all shares (quantity follows non-voided lines; fully
+   voided items disappear).
+2. **Refund business dates.** Dashboard and financial
+   "refunded" figures now group paid refunds by the business
+   date they were paid on — branch timezone plus the
+   configured business-day cutoff (default 04:00) — instead
+   of the calendar date of `paid_at`. A refund paid 02:30
+   local belongs to the previous business date; 04:30 lands
+   on the next. The two attributions are documented in
+   `ReportsService`: sale-date reporting (item/category
+   revenue, peak-hour sales) nets refunds against the
+   original invoice's date/hour; refund-date reporting
+   (dashboard/financial refunded column) groups by payment
+   business date. Over a range covering both, they reconcile
+   exactly; per-date rows differ only by timing. Tests cover
+   02:30 and 04:30 refunds and the reconciliation.
+3. **POS loyalty isolation.** `PosScreen` now clears
+   `customerPhone` and `loyaltyPoints` whenever the
+   transaction changes: selecting a table, switching mode,
+   issuing a bill (the invoice pins its customer), completing
+   a takeaway payment, and closing a table (normal or
+   override). Tests cover table/mode switches, consecutive
+   customers (the next customer cannot redeem with the
+   previous phone or points), and shared-table redemption
+   charging only the entered customer.
+4. **Delivery-zone branch enforcement.** The branch selector
+   is now restricted at every layer: form options list only
+   permitted branches, a server-side validation rule rejects
+   other branches, and the create/edit pages re-assert
+   permission before persisting
+   (`DeliveryZoneResource::permittedBranchIds()` /
+   `assertBranchPermitted()`). Actual Filament tests prove a
+   branch-assigned manager cannot create or move a zone to
+   another branch, a cross-tenant manager gets 404 on the
+   edit page, and review moderation respects branch
+   assignment (own-branch edit works, other-branch record is
+   404, cashier has no `reviews.moderate`).
+
+Final verification numbers for the complete submission are
+recorded in §7.10/§7.11 and `docs/V1-ACCEPTANCE-MATRIX.md`;
+evidence includes PostgreSQL and SQLite logs, Redis queue
+evidence, Reverb checks, Playwright logs with all 56
+screenshots, and Pint/Larastan results. This document, with
+§7.13, is the final consolidated v1 audit for Phase 2C.

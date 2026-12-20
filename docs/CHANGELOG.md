@@ -1,5 +1,25 @@
 # Changelog
 
+## 2026-12-20 — Phase 2C final focused pass (review round 2)
+
+- Split-bill reporting: item/category quantities count each
+  order item's physical quantity exactly once across even-split
+  share invoices while revenue sums the allocated amounts
+  (two biryanis split three ways report as 2 sold). Tests cover
+  even/item splits, discounts, partial/full refunds and voids.
+- Refund business dates: dashboard and financial refunded
+  figures group by branch business date (timezone + 04:00
+  cutoff) instead of calendar date; sale-date vs refund-date
+  attribution documented and reconciled in `ReportsService`.
+- POS loyalty isolation: customer phone and loyalty points
+  clear whenever the transaction changes (table switch, mode
+  switch, bill issued, payment completed, table closed), so
+  consecutive customers cannot inherit each other's state.
+- Delivery zones: branch assignment enforced in form options,
+  server-side validation and create/edit pages; Filament tests
+  cover unauthorized branches, cross-tenant access and review
+  moderation.
+
 ## 2026-12-20 — Phase 2C corrective pass (conditional acceptance)
 
 - Atomic online checkout: order, kitchen tickets, invoice and

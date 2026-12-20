@@ -112,11 +112,16 @@ CI passes. Merge order: #31 → #30 → #32 → … → #37 → corrective.
 From the corrective-pass runs recorded in
 `docs/evidence/phase-2c/`:
 
-- PostgreSQL suite: **232 passed / 1027 assertions, 0 failed**
-- SQLite suite: **224 passed / 1004 assertions, 8 skipped**
+- PostgreSQL suite: **247 passed / 1092 assertions, 0 failed**
+- SQLite suite: **239 passed / 1069 assertions, 8 skipped**
   (PostgreSQL-only concurrency tests)
+- Redis: healthy (PING/INFO); queue-survival and
+  failover-recovery tests pass (`docs/evidence/phase-2c/redis.log`)
 - Reverb realtime checks: **11/11**
 - Playwright E2E Visual CI: **passed**, 56 screenshots
-  inspected; mobile perf within budget (home 349ms/167KB,
-  menu 348ms/160KB)
+  inspected; mobile perf within budget (home 304ms/164KB,
+  menu 267ms/160KB)
 - Pint + Larastan (level 5): clean
+- Round-2 regressions: `Phase2cFinalPassTest` (15 tests) —
+  split quantities, refund business dates, POS isolation,
+  Filament branch enforcement

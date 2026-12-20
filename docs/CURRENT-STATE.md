@@ -84,11 +84,20 @@ Updated: 2026-12-20 (Phase 2B officially accepted; Phase 2C implemented and cond
   `docs/PHASE-2C-AUDIT.md` §7; consolidated matrix:
   `docs/V1-ACCEPTANCE-MATRIX.md`. Locally verified (PostgreSQL +
   SQLite suites, Reverb 11/11, Playwright E2E); CI pending.
+- [x] Phase 2C final focused pass (independent review round 2,
+  2026-12-20): split-bill quantities count once in item/category
+  reporting; refunds group by branch business date (timezone +
+  04:00 cutoff) with sale-date vs refund-date reconciliation;
+  POS clears customer phone/loyalty points on every transaction
+  change; delivery-zone branch assignment enforced in form,
+  validation and pages with Filament create/edit tests. Audit
+  §7.13; regressions in `tests/Feature/Phase2cFinalPassTest.php`.
+  Ships on PR #38 (`phase-2c-corrective`).
 
 ## Next task
 
-Independent review of the revised Phase 2C audit (§7) for final
-acceptance. When GitHub Actions minutes reset (2027-01-01) or MH
+Final acceptance review of the consolidated v1 audit
+(`docs/PHASE-2C-AUDIT.md` §7 including §7.13). When GitHub Actions minutes reset (2027-01-01) or MH
 raises the budget / provides a runner, CI runs on the open stack
 and PRs merge only on green checks, in order #31 → #30 → #32 →
 … → #37 → corrective. Phase 3, hosting purchases and production
