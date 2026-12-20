@@ -61,6 +61,6 @@ captured cms-edit-content
 captured cms-preview
 captured public-home-published
 captured cms-media-uploaded
-PERF mobile home: domContentLoaded=433ms load=434ms bytes=170948 requests=5
-PERF mobile menu: domContentLoaded=371ms load=372ms bytes=157476 requests=4
+PERF mobile home: domContentLoaded=159ms load=278ms bytes=161369 requests=4
+PERF mobile menu: domContentLoaded=192ms load=236ms bytes=157176 requests=3
 Visual CI validation passed.
