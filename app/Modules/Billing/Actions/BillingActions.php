@@ -268,6 +268,9 @@ class BillingActions
 
                 foreach ($allocations as $invoiceId => $allocAmount) {
                     $invoice = Invoice::query()->lockForUpdate()->findOrFail($invoiceId);
+                    if ((int) $invoice->branch_id !== (int) $branch->id) {
+                        throw ValidationException::withMessages(['allocations' => "Invoice #{$invoice->invoice_no} belongs to another branch."]);
+                    }
                     if ($invoice->status === 'voided') {
                         throw ValidationException::withMessages(['allocations' => "Invoice #{$invoice->invoice_no} is voided."]);
                     }
