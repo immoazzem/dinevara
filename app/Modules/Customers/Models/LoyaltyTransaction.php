@@ -13,7 +13,7 @@ class LoyaltyTransaction extends Model
     use BelongsToTenant;
 
     protected $fillable = [
-        'tenant_id', 'customer_id', 'order_id', 'invoice_id',
+        'tenant_id', 'customer_id', 'order_id', 'invoice_id', 'refund_id',
         'points_delta', 'reason',
     ];
 
