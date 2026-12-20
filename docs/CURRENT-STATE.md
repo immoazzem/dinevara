@@ -1,6 +1,6 @@
 # Current State
 
-Updated: 2026-12-18 (Phase 2A officially accepted; Phase 2B implemented and conditionally accepted by MH after independent ChatGPT review — corrective pass in flight: QR session binding, Livewire authorization, duplicate prevention with PostgreSQL concurrency tests, floor-plan merge interface, real-Reverb verification, corrected E2E; PRs #26–#29 merged, PR #30 open; GitHub Actions billing-blocked so corrective verification is local until CI can run; Phase 2C/hosting/deployment blocked)
+Updated: 2026-12-20 (Phase 2A officially accepted; Phase 2B implemented and conditionally accepted — both corrective passes complete and locally verified: QR session binding incl. scan-time binding and no silent inheritance, submission-UUID idempotency, merge invoice guard, Livewire authorization, PostgreSQL concurrency tests, real-Reverb 11/11, Playwright E2E green; PRs #26–#29 merged, PR #30 + corrective PR #31 open and unmerged; GitHub Actions billing-blocked so verification is local until CI can run; Phase 2C/hosting/deployment blocked)
 
 ## Versions (verified)
 

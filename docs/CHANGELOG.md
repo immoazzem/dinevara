@@ -1,5 +1,23 @@
 # Changelog
 
+## 2026-12-20 — Phase 2B second corrective pass
+
+- QR idempotency: stable submission UUID per logical order —
+  preserved across retries/concurrent submits, rotated after a
+  confirmed success, so intentional identical repeat orders work.
+  The cart-fingerprint key is removed.
+- Merge financial integrity: merges involving issued invoices
+  (unpaid, partially paid or paid) are rejected until invoice
+  transfer is supported; voided-invoice merges proceed. No
+  outstanding balance can be bypassed through a merge.
+- QR binding: guests bind to the active session at scan time
+  (before the first order); a browser scanned before any session
+  binds to the first post-scan session and must rescan if one has
+  already ended — no silent inheritance of subsequent sessions.
+- Evidence: sanitized local verification logs and screenshots
+  published under `docs/evidence/phase-2b/`; local totals remain
+  distinguished from GitHub Actions verification (CI pending).
+
 ## 2026-12-18 — Phase 2B corrective pass
 
 - QR guest authorization is now bound to the specific dining session

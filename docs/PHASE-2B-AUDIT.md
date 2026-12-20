@@ -265,3 +265,81 @@ Requested: (a) independent review of this corrective pass;
 corrective PR and PR #30; (c) explicit approval before Phase 2C,
 hosting or deployment. Nothing was purchased and PR #30 remains
 unmerged.
+
+---
+
+## 7. Second corrective pass (2026-12-20) — final consolidated audit
+
+The independent review substantially accepted the first corrective
+pass and raised four remaining issues. This section is the final
+consolidated Phase 2B audit: §1–§5 record the original build,
+§6 the first corrective pass, §7 the remaining corrections.
+Verification labels keep their §6 meaning (locally verified /
+CI-verified / pending); local totals are never presented as
+GitHub Actions results.
+
+### 7.1 QR order idempotency (item 1) — locally verified
+
+The cart-fingerprint key is replaced by a stable submission UUID:
+generated before the guest submits (prepared at page load),
+preserved in the browser session across retries and concurrent
+submissions, and rotated only after a confirmed success. A retry
+or double-submit reuses the UUID and PlaceOrder returns the
+original order; an intentional repeat of the same dish uses the
+rotated UUID and creates a second order. Regression tests through
+the QR interface cover both: a simulated lost-response retry
+(same UUID + same cart → one order) and an intentional identical
+repeat (→ two orders, distinct keys, same session).
+
+### 7.2 Merge financial integrity (item 2) — locally verified
+
+Merges are now rejected when either session has an issued
+(non-voided) invoice — unpaid, partially paid or paid — until
+invoice transfer is supported. The guard runs inside the merge
+transaction under row locks, before any order or ticket moves, so
+no outstanding balance can be bypassed through a merge and no
+invoice can be stranded on a closed session. Tests cover unpaid,
+partially paid and paid invoices (merge rejected, balances and
+attachments unchanged) and a voided invoice (merge proceeds;
+the voided invoice remains as history on the source session).
+
+### 7.3 QR session binding (item 3) — locally verified
+
+Guests bind to the table's active dining session at scan time,
+before their first order, so tracking and realtime authorization
+work immediately. A browser scanned while no session exists binds
+to the first session opened after the scan; if a post-scan
+session has already ended, the binding is revoked and the guest
+must rescan — a previously scanned browser can never silently
+inherit a subsequent session. Tests cover scan-time binding,
+first-post-scan-session binding, and the ended-then-reopened
+inheritance refusal.
+
+### 7.4 Verification evidence (item 4)
+
+Complete local verification was re-run on 2026-12-20:
+PostgreSQL 16 full suite **179 tests / 798 assertions, 0 failed**
+(including the new regression tests and the forked-connection
+concurrency tests), SQLite **173 passed / 780 assertions**
+(6 skipped), Redis up, real-Reverb verification **11/11** and
+the Playwright E2E green (**42 screenshots**, visually
+inspected; Visual CI validation passed). Pint and Larastan
+clean.
+Sanitized logs and screenshots are published in the repository
+under `docs/evidence/phase-2b/` (PR #30) so the evidence is
+accessible through GitHub. **Local totals are local**: GitHub
+Actions verification remains pending the billing resolution;
+PR #30 and PR #31 stay unmerged until required CI checks pass.
+No billing settings were changed and no expenses incurred.
+
+### 7.5 Consolidated status and requested decision
+
+Phase 2B (product editor, QR ordering, floor plan, KDS, realtime,
+E2E/portfolio) is implemented; both corrective passes are
+complete and locally verified. Remaining gates, in order:
+(a) MH resolves the GitHub Actions billing block;
+(b) CI verifies PR #31, then PR #30; merge #31 before #30;
+(c) MH's explicit approval before any Phase 2C work, hosting
+purchase or public deployment. Known limitations from §4 stand
+(demo QR tokens, browser-session guest identity, reservations
+informational, physical printer unverified).
