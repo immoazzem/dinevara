@@ -171,6 +171,8 @@
                 <h3 class="pos-h3">Billing</h3>
                 <label class="pos-label">Discount %</label>
                 <input wire:model="discountPercent" inputmode="decimal" placeholder="0" class="pos-input">
+                <label class="pos-label" style="margin-top:10px;">Loyalty points to redeem (100 = ৳50)</label>
+                <input wire:model="loyaltyPoints" inputmode="numeric" placeholder="0" class="pos-input">
                 <button wire:click="bill" class="pos-btn ghost-blue" style="margin-top:10px;">Issue invoice</button>
 
                 @if ($mode === 'dine_in' && $session)
