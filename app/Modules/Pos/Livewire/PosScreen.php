@@ -111,12 +111,25 @@ class PosScreen extends Component
         }
     }
 
+    /**
+     * Customer-specific loyalty state belongs to one transaction
+     * only. Changing table, mode or finishing a bill clears it so
+     * the next customer can never inherit the previous customer's
+     * phone or points by accident.
+     */
+    private function clearCustomerState(): void
+    {
+        $this->customerPhone = '';
+        $this->loyaltyPoints = '';
+    }
+
     public function setMode(string $mode): void
     {
         $this->mode = $mode === 'takeaway' ? 'takeaway' : 'dine_in';
         $this->cart = [];
         $this->invoiceId = null;
         $this->lastOrderId = null;
+        $this->clearCustomerState();
         if ($this->mode === 'takeaway') {
             $this->tableId = null;
             $this->sessionId = null;
@@ -136,6 +149,7 @@ class PosScreen extends Component
         $this->cart = [];
         $this->invoiceId = null;
         $this->lastOrderId = null;
+        $this->clearCustomerState();
         $this->idempotencyKey = (string) Str::uuid();
         $this->message = '';
     }
@@ -309,7 +323,9 @@ class PosScreen extends Component
 
             return;
         }
-        $this->loyaltyPoints = '';
+        // The invoice now pins its loyalty customer; the entered
+        // phone/points must not leak into the next bill.
+        $this->clearCustomerState();
         $this->selectInvoice($invoice->id);
         $this->message = 'Invoice #'.$invoice->invoice_no.' issued: '.$this->money($invoice->total_minor);
     }
@@ -416,6 +432,7 @@ class PosScreen extends Component
         if ($this->mode === 'takeaway') {
             $this->message = 'Paid.'.$change;
             $this->invoiceId = null;
+            $this->clearCustomerState();
 
             return;
         }
@@ -439,6 +456,7 @@ class PosScreen extends Component
         $this->sessionId = null;
         $this->tableId = null;
         $this->invoiceId = null;
+        $this->clearCustomerState();
     }
 
     public function closeTable(): void
@@ -450,6 +468,7 @@ class PosScreen extends Component
             $this->sessionId = null;
             $this->tableId = null;
             $this->invoiceId = null;
+            $this->clearCustomerState();
         } catch (ValidationException $e) {
             $this->message = collect($e->errors())->flatten()->first() ?? 'Table cannot be closed yet.';
         }
@@ -469,6 +488,7 @@ class PosScreen extends Component
             $this->sessionId = null;
             $this->tableId = null;
             $this->invoiceId = null;
+            $this->clearCustomerState();
         } catch (ValidationException $e) {
             $this->message = collect($e->errors())->flatten()->first() ?? 'Override not allowed.';
         }
