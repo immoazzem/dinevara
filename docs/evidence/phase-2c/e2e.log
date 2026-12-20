@@ -92,6 +92,6 @@ no overflow (online orders board mobile): 390 <= 390
 captured staff-online-orders-mobile
 no overflow (reservations board mobile): 390 <= 390
 captured staff-reservations-mobile
-PERF mobile home: domContentLoaded=255ms load=304ms bytes=163819 requests=4
-PERF mobile menu: domContentLoaded=227ms load=267ms bytes=159626 requests=3
+PERF mobile home: domContentLoaded=273ms load=274ms bytes=170705 requests=5
+PERF mobile menu: domContentLoaded=248ms load=249ms bytes=159926 requests=4
 Visual CI validation passed.
