@@ -167,6 +167,7 @@
 
             <button wire:click="placeOrder" @disabled(empty($cartLines)) class="pos-btn primary" style="margin-top:14px;">Fire to kitchen</button>
 
+            @if ($canCharge)
             <div class="pos-section" data-testid="billing-panel">
                 <h3 class="pos-h3">Billing</h3>
                 <label class="pos-label">Discount %</label>
@@ -199,6 +200,11 @@
                     @endif
                 @endif
             </div>
+            @else
+            <div class="pos-section" data-testid="billing-restricted">
+                <p style="color:#6e6e73; font-size:14px;">Billing and payment are handled by a cashier. Fire the order to the kitchen, then hand the table over for billing.</p>
+            </div>
+            @endif
 
             @if ($invoice)
                 <div class="pos-section" data-testid="payment-panel">
@@ -217,7 +223,7 @@
                         <div style="display:flex; justify-content:space-between;"><span>Balance</span><span>{{ $this->money($invoice->balance_minor_cache) }}</span></div>
                     </div>
 
-                    @if ($invoice->balance_minor_cache > 0)
+                    @if ($invoice->balance_minor_cache > 0 && $canCharge)
                         <div class="pos-paymethods">
                             @foreach (['cash' => 'Cash', 'bkash' => 'bKash', 'nagad' => 'Nagad', 'card' => 'Card'] as $method => $label)
                                 <button wire:click="$set('payMethod', '{{ $method }}')" class="pos-btn {{ $payMethod === $method ? 'active' : '' }}">{{ $label }}</button>
@@ -245,6 +251,7 @@
     </div>
 
     <div class="pos-lower">
+        @if ($canViewBilling)
         <div class="pos-card">
             <h2 class="pos-h2">Open invoices</h2>
             @forelse ($openInvoices as $open)
@@ -266,6 +273,7 @@
                 <p style="color:#6e6e73; font-size:14px; padding:10px 0;">No paid invoices yet today.</p>
             @endforelse
         </div>
+        @endif
 
         @if ($showCash)
             <div data-testid="cash-panel">@livewire('pos.cash-panel')</div>
