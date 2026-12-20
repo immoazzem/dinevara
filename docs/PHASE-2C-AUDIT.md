@@ -333,12 +333,12 @@ from inactive, no horizontal overflow, all buttons ≥44px.
 
 | Check | Result |
 | --- | --- |
-| PostgreSQL 16 full suite | **252 passed / 1119 assertions, 0 failed** (round-1 run: 232/1027; round-2 run: 247/1092) |
-| SQLite full suite | **244 passed / 1096 assertions, 8 skipped** (PostgreSQL-only concurrency tests; round-1 run: 224/1004; round-2 run: 239/1069) |
-| Corrective regression tests | `Phase2cCorrectiveTest` (19 tests incl. 2 forked PG concurrency cases) + `Phase2cFinalPassTest` (15 round-2 tests) + `PosAuthorizationTest` (5 round-3 tests) |
+| PostgreSQL 16 full suite | **260 passed / 1187 assertions, 0 failed** (round-1 run: 232/1027; round-2 run: 247/1092; round-3 run: 252/1119) |
+| SQLite full suite | **252 passed / 1164 assertions, 8 skipped** (PostgreSQL-only concurrency tests; round-1 run: 224/1004; round-2 run: 239/1069; round-3 run: 244/1096) |
+| Corrective regression tests | `Phase2cCorrectiveTest` (19 tests incl. 2 forked PG concurrency cases) + `Phase2cFinalPassTest` (15 round-2 tests) + `PosAuthorizationTest` (5 round-3 tests) + `CashAuthorizationTest` (5 round-4 tests) + `TakeawayInvoiceReopenTest` (3 round-4 tests) |
 | Redis | PING/INFO healthy; queue-survival and failover-recovery tests pass (`redis.log`) |
 | Real Reverb server | **11/11** |
-| Playwright E2E | **Visual CI validation passed** — 56 screenshots, all inspected; mobile perf within budget (home load 274ms / 171KB, menu 249ms / 160KB) |
+| Playwright E2E | **Visual CI validation passed** — 56 screenshots, all inspected; mobile perf within budget (home load 282ms / 164KB, menu 259ms / 160KB) |
 | Pint / Larastan (level 5) | clean |
 
 A consolidated v1 acceptance matrix covering Phase 0 through
@@ -349,13 +349,13 @@ screenshots are under `docs/evidence/phase-2c/`.
 
 ### 7.11 Evidence summary
 
-- `docs/evidence/phase-2c/pest-postgres.log` — 252 passed /
-  1119 assertions (includes the forked reservation and OTP
+- `docs/evidence/phase-2c/pest-postgres.log` — 260 passed /
+  1187 assertions (includes the forked reservation and OTP
   concurrency tests, which pass only on PostgreSQL, the 15
-  round-2 regressions and the 5 round-3 POS authorization
-  regressions).
-- `docs/evidence/phase-2c/pest-sqlite.log` — 244 passed /
-  1096 assertions, 8 skipped (the PostgreSQL-only cases).
+  round-2 regressions, the 5 round-3 POS authorization
+  regressions and the 8 round-4 cash/takeaway regressions).
+- `docs/evidence/phase-2c/pest-sqlite.log` — 252 passed /
+  1164 assertions, 8 skipped (the PostgreSQL-only cases).
 - `docs/evidence/phase-2c/redis.log` — Redis PING/INFO plus
   the queue-survival and failover-recovery test results and
   the E2E queue-worker summary.
@@ -508,5 +508,53 @@ documentation corrections, all completed in one focused pass:
    the actual results and the evidence directory was
    refreshed.
 
-This document, with §7.14, is the final consolidated v1
+### 7.15 Round-4 financial-control corrective pass (independent review of `054baef`)
+
+The review accepted both round-3 blockers as fixed and
+ordered one focused financial-control pass:
+
+1. **Cash register authorization.** New spec-section-10
+   abilities in `RolePermissions`: `cash.open` and
+   `cash.count` (owner, manager, cashier), `cash.close` and
+   `cash.movements` (owner, manager), `cash.zreport`
+   (owner, manager, accountant). `CashActions` enforces the
+   matching ability plus branch ownership on register
+   opening, movements, count recording, close-out and the
+   Z-report (denial throws before any record changes);
+   `CashPanel` re-checks server-side and hides unavailable
+   controls (waiters/kitchen see a restricted notice;
+   cashiers see open/count and their session summary, not
+   movements, close-out or the Z-report). A cashier's
+   close-out count is recorded with `counted_by`/`counted_at`
+   (migration `2026_12_20_000022`) before a manager finalizes
+   the close. `CashAuthorizationTest` (5 tests) proves waiter
+   denial on every operation, cashier open/count with
+   movement/close/Z-report denial, manager movement/close/
+   Z-report success, accountant Z-report-only access, and
+   cross-branch denial — each denied attempt leaving
+   sessions, movements and counts unchanged.
+2. **Takeaway invoice reopening.** `selectInvoice()` now
+   derives the transaction context from the selected
+   invoice: dine-in invoices restore their table/session;
+   takeaway invoices clear stale table/session state and set
+   takeaway mode with the invoice's order. `pay()` follows
+   the invoice's own context — a takeaway payment never
+   closes or modifies a table, and a dine-in payment acts
+   only on the invoice's session. `TakeawayInvoiceReopenTest`
+   (3 tests) covers reopening takeaway after selecting a
+   dine-in table, reopening after a fresh page load, exactly
+   one payment record, the previous dine-in session remaining
+   unchanged, and switching back to a dine-in invoice.
+3. **Documentation.** The original specification task IDs
+   are restored in the acceptance matrix and CURRENT-STATE:
+   P2B-01 QR guest flow, P2B-02 Full KDS, P2B-03 Reverb
+   realtime, P2B-04 Floor plan, P2B-05 Portfolio release.
+   Product-editor improvements are listed separately with no
+   invented identifier (the former "P2B-06" is removed). The
+   P2B-05 portfolio release is stated as a locally verified
+   demo; public deployment remains explicitly pending.
+4. **Verification** re-run in full; §7.10–§7.11 carry the
+   actual results and the evidence directory was refreshed.
+
+This document, with §7.15, is the final consolidated v1
 audit for Phase 2C.

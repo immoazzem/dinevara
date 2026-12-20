@@ -65,12 +65,12 @@ written in `docs/SPECIFICATION.md`.
 
 | Task | State | Evidence |
 |---|---|---|
-| P2B-01 Product editor (dietary tags, allergens, verification) — PR #26 | CI-verified (merged `57e0b6c`) | `docs/PHASE-2B-AUDIT.md` §1 |
-| P2B-02 Secure QR ordering + tracking + service requests — PR #27 | CI-verified (merged `d64568f`) | Original QR ordering/tracking as merged |
-| P2B-03 Interactive floor plan — PR #27 | CI-verified (merged) | States, open/bill/transfer/close, merge interface as merged |
-| P2B-04 Full KDS (stations, expo, timers, 86 sync, sound) — PR #28 | CI-verified (merged `0dfee55`) | KDS E2E end-outcome assertions |
-| P2B-05 Reverb realtime + polling fallback + live badge — PR #29 | CI-verified (merged `9f24491`); realtime behaviour locally verified | Real-Reverb 11/11 local checks (`scripts/realtime-verify.mjs`) |
-| P2B-06 E2E evidence + portfolio release — PR #30 | Locally verified, CI pending | Playwright Visual CI green locally; PR open |
+| P2B-01 QR guest flow (signed table links, cart, modifiers, idempotent submit, tracking, waiter/bill calls) — PR #27 | CI-verified (merged `d64568f`) | Original QR guest flow as merged; corrective additions locally verified on PR #31 (below) |
+| P2B-02 Full KDS (station boards, expo, timers/escalation, sound, 86 action) — PR #28 | CI-verified (merged `0dfee55`) | KDS E2E end-outcome assertions |
+| P2B-03 Reverb realtime (tenant/branch channels, auth, polling fallback, connection badge) — PR #29 | CI-verified (merged `9f24491`); realtime behaviour locally verified | Real-Reverb 11/11 local checks (`scripts/realtime-verify.mjs`) |
+| P2B-04 Floor plan (visual tables/zones/states, session actions from plan) — PR #27 | CI-verified (merged) | States, open/bill/transfer/close, merge interface as merged |
+| P2B-05 Portfolio release (staging demo, README, screenshots, demo script, restore drill) — PR #30 | Locally verified portfolio demo, CI pending | Playwright Visual CI green locally; demo runs locally only — public deployment remains pending (see Unverified / pending) |
+| Additional, no specification task ID: product-editor improvements (dietary tags, allergens, verification) — PR #26 | CI-verified (merged `57e0b6c`) | `docs/PHASE-2B-AUDIT.md` §1 |
 | Phase 2B corrective rounds 1–3 — PR #31 | Locally verified, CI pending | Corrective additions only (not part of the CI-verified merges above): scan-time session binding, client-bound submission UUID, merge rejection for issued invoices, Livewire authorization, realtime badge. PG 180/808, SQLite 174/788 (6 skipped at round 3; the current suite skips 8 PostgreSQL-only cases), Reverb 11/11, E2E green; `docs/PHASE-2B-AUDIT.md` §7 |
 
 ## Phase 2C — Customer experience + management (conditionally accepted 2026-12-20; corrective rounds 1–3 in PR #38)
@@ -90,7 +90,7 @@ written in `docs/SPECIFICATION.md`.
 |---|---|---|
 | Tenant isolation on every query path | CI-verified through 2B merges; locally verified for 2C | Global scope + `withoutTenantScope()` only where explicit; cross-tenant tests per slice |
 | Money in integer paisa; issued history reversed, never edited | CI-verified / locally verified (2C) | `Money` value object; voids/refunds as reversals; loyalty reversals append-only |
-| Authorization per action (Livewire + policies + route middleware) | Locally verified (2C corrective) | `billing.charge` enforced server-side on POS bill/split/pay and online cash collection, with unauthorized controls hidden; branch ownership on POS invoice/table/payment selection and on `recordPayment` allocations; `DeliveryZonePolicy` + form-level branch enforcement, `ReviewPolicy`, `can:reports.view`; user-correct Gate membership resolution; `PosAuthorizationTest` |
+| Authorization per action (Livewire + policies + route middleware) | Locally verified (2C corrective) | `billing.charge` enforced server-side on POS bill/split/pay and online cash collection, with unauthorized controls hidden; branch ownership on POS invoice/table/payment selection and on `recordPayment` allocations; cash controls per spec section 10 (`cash.open`/`cash.count` cashier, `cash.close`/`cash.movements` manager, `cash.zreport` restricted) enforced in `CashActions` + `CashPanel`; `DeliveryZonePolicy` + form-level branch enforcement, `ReviewPolicy`, `can:reports.view`; user-correct Gate membership resolution; `PosAuthorizationTest`, `CashAuthorizationTest` |
 | Concurrency safety (payments, QR submissions, reservations, OTP) | Locally verified on PostgreSQL (forked tests) | `ConcurrencyTest`, `Phase2cCorrectiveTest` forked cases; SQLite runs skip the PostgreSQL-only cases (8 skipped in the current suite) |
 | Bilingual EN/BN UX with Bengali typography | Locally verified | `:lang(bn)` line-height + Noto Sans Bengali/Hind Siliguri stack; E2E font assertion |
 | Responsive layouts, 44px touch targets, no clipped/overlapping values | Locally verified | Playwright visual-regression assertions (stats layout incl. ৳1,234,567.89, active-tab contrast, overflow, touch targets) desktop + mobile |
@@ -112,22 +112,25 @@ written in `docs/SPECIFICATION.md`.
 - **Real payment gateways** (bKash/Nagad/card online) — methods
   are recorded, not charged through a gateway; Phase 3 scope.
 - **Public deployment / hosting** — pending: not purchased or
-  deployed; blocked pending MH's explicit approval.
+  deployed; blocked pending MH's explicit approval. The
+  P2B-05 portfolio release is a locally verified demo
+  (staging-style local run, screenshots, demo script, restore
+  drill) — it is not a public deployment.
 
 ## Final verification numbers (Phase 2C corrective pass, local)
 
 From the corrective-pass runs recorded in
 `docs/evidence/phase-2c/`:
 
-- PostgreSQL suite: **252 passed / 1119 assertions, 0 failed**
-- SQLite suite: **244 passed / 1096 assertions, 8 skipped**
+- PostgreSQL suite: **260 passed / 1187 assertions, 0 failed**
+- SQLite suite: **252 passed / 1164 assertions, 8 skipped**
   (PostgreSQL-only concurrency tests)
 - Redis: healthy (PING/INFO); queue-survival and
   failover-recovery tests pass (`docs/evidence/phase-2c/redis.log`)
 - Reverb realtime checks: **11/11**
 - Playwright E2E Visual CI: **passed**, 56 screenshots
-  inspected; mobile perf within budget (home 274ms/171KB,
-  menu 249ms/160KB)
+  inspected; mobile perf within budget (home 282ms/164KB,
+  menu 259ms/160KB)
 - Pint + Larastan (level 5): clean
 - Round-2 regressions: `Phase2cFinalPassTest` (15 tests) —
   split quantities, refund business dates, POS isolation,
@@ -135,3 +138,7 @@ From the corrective-pass runs recorded in
 - Round-3 regressions: `PosAuthorizationTest` (5 tests) —
   POS `billing.charge` enforcement, branch ownership,
   `selectInvoice` loyalty-state clearing
+- Round-4 regressions: `CashAuthorizationTest` (5 tests) —
+  cash open/count/close/movements/Z-report authorization;
+  `TakeawayInvoiceReopenTest` (3 tests) — takeaway context
+  derivation and table safety

@@ -43,12 +43,19 @@ Updated: 2026-12-20 (Phase 2B officially accepted; Phase 2C implemented and cond
 
 ## Phase 2B status
 
-- [x] P2B-01 Product editor (dietary tags, allergens, verification) — PR #26
-- [x] P2B-02 Secure QR ordering + order tracking + service requests — PR #27
-- [x] P2B-03 Floor plan (states, open/bill/transfer/close, requests) — PR #27
-- [x] P2B-04 Full KDS (stations, expo, timers, 86 sync, sound) — PR #28
-- [x] P2B-05 Reverb realtime with polling fallback + live badge — PR #29
-- [x] E2E evidence + portfolio release — PR #30 (open; CI billing-blocked)
+- [x] P2B-01 QR guest flow (signed table links, cart, modifiers,
+  idempotent submit, tracking, waiter/bill calls) — PR #27
+- [x] P2B-02 Full KDS (station boards, expo, timers/escalation,
+  sound, 86 action) — PR #28
+- [x] P2B-03 Reverb realtime (tenant/branch channels, auth,
+  polling fallback, connection badge) — PR #29
+- [x] P2B-04 Floor plan (visual tables/zones/states, session
+  actions from plan) — PR #27
+- [x] P2B-05 Portfolio release (staging demo, README, screenshots,
+  demo script, restore drill) — PR #30 (open; locally verified
+  portfolio demo, CI billing-blocked; public deployment pending)
+- [x] Additional (no specification task ID): product-editor
+  improvements (dietary tags, allergens, verification) — PR #26
 - [x] Phase 2B audit (`docs/PHASE-2B-AUDIT.md`) — conditionally accepted
   2026-12-18; corrective pass: QR guest session binding with revocation
   on rotation/closure/transfer/merge, per-action Livewire authorization,
@@ -102,11 +109,23 @@ Updated: 2026-12-20 (Phase 2B officially accepted; Phase 2C implemented and cond
   corrections. Audit §7.14; regressions in
   `tests/Feature/Pos/PosAuthorizationTest.php`. Ships on
   PR #38.
+- [x] Phase 2C financial-control corrective pass
+  (independent review round 4, 2026-12-20): cash register
+  authorization per spec section 10 (`cash.open`/`cash.count`
+  for cashiers, `cash.close`/`cash.movements` manager-only,
+  `cash.zreport` restricted, branch ownership, recorded
+  counts before manager close-out); takeaway invoice
+  reopening derives context from the invoice and never
+  touches an unrelated table; original P2B specification
+  task IDs restored. Audit §7.15; regressions in
+  `tests/Feature/Pos/CashAuthorizationTest.php` and
+  `tests/Feature/Pos/TakeawayInvoiceReopenTest.php`. Ships
+  on PR #38.
 
 ## Next task
 
 Final acceptance review of the consolidated v1 audit
-(`docs/PHASE-2C-AUDIT.md` §7 including §7.14). When GitHub Actions minutes reset (2027-01-01) or MH
+(`docs/PHASE-2C-AUDIT.md` §7 including §7.15). When GitHub Actions minutes reset (2027-01-01) or MH
 raises the budget / provides a runner, CI runs on the open stack
 and PRs merge only on green checks, in order #31 → #30 → #32 →
 … → #37 → #38. Phase 3, hosting purchases and production

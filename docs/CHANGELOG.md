@@ -1,5 +1,34 @@
 # Changelog
 
+## 2026-12-20 — Phase 2C financial-control corrective pass (review round 4)
+
+- Cash register authorization (spec section 10): new
+  abilities `cash.open`/`cash.count` (owner, manager,
+  cashier), `cash.close`/`cash.movements` (owner, manager),
+  `cash.zreport` (owner, manager, accountant), enforced in
+  `CashActions` and `CashPanel` with branch ownership;
+  unavailable controls hidden. Cashier counts are recorded
+  (`counted_by`/`counted_at`, migration 000022) before a
+  manager finalizes close-out. `CashAuthorizationTest`
+  covers authorized/unauthorized roles with unchanged
+  records on denial.
+- Takeaway invoice reopening: `selectInvoice()` derives the
+  transaction context from the invoice and clears stale
+  table/session state for takeaway invoices; payment follows
+  the invoice's own context and can never close an unrelated
+  table. `TakeawayInvoiceReopenTest` covers reopening after
+  a dine-in selection, fresh page load, exactly one payment,
+  unchanged dine-in session, and switching back to dine-in.
+- Documentation: original specification task IDs restored
+  (P2B-01 QR guest flow, P2B-02 Full KDS, P2B-03 Reverb
+  realtime, P2B-04 Floor plan, P2B-05 Portfolio release);
+  product-editor improvements listed separately without an
+  invented ID; the locally verified portfolio demo is
+  distinguished from the still-pending public deployment.
+- Screenshot seeder opens the demo register as the seeded
+  owner membership (cash actions now require an authorized
+  actor).
+
 ## 2026-12-20 — Phase 2C final corrective pass (review round 3)
 
 - POS payment authorization: `billing.charge` enforced
