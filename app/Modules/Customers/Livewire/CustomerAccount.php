@@ -2,7 +2,11 @@
 
 namespace App\Modules\Customers\Livewire;
 
+use App\Modules\Customers\LoyaltyService;
 use App\Modules\Customers\Models\Customer;
+use App\Modules\Customers\Models\LoyaltyTransaction;
+use App\Modules\Customers\Models\Review;
+use App\Modules\Customers\ReviewService;
 use App\Modules\Floor\Actions\ReservationActions;
 use App\Modules\Floor\Models\Reservation;
 use App\Modules\Ordering\Models\Order;
@@ -45,8 +49,11 @@ class CustomerAccount extends Component
 
     public ?int $editingAddressId = null;
 
+    public ?int $reviewOrderId = null;
 
+    public int $reviewRating = 5;
 
+    public string $reviewBody = '';
 
     public function mount(string $tenant): void
     {
@@ -96,7 +103,7 @@ class CustomerAccount extends Component
 
     public function setTab(string $tab): void
     {
-        $this->tab = in_array($tab, ['orders', 'reservations', 'addresses', 'profile'], true) ? $tab : 'orders';
+        $this->tab = in_array($tab, ['orders', 'reservations', 'loyalty', 'addresses', 'profile'], true) ? $tab : 'orders';
         $this->notice = '';
     }
 
@@ -222,7 +229,26 @@ class CustomerAccount extends Component
             : 'আইটেমগুলো কার্টে যোগ হয়েছে। দেখে অর্ডার করুন।';
     }
 
+    public function startReview(int $orderId): void
+    {
+        $this->requireCustomer()->orders()->findOrFail($orderId);
+        $this->reviewOrderId = $orderId;
+        $this->reviewRating = 5;
+        $this->reviewBody = '';
+    }
 
+    public function submitReview(): void
+    {
+        $customer = $this->requireCustomer();
+        $order = $customer->orders()->findOrFail($this->reviewOrderId);
+        try {
+            app(ReviewService::class)->review($customer, $order, $this->reviewRating, $this->reviewBody);
+            $this->reviewOrderId = null;
+            $this->notice = $this->locale === 'en' ? 'Thank you for your review.' : 'আপনার রিভিউয়ের জন্য ধন্যবাদ।';
+        } catch (ValidationException $e) {
+            $this->notice = collect($e->errors())->flatten()->first() ?? '';
+        }
+    }
 
     public function logout(): void
     {
@@ -240,6 +266,9 @@ class CustomerAccount extends Component
             'tenant' => $this->tenant(),
             'customer' => $customer,
             'orders' => $customer->orders()->with('items')->latest('placed_at')->limit(20)->get(),
+            'reviewedOrderIds' => Review::query()->where('customer_id', $customer->id)->pluck('order_id')->all(),
+            'loyaltyBalance' => app(LoyaltyService::class)->balance($customer),
+            'loyaltyHistory' => LoyaltyTransaction::query()->where('customer_id', $customer->id)->latest()->limit(20)->get(),
             'addresses' => $customer->addresses()->orderByDesc('is_default')->orderBy('id')->get(),
             'reservations' => Reservation::query()
                 ->where('customer_id', $customer->id)
