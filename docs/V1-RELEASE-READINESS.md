@@ -16,11 +16,20 @@ authorized by technical acceptance.
   SQLite 252/1164 (8 skipped), Redis healthy, Reverb 11/11,
   Playwright Visual CI passed (56 screenshots), Pint +
   Larastan clean (`docs/evidence/phase-2c/`)
-- [ ] GitHub Actions CI green on the open stack — blocked by
-  the Actions minutes limit until 2027-01-01 (or MH raising
-  the budget / providing a self-hosted runner)
-- [ ] Merge in dependency order on green CI only:
-  #31 → #30 → #32 → #33 → #34 → #35 → #36 → #37 → #38
+- [x] GitHub Actions CI green: repository made public
+  2026-12-22 (public minutes not billing-blocked);
+  league/commonmark corrected to 2.11.1
+  (GHSA-3jp3-hwvj-8g9p); all nine PRs CI-green, #38 at
+  260/1187 in CI matching local; main run #310
+  (`51081964422`) green at `cecef2f`
+- [x] Merged in dependency order on green CI:
+  #31 `30afd3d` → #30 `3969a75` → #32 `f8942a5` → #33
+  `6b5e805` → #34 `e03ea5d` → #35 `70d5f2e` → #36
+  `be7baee` → #37 `0a770a0` → #38 `57a0d3e` (+ `cecef2f`)
+- [ ] Session-closure financial-coverage corrective merged
+  and CI-green — PR: PENDING (parent to fill PR number and
+  CI links); defect found by independent review of
+  `cecef2f`: served uninvoiced items could close normally
 - [ ] Tag the merged v1 release (e.g. `v1.0.0`) after the
   final merge; keep PRs, audits and evidence preserved
 

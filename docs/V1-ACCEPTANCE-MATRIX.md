@@ -20,12 +20,22 @@ honest buckets:
 - **Unverified** — implemented but not yet proven by either, or
   proven only in a narrower scope than the claim.
 
-GitHub Actions has been billing-blocked since 2026-12-18 (the
-account exhausted its 2,000 included minutes; they reset
-2027-01-01). Everything merged through Phase 2B's first five PRs
-is CI-verified; PRs #30/#31 and the Phase 2C stack (#32–#38)
-are locally verified and stay unmerged until CI passes. Merge
-order: #31 → #30 → #32 → … → #37 → #38.
+Update 2026-12-22: the repository was made public at MH's
+instruction, unblocking Actions (the private-repository
+minutes block of 2026-12-18 no longer applies). After the
+CI corrective pass (incl. league/commonmark 2.11.1 for
+GHSA-3jp3-hwvj-8g9p), all nine outstanding PRs went CI-green
+(#38: 260/1187 in CI, matching local) and merged into `main`
+in dependency order #31 `30afd3d` → #30 `3969a75` → #32
+`f8942a5` → #33 `6b5e805` → #34 `e03ea5d` → #35 `70d5f2e` →
+#36 `be7baee` → #37 `0a770a0` → #38 `57a0d3e` (+ `cecef2f`).
+Main CI run #310 (`51081964422`) is green, so the full v1
+stack is now CI-verified. Independent review of `cecef2f`
+then found one financial defect — normal session closure did
+not require uninvoiced chargeable items to be billed — fixed
+by the session-closure coverage corrective (PR: PENDING,
+parent to fill PR number and CI links). v1.0.0 is not tagged
+yet; Phase 3 design remains frozen and unimplemented.
 
 Task IDs below (P0-01…, P1-01…, P2A-01…, P2B-01…, P2C-01…) are
 the original specification's phase task IDs, preserved as
@@ -105,15 +115,11 @@ written in `docs/SPECIFICATION.md`.
 
 ## Unverified / pending (stated plainly)
 
-- **GitHub Actions verification for PRs #30, #31, #32–#38** —
-  pending: blocked by the GitHub Actions minutes limit until
-  2027-01-01 (or MH raising the budget / providing a
-  self-hosted runner). Local runs mirror the CI gates (Pint,
-  Larastan, Pest on PostgreSQL + SQLite, Reverb, Playwright)
-  but are not CI. All listed PRs stay unmerged until required
-  CI checks pass, then merge in dependency order
-  (#31 → #30 → #32 → #33 → #34 → #35 → #36 → #37 → #38).
-  Technical acceptance does not waive the CI gate.
+- **GitHub Actions verification** — resolved 2026-12-22:
+  repository public, all nine PRs CI-green and merged, main
+  run #310 (`51081964422`) green. The session-closure
+  coverage corrective's own CI evidence is PENDING (parent
+  to fill PR number and CI links).
 - **Physical thermal printing** — print views verified as
   rendered 80mm HTML, not on hardware.
 - **Production SMS / OTP delivery** — pending: no SMS provider

@@ -1,20 +1,48 @@
 # Current State
 
-Updated: 2026-12-20 (**Dinevara v1 technical implementation
-officially accepted by MH on 2026-12-20** following independent
-ChatGPT review of PR #38 at commit `79e498d8`; all four Phase 2C
-corrective rounds accepted; v1 functionality frozen — no
-additional development or unrelated refactoring; PRs #30/#31 and
-the 2C stack #32–#38 stay unmerged until required CI checks pass
-— GitHub Actions billing-blocked (included minutes exhausted,
-reset 2027-01-01), so verification is local: PostgreSQL + SQLite
-suites, real-Reverb 11/11, Playwright E2E with inspected
-screenshots; merge order #31 → #30 → #32 → #33 → #34 → #35 →
-#36 → #37 → #38; public release approval remains separate —
-Phase 3, hosting purchases, billing changes and public
-deployment blocked pending MH's explicit approval;
-release-readiness checklist in `docs/V1-RELEASE-READINESS.md`,
-proposed Phase 3 plan in `docs/PHASE-3-PLAN.md`)
+Updated: 2026-12-22 (**Dinevara v1 merged to `main` and
+CI-green**; repository public; main CI run #310
+(`51081964422`) green at `cecef2f`; v1 technical
+implementation officially accepted by MH on 2026-12-20,
+Phase 3 design frozen 2026-12-21 — design only,
+implementation not authorized; v1.0.0 not tagged yet)
+
+- Repository made public on 2026-12-22 at MH's instruction.
+  Public-repository Actions minutes are not billing-blocked, so
+  CI ran the same day. First runs failed on three issues: a new
+  league/commonmark advisory (GHSA-3jp3-hwvj-8g9p) tripping
+  `composer audit`, a Vite-manifest gap in the Redis resilience
+  job, and a Playwright screenshots timeout on PR #30.
+- CI corrective pass (MH-authorized, v1 functionality frozen):
+  league/commonmark updated 2.10.13 → 2.11.1 (`composer audit`
+  clean), Redis job builds frontend assets, Pint/Larastan fixes
+  on #32–#37, merge conflicts on #33/#35 resolved, screenshot
+  script repaired. All nine PRs CI-green on 2026-12-22
+  (#38: 260 tests / 1187 assertions in CI, matching local).
+- All nine PRs merged into `main` on 2026-12-22 evening in
+  dependency order: #31 `30afd3d` → #30 `3969a75` → #32
+  `f8942a5` → #33 `6b5e805` → #34 `e03ea5d` → #35 `70d5f2e` →
+  #36 `be7baee` → #37 `0a770a0` → #38 `57a0d3e`, plus
+  `cecef2f` (stale screenshot assertion removed on main).
+  Main CI run #310 (`51081964422`) green: PHP 8.5/8.6,
+  Redis resilience, backup/restore drill, Playwright.
+- Independent ChatGPT review of main `cecef2f` / CI #310
+  accepted the merge, dependency correction, OTP conflict
+  resolution and CI recovery, and found one financial defect:
+  a served session with uninvoiced chargeable items could
+  close normally, stranding revenue (`hasUnpaidInvoices()`
+  checked only existing invoices). Fixed in this corrective:
+  normal closure now requires complete financial coverage
+  (every chargeable non-voided item covered by valid invoice
+  lines), checked transactionally under the session row lock;
+  manager/owner override requires a reason and records an
+  audit event with the uncovered items. The QR screenshot
+  journey again proves the same-session flow end to end
+  (T1 QR order ৳480.00 → invoice ৳504.00 → paid → receipt
+  with modifier → T1 free → reconciliation +৳504.00).
+  Corrective PR: PENDING (parent to fill PR number and CI
+  links after upload). v1.0.0 not tagged yet; Phase 3 design
+  remains frozen, implementation not authorized.
 
 ## Versions (verified)
 
@@ -66,8 +94,8 @@ proposed Phase 3 plan in `docs/PHASE-3-PLAN.md`)
 - [x] P2B-04 Floor plan (visual tables/zones/states, session
   actions from plan) — PR #27
 - [x] P2B-05 Portfolio release (staging demo, README, screenshots,
-  demo script, restore drill) — PR #30 (open; locally verified
-  portfolio demo, CI billing-blocked; public deployment pending)
+  demo script, restore drill) — PR #30 (merged 2026-12-22,
+  `3969a75`; public deployment pending MH approval)
 - [x] Additional (no specification task ID): product-editor
   improvements (dietary tags, allergens, verification) — PR #26
 - [x] Phase 2B audit (`docs/PHASE-2B-AUDIT.md`) — conditionally accepted
