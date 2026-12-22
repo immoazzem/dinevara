@@ -35,8 +35,7 @@
   journey again proves the same-session flow end to end
   (T1 QR order ৳480.00 → invoice ৳504.00 → paid → receipt
   with modifier → T1 free → reconciliation +৳504.00).
-  Corrective PR: PENDING (parent to fill PR number and CI
-  links after upload). v1.0.0 not tagged yet; Phase 3 design
+  Corrective PR: #39, CI run #311 (`51089901840`) green. v1.0.0 not tagged yet; Phase 3 design
   remains frozen, implementation not authorized.
 
 ## 2026-12-20 — Dinevara v1 technical implementation accepted

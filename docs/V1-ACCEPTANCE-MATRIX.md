@@ -33,8 +33,8 @@ Main CI run #310 (`51081964422`) is green, so the full v1
 stack is now CI-verified. Independent review of `cecef2f`
 then found one financial defect — normal session closure did
 not require uninvoiced chargeable items to be billed — fixed
-by the session-closure coverage corrective (PR: PENDING,
-parent to fill PR number and CI links). v1.0.0 is not tagged
+by the session-closure coverage corrective (PR #39,
+CI run #311 `51089901840` green). v1.0.0 is not tagged
 yet; Phase 3 design remains frozen and unimplemented.
 
 Task IDs below (P0-01…, P1-01…, P2A-01…, P2B-01…, P2C-01…) are
@@ -118,8 +118,8 @@ written in `docs/SPECIFICATION.md`.
 - **GitHub Actions verification** — resolved 2026-12-22:
   repository public, all nine PRs CI-green and merged, main
   run #310 (`51081964422`) green. The session-closure
-  coverage corrective's own CI evidence is PENDING (parent
-  to fill PR number and CI links).
+  coverage corrective (PR #39) CI run #311 (`51089901840`)
+  green, incl. PHP 8.5/8.6, Redis, backup/restore, Playwright.
 - **Physical thermal printing** — print views verified as
   rendered 80mm HTML, not on hardware.
 - **Production SMS / OTP delivery** — pending: no SMS provider

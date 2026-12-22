@@ -27,8 +27,8 @@ authorized by technical acceptance.
   `6b5e805` → #34 `e03ea5d` → #35 `70d5f2e` → #36
   `be7baee` → #37 `0a770a0` → #38 `57a0d3e` (+ `cecef2f`)
 - [ ] Session-closure financial-coverage corrective merged
-  and CI-green — PR: PENDING (parent to fill PR number and
-  CI links); defect found by independent review of
+  and CI-green — PR #39, CI run #311 (`51089901840`) green
+  (awaiting final review/merge); defect found by independent review of
   `cecef2f`: served uninvoiced items could close normally
 - [ ] Tag the merged v1 release (e.g. `v1.0.0`) after the
   final merge; keep PRs, audits and evidence preserved
