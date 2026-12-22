@@ -11,7 +11,6 @@ use App\Modules\Platform\Models\Tenant;
 use App\Modules\Tenancy\TenantContext;
 use App\Support\BdPhone;
 use Database\Seeders\ScreenshotSeeder;
-use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
@@ -162,7 +161,7 @@ test('addresses are managed with one default and stay scoped to the customer', f
     $foreign = $other->addresses()->create(['tenant_id' => $tenant->id, 'label' => 'X', 'address' => 'Y']);
     try {
         $component->call('deleteAddress', $foreign->id);
-    } catch (\Throwable) {
+    } catch (Throwable) {
         // Livewire surfaces the scoped lookup failure as an error.
     }
     expect($other->addresses()->whereKey($foreign->id)->exists())->toBeTrue();
@@ -192,7 +191,7 @@ test('order history shows only own orders and reorder prepares the cart', functi
     $before = session('online_cart:'.$tenant->id);
     try {
         $component->call('reorder', $notMine->id);
-    } catch (\Throwable) {
+    } catch (Throwable) {
     }
     expect(session('online_cart:'.$tenant->id))->toBe($before);
 });
