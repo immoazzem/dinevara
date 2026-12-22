@@ -1,0 +1,272 @@
+
+   PASS  Tests\Unit\ExampleTest
+  ✓ that true is true                                                    0.01s  
+
+   PASS  Tests\Feature\Billing\BillingTest
+  ✓ money math: percentages round half-up and splits sum exactly         2.30s  
+  ✓ invoice totals: discount, service charge and exclusive VAT           0.39s  
+  ✓ inclusive VAT is extracted for reporting                             0.16s  
+  ✓ cash payment with change settles the invoice and the session can cl… 0.22s  
+  ✓ partial payments and allocation limits are enforced                  0.13s  
+  ✓ split evenly distributes remainder paisa deterministically           0.12s  
+  ✓ split by items partitions the bill                                   0.11s  
+  ✓ cash reconciliation counts payments and refunds exactly once         0.15s  
+  ✓ z-report summarises the business date                                0.14s  
+  ✓ invoice numbers are sequential per branch per business date          0.15s  
+  ✓ payment idempotency returns the original payment                     0.15s  
+
+   PASS  Tests\Feature\Billing\ConcurrencyTest
+  ✓ two payments racing one invoice cannot over-allocate                 0.13s  
+  ✓ a payment can allocate across two invoices atomically                0.13s  
+  ✓ voiding a paid invoice is rejected; voiding an unpaid one frees its… 0.12s  
+
+   PASS  Tests\Feature\Billing\ConcurrentIssuanceTest
+  ✓ concurrent issuance bills the same items only once                   1.50s  
+
+   PASS  Tests\Feature\Billing\ConcurrentPaymentTest
+  ✓ two simultaneous submissions with the same idempotency key create o… 1.80s  
+  ✓ two simultaneous full payments with different keys cannot over-allo… 1.86s  
+
+   PASS  Tests\Feature\Billing\MoneyParseTest
+  ✓ decimal strings parse into minor units without floats                0.36s  
+  ✓ invalid money input is rejected, never silently rounded              0.03s  
+  ✓ parsed money round-trips through formatting                          0.06s  
+
+   PASS  Tests\Feature\Billing\NoFloatsTest
+  ✓ no float conversions exist in application money paths                0.08s  
+
+   PASS  Tests\Feature\Billing\SplitBillingTest
+  ✓ even split allocates every component and reconciles per invoice      0.14s  
+  ✓ even split with inclusive VAT reconciles and sums exactly            0.14s  
+  ✓ even split rounding is deterministic with odd paisa                  0.12s  
+  ✓ split by items applies a fixed discount once across the whole bill   0.13s  
+  ✓ split by items rejects duplicate, missing and empty groups           0.10s  
+  ✓ z-report counts split components once, equal to the original bill    0.18s  
+  ✓ split receipts show only their share components                      0.16s  
+  ✓ even split shares differ by at most one paisa across multiple lines  0.16s  
+  ✓ even split keeps payable spread within one paisa with discount, ser… 0.12s  
+  ✓ even split keeps payable spread within one paisa with inclusive VAT  0.12s  
+
+   PASS  Tests\Feature\Cms\CmsContentTest
+  ✓ drafts are not public until published, publish creates a revision    0.07s  
+  ✓ rollback republishes an older revision as a new revision             0.06s  
+  ✓ published content falls back Bengali-first and stays tenant isolate… 0.05s  
+  ✓ unknown sections are rejected                                        0.04s  
+  ✓ media uploads are tenant scoped with variants and alt text           0.27s  
+  ✓ media pipeline rejects non-image uploads                             0.04s  
+
+   PASS  Tests\Feature\Cms\FilamentCmsAdminTest
+  ✓ filament website admin lists site content and media for the tenant   2.01s  
+  ✓ owner preview renders drafts while guests see published content      1.19s  
+
+   PASS  Tests\Feature\Cms\Phase2aCorrectiveTest
+  ✓ branch context persists across menu, item, filters and language tog… 1.19s  
+  ✓ unconfirmed allergen data is never shown as allergen-free and filte… 1.16s  
+  ✓ tenant default language is respected with bengali fallback           1.11s  
+  ✓ cms admin requires an active owner or manager membership             1.32s  
+  ✓ draft preview requires cms editing permission, not mere membership   1.16s  
+  ✓ media upload through filament stores validated image with variants,… 1.55s  
+  ✓ media service derives the stored extension from the validated image… 1.23s  
+  ✓ database seeder builds the complete demo website                     1.20s  
+
+   PASS  Tests\Feature\Cms\PublicSiteTest
+  ✓ public home renders published Bengali content by default             0.20s  
+  ✓ language toggle switches to English and persists in session          0.23s  
+  ✓ public menu shows live branch price and marks 86 items unavailable   0.09s  
+  ✓ public menu filters by search, dietary, allergen and spice           0.13s  
+  ✓ item page shows modifiers and availability; other tenants 404        0.08s  
+
+   PASS  Tests\Feature\DatabaseConfigTest
+  ✓ runtime config uses PostgreSQL, Redis queue and failover cache       0.04s  
+
+   PASS  Tests\Feature\ExampleTest
+  ✓ the application returns a successful response                        0.05s  
+
+   PASS  Tests\Feature\Floor\FloorMergeTest
+  ✓ floor plan merge moves orders and tickets to the target session      1.32s  
+  ✓ floor plan actions reject tables outside the branch scope            1.21s  
+  ✓ floor plan requires the floor.session ability                        1.30s  
+  ✓ merge is rejected when either session has an unpaid invoice          1.29s  
+  ✓ merge is rejected with partially paid and with paid invoices         1.35s  
+  ✓ merge proceeds when the only invoice is voided                       1.30s  
+
+   PASS  Tests\Feature\Floor\FloorPlanTest
+  ✓ floor plan shows tables with states and zones                        1.27s  
+  ✓ session actions run from the plan: open, bill, transfer, close       1.25s  
+  ✓ waiter calls surface on the plan and can be handled                  1.31s  
+  ✓ close is refused while kitchen fulfilment is incomplete              1.19s  
+
+   PASS  Tests\Feature\Floor\TableSessionTest
+  ✓ a table can have only one active session                             0.06s  
+  ✓ transfer moves the session and records events                        0.06s  
+  ✓ merge closes the source and combines guests                          0.09s  
+  ✓ session lifecycle transitions are guarded                            0.07s  
+  ✓ qr tokens are hashed at rest and verifiable                          0.04s  
+  ✓ business date respects the 04:00 cut-off                             0.04s  
+  ✓ tables and sessions are tenant isolated                              0.06s  
+
+   PASS  Tests\Feature\FoundationSeedTest
+  ✓ foundation seed creates two isolated demo tenants with approved def… 0.19s  
+
+   PASS  Tests\Feature\Identity\AuthTest
+  ✓ staff can log in with email and password and reach the dashboard     0.25s  
+  ✓ wrong password is rejected                                           0.37s  
+  ✓ staff can log out                                                    0.20s  
+  ✓ guests cannot reach staff surfaces                                   0.19s  
+
+   PASS  Tests\Feature\Identity\PinSwitchTest
+  ✓ PIN switch changes the acting membership on a shared terminal        0.21s  
+  ✓ wrong PIN is rejected and the acting membership is unchanged         0.25s  
+  ✓ PIN switch writes an audit outbox event                              0.18s  
+
+   PASS  Tests\Feature\Identity\RoleAccessTest
+  ✓ each staff role reaches only its allowed surfaces with dataset "own… 0.20s  
+  ✓ each staff role reaches only its allowed surfaces with dataset "man… 0.18s  
+  ✓ each staff role reaches only its allowed surfaces with dataset "cas… 0.21s  
+  ✓ each staff role reaches only its allowed surfaces with dataset "wai… 0.20s  
+  ✓ each staff role reaches only its allowed surfaces with dataset "kit… 0.20s  
+  ✓ each staff role reaches only its allowed surfaces with dataset "acc… 0.21s  
+  ✓ dashboard reports the acting role and its abilities                  0.21s  
+  ✓ branch-pinned staff cannot act on another branch                     0.20s  
+  ✓ all-branch staff can act on any branch of their tenant               0.16s  
+
+   PASS  Tests\Feature\Kitchen\KdsFullTest
+  ✓ kds station boards filter tickets and expo shows readiness           1.23s  
+  ✓ expo serve-all completes ready items and order rolls to served       1.30s  
+  ✓ 86 from kds hides the product everywhere and restore brings it back  1.20s  
+  ✓ priority bump sorts rushed tickets first                             1.23s  
+
+   PASS  Tests\Feature\Kitchen\KitchenTest
+  ✓ kitchen items roll the order fulfilment forward                      0.12s  
+  ✓ kitchen item transitions are guarded                                 0.08s  
+  ✓ the kitchen display lists open tickets and advances items            0.12s  
+
+   PASS  Tests\Feature\Kitchen\ModifierDisplayTest
+  ✓ kitchen display shows selected modifiers and preparation notes       0.09s  
+  ✓ printed KOT shows selected modifiers and preparation notes           0.08s  
+  ✓ invoice lines and receipt show modifier details with prices          0.10s  
+  ✓ historical modifier snapshots survive menu renames and price change… 0.11s  
+
+   PASS  Tests\Feature\Menu\FilamentMenuAdminTest
+  ✓ filament menu admin lists products on the tenant-aware route         1.36s  
+  ✓ tenant-less filament URLs return 404, never a database 500           1.19s  
+
+   PASS  Tests\Feature\Menu\MenuTest
+  ✓ branch price override wins over base price                           0.05s  
+  ✓ 86 and branch unavailability close ordering                          0.05s  
+  ✓ priceLine computes server-side totals with modifiers                 0.05s  
+  ✓ required modifier groups and max selections are enforced             0.06s  
+  ✓ menu data is tenant isolated with overlapping names                  0.05s  
+  ✓ menu seeder creates a bilingual demo menu                            0.25s  
+
+   PASS  Tests\Feature\Menu\ProductEditorTagsTest
+  ✓ product editor saves dietary tags, allergens and verification        1.34s  
+
+   PASS  Tests\Feature\Ordering\ConcurrencyTest
+  ✓ concurrent duplicate qr submissions create exactly one order         0.26s  
+  ✓ simultaneous session opening yields exactly one active session       0.21s  
+  ✓ concurrent duplicate service requests yield exactly one open row     0.22s  
+
+   PASS  Tests\Feature\Ordering\OrderTest
+  ✓ placing an order prices server-side, snapshots items and fires stat… 0.12s  
+  ✓ the same idempotency key returns the original order                  0.08s  
+  ✓ unavailable products and closed sessions are rejected                0.07s  
+  ✓ modifier snapshots are stored on order items                         0.08s  
+  ✓ stale version writes are rejected with a refresh prompt              0.09s  
+  ✓ voiding an item excludes it from the subtotal and is audited         0.11s  
+  ✓ merging sessions moves their orders                                  0.09s  
+  ✓ orders are tenant isolated                                           0.07s  
+
+   PASS  Tests\Feature\Ordering\QrFlowTest
+  ✓ qr link requires a valid table token                                 1.25s  
+  ✓ qr guest orders with modifiers, idempotently, and tracks progress    1.30s  
+  ✓ waiter call and bill request are idempotent while open               1.28s  
+  ✓ qr ordering waits for staff when auto-open is off                    1.23s  
+  ✓ qr token rotation invalidates the old link                           1.17s  
+
+   PASS  Tests\Feature\Ordering\QrSessionSecurityTest
+  ✓ token rotation revokes the guest binding immediately                 1.27s  
+  ✓ session closure revokes actions and channel, and the next session s… 1.43s  
+  ✓ transfer revokes the guest binding for the moved session             1.26s  
+  ✓ merge revokes source guests and preserves orders, tickets and billi… 1.20s  
+  ✓ tampered livewire identifiers cannot reach another tenant, table or… 1.16s  
+  ✓ a retry after a lost response reuses the client-held uuid and never… 1.24s  
+  ✓ an intentional identical repeat order creates a second order         1.35s  
+  ✓ simultaneous submissions with the same uuid produce one order and o… 1.49s  
+  ✓ guest binds to the active session at scan time, before any order     1.13s  
+  ✓ a browser scanned before any session binds to the first session sta… 1.11s  
+  ✓ a previously scanned browser cannot silently inherit a subsequent s… 1.19s  
+  ✓ duplicate service requests collapse to one open row                  1.32s  
+
+   PASS  Tests\Feature\Ordering\RealtimeTest
+  ✓ placing an order broadcasts order.placed to the branch channel       1.21s  
+  ✓ kitchen progress and service requests broadcast updates              1.20s  
+  ✓ staff channel auth allows own branch and denies other tenants        1.19s  
+  ✓ guest channel auth requires the verified qr table session            1.23s  
+  ✓ polling fallback keeps kds and tracking working without realtime     1.15s  
+
+   PASS  Tests\Feature\OutboxTest
+  ✓ outbox records carry the current tenant and dispatch only via relay  0.06s  
+  ✓ rolled back work leaves no outbox row                                0.04s  
+
+   PASS  Tests\Feature\Pos\CashPanelTest
+  ✓ cashier opens register with an entered float, records movement, clo… 0.17s  
+  ✓ z-report renders through the cash panel interface                    0.14s  
+  ✓ invalid float input is rejected with a clear message                 0.07s  
+
+   PASS  Tests\Feature\Pos\LivewireUpdateAuthTest
+  ✓ livewire update requests resolve tenant membership (no 403 after fi… 1.28s  
+
+   PASS  Tests\Feature\Pos\PosCorrectiveTest
+  ✓ modifier picker enforces required groups and prices extras           0.35s  
+  ✓ takeaway ordering bills and pays without a table                     0.25s  
+  ✓ issued invoice can be reopened and paid after a fresh page load      0.28s  
+  ✓ repeated payment submission with the same attempt key cannot duplic… 0.26s  
+  ✓ discount and split-evenly are usable from the POS                    0.25s  
+  ✓ tendered amounts parse decimal strings exactly                       0.24s  
+
+   PASS  Tests\Feature\Pos\PosTest
+  ✓ pos flow: pay before serving keeps table open until kitchen finishe… 0.34s  
+  ✓ manager override closes a paid table before serving; cashier cannot… 0.32s  
+
+   PASS  Tests\Feature\Pos\RoleAccessTest
+  ✓ kitchen role reaches the kitchen display but not the POS             0.08s  
+  ✓ cashier reaches the POS but not the kitchen display                  0.07s  
+  ✓ waiter can place orders but cannot take billing actions              0.05s  
+  ✓ accountant sees billing and reports but cannot charge                0.06s  
+
+   PASS  Tests\Feature\RedisFailureTest
+  ✓ cache failover absorbs an unexpected redis outage without config ch… 0.15s  
+  ✓ redis recovery restores service through the failover store           0.05s  
+
+   PASS  Tests\Feature\RedisQueueSurvivalTest
+  ✓ queued work survives a redis outage and processes once after recove… 3.13s  
+
+   PASS  Tests\Feature\Tenancy\FilamentAccessTest
+  ✓ tenant admin panel is reachable by tenant members only               0.26s  
+  ✓ tenant panel lists only the current tenant branches                  0.24s  
+  ✓ platform panel is platform-admin only                                0.32s  
+  ✓ manager can view settings but cannot create them                     0.26s  
+  ✓ owner can create settings                                            0.23s  
+  ✓ cashier cannot view settings                                         0.16s  
+
+   PASS  Tests\Feature\Tenancy\MembershipAccessTest
+  ✓ a member can reach the tenant dashboard and sees only own branches   0.06s  
+  ✓ a non-member is blocked from another tenant                          0.05s  
+  ✓ a suspended membership does not grant access                         0.06s  
+
+   PASS  Tests\Feature\Tenancy\SingleTenantModeTest
+  ✓ single-tenant mode pins the configured tenant                        0.17s  
+  ✓ single-tenant mode rejects members of other tenants                  0.17s  
+  ✓ single-tenant mode disables tenant switching and platform panel      0.16s  
+  ✓ multi-tenant mode allows switching between member tenants            0.18s  
+  ✓ tenant switching keeps foundation data isolated                      0.18s  
+
+   PASS  Tests\Feature\Tenancy\TenantIsolationTest
+  ✓ branches are isolated per tenant even with overlapping slugs         0.06s  
+  ✓ new records inherit the resolved tenant id                           0.04s  
+  ✓ cross-tenant access requires the explicit withoutTenantScope opt-ou… 0.06s  
+
+  Tests:    180 passed (808 assertions)
+  Duration: 92.78s
+
