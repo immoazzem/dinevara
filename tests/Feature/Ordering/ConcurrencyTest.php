@@ -224,3 +224,57 @@ test('concurrent order placement cannot strand uninvoiced items on a closed sess
         expect($fresh->hasCompleteFinancialCoverage())->toBeFalse();
     }
 });
+
+test('concurrent session closure and single-order invoicing serialize without deadlock or stranded items', function () {
+    [$tenant, $table, $kacchi] = concurrencyWorld();
+    $branch = $table->branch;
+    $session = app(TableSessionActions::class)->open($table, 2, null, 'staff');
+
+    // Served but uninvoiced dining order.
+    $order = app(PlaceOrder::class)->execute($branch, [['product_id' => $kacchi->id, 'qty' => 1]], 'invoice-race-seed-'.uniqid(), $session);
+    foreach ($order->kitchenTickets as $ticket) {
+        foreach ($ticket->items as $ticketItem) {
+            app(KitchenActions::class)->startItem($ticketItem);
+            app(KitchenActions::class)->readyItem($ticketItem->fresh());
+            app(KitchenActions::class)->serveItem($ticketItem->fresh());
+        }
+    }
+
+    // Race: one child closes the session, the other invoices the
+    // single order and pays it. issueForOrder must take the
+    // session lock before order/item locks (same order as
+    // close), so the two serialize: either invoicing+payment
+    // lands first and closure then succeeds, or closure is
+    // rejected by the coverage guard and invoicing proceeds.
+    // Never a deadlock, never a closed session with uncovered
+    // items, never an unpaid stranded invoice.
+    $results = runConcurrently(2, function (int $i) use ($branch, $order, $session) {
+        app(TenantContext::class)->set($session->tenant()->firstOrFail());
+        try {
+            if ($i === 0) {
+                app(TableSessionActions::class)->close($session->fresh(), null);
+
+                return 'closed';
+            }
+            $invoice = app(BillingActions::class)->issueForOrder($order->fresh());
+            app(BillingActions::class)->recordPayment(
+                $branch, 'card', $invoice->total_minor,
+                [$invoice->id => $invoice->total_minor], 'invoice-race-pay-'.uniqid(),
+            );
+
+            return 'invoiced-paid';
+        } catch (ValidationException) {
+            return 'rejected';
+        }
+    });
+
+    sort($results);
+    expect(in_array($results, [['closed', 'invoiced-paid'], ['invoiced-paid', 'rejected']], true))->toBeTrue();
+
+    $fresh = $session->fresh();
+    expect($fresh->hasCompleteFinancialCoverage())->toBeTrue()
+        ->and($fresh->hasUnpaidInvoices())->toBeFalse();
+    if ($fresh->status === 'closed') {
+        expect($results)->toContain('closed');
+    }
+});
