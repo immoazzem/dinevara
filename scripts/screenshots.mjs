@@ -278,7 +278,9 @@ await shot(page, 'kot');
 
   let panelVisible = false;
   for (let attempt = 0; attempt < 3 && !panelVisible; attempt++) {
-    await page.locator('button', { hasText: 'T1' }).filter({ hasText: 'Occupied' }).first().click({ force: true });
+    // T1's session is already bill_requested, which this branch's
+    // bill() cannot re-request; bill an open occupied table (T5).
+    await page.locator('button', { hasText: 'T5' }).filter({ hasText: 'Occupied' }).first().click({ force: true });
     await page.waitForTimeout(800);
     await page.getByText(/Table session/).first().waitFor({ state: 'visible', timeout: 8000 }).catch(() => {});
     // On this branch the current order starts empty for the QR
