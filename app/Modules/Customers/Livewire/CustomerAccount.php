@@ -45,9 +45,6 @@ class CustomerAccount extends Component
 
     public ?int $editingAddressId = null;
 
-
-
-
     public function mount(string $tenant): void
     {
         $tenantModel = Tenant::where('slug', $tenant)->firstOrFail();
@@ -221,8 +218,6 @@ class CustomerAccount extends Component
             ? 'Items added to your cart. Review and check out when ready.'
             : 'আইটেমগুলো কার্টে যোগ হয়েছে। দেখে অর্ডার করুন।';
     }
-
-
 
     public function logout(): void
     {
