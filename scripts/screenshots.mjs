@@ -276,10 +276,25 @@ await shot(page, 'kot');
   const zBefore = await page.locator('[data-testid="z-report"]').locator('..').innerText().catch(() => '');
   const collectedBefore = parseMoney(zBefore.match(/Collected\s*৳([\d,]+\.\d{2})/)?.[1]);
 
-  await page.getByRole('button', { name: /T1/ }).first().click();
-  await page.waitForTimeout(800);
-  await page.getByRole('button', { name: 'Issue invoice' }).click();
-  await page.waitForTimeout(1000);
+  let panelVisible = false;
+  for (let attempt = 0; attempt < 3 && !panelVisible; attempt++) {
+    await page.getByRole('button', { name: /T1/ }).first().click();
+    await page.waitForTimeout(800);
+    const issueButton = page.getByRole('button', { name: 'Issue invoice' });
+    if (await issueButton.isVisible().catch(() => false)) {
+      await issueButton.click();
+      await page.waitForTimeout(1200);
+    }
+    panelVisible = await page.locator('[data-testid="payment-panel"]').isVisible().catch(() => false);
+    if (!panelVisible && attempt < 2) {
+      console.log(`qr payment panel attempt ${attempt + 1} failed, retrying`);
+      await goto(page, '/staff/pos-screen', 'pos qr payment retry');
+      await page.waitForTimeout(800);
+    }
+  }
+  if (!panelVisible) {
+    console.log('POS page text at failure:', (await page.locator('body').innerText()).slice(0, 2000));
+  }
   await requireVisible(page, '[data-testid="payment-panel"]', 'qr payment panel');
   await shot(page, 'pos-qr-payment');
 
