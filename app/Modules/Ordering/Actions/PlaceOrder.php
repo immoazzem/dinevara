@@ -15,7 +15,7 @@ use App\Support\BusinessDate;
 use App\Support\OutboxRecorder;
 use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Str;
+use Illuminate\Support\Str as StrHelper;
 use Illuminate\Validation\ValidationException;
 
 /**
@@ -114,7 +114,7 @@ class PlaceOrder
                     'delivery_zone_id' => $type === 'delivery' ? $deliveryZone?->id : null,
                     'delivery_fee_minor' => $deliveryFeeMinor,
                     'delivery_address' => $type === 'delivery' ? $deliveryAddress : null,
-                    'tracking_token' => $channel === 'online' ? (string) Str::uuid() : null,
+                    'tracking_token' => $channel === 'online' ? (string) StrHelper::uuid() : null,
                     'channel' => $channel,
                     'type' => $type,
                     'business_date' => BusinessDate::forBranch($branch),
