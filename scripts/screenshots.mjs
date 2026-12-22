@@ -280,6 +280,13 @@ await shot(page, 'kot');
   for (let attempt = 0; attempt < 3 && !panelVisible; attempt++) {
     await page.getByRole('button', { name: /T1/ }).first().click();
     await page.waitForTimeout(800);
+    // On this branch the current order starts empty for the QR
+    // session; add an item so invoice issuance has lines to bill.
+    const menuItem = page.locator('button', { hasText: 'Chicken Biryani' }).first();
+    if (await menuItem.isVisible().catch(() => false)) {
+      await menuItem.click();
+      await page.waitForTimeout(800);
+    }
     const issueButton = page.getByRole('button', { name: 'Issue invoice' });
     if (await issueButton.isVisible().catch(() => false)) {
       await issueButton.click();
