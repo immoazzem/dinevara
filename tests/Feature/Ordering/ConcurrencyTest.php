@@ -1,8 +1,10 @@
 <?php
 
+use App\Modules\Billing\Actions\BillingActions;
 use App\Modules\Floor\Actions\TableSessionActions;
 use App\Modules\Floor\Models\DiningTable;
 use App\Modules\Floor\Models\TableSession;
+use App\Modules\Kitchen\Actions\KitchenActions;
 use App\Modules\Menu\Models\Category;
 use App\Modules\Menu\Models\Product;
 use App\Modules\Ordering\Actions\PlaceOrder;
@@ -171,4 +173,54 @@ test('concurrent duplicate service requests yield exactly one open row', functio
     $ids = array_unique(array_map(fn ($r) => str_replace('request:', '', $r), $results));
     expect(ServiceRequest::where('table_session_id', $session->id)->where('type', 'waiter')->whereIn('status', ['open', 'acknowledged'])->count())->toBe(1)
         ->and($ids)->toHaveCount(1);
+});
+
+test('concurrent order placement cannot strand uninvoiced items on a closed session', function () {
+    [$tenant, $table, $kacchi] = concurrencyWorld();
+    $branch = $table->branch;
+    $session = app(TableSessionActions::class)->open($table, 2, null, 'staff');
+
+    // Settle the session completely: order, serve, invoice, pay.
+    $order = app(PlaceOrder::class)->execute($branch, [['product_id' => $kacchi->id, 'qty' => 1]], 'closure-race-seed-'.uniqid(), $session);
+    foreach ($order->kitchenTickets as $ticket) {
+        foreach ($ticket->items as $ticketItem) {
+            app(KitchenActions::class)->startItem($ticketItem);
+            app(KitchenActions::class)->readyItem($ticketItem->fresh());
+            app(KitchenActions::class)->serveItem($ticketItem->fresh());
+        }
+    }
+    $invoice = app(BillingActions::class)->issueForSession($session);
+    app(BillingActions::class)->recordPayment(
+        $branch, 'card', $invoice->total_minor, [$invoice->id => $invoice->total_minor], 'closure-race-pay-'.uniqid(),
+    );
+
+    // Race: one child closes, the other places a new order. The
+    // session row lock serializes them — either the order lands
+    // first and closure is blocked by the coverage guard, or
+    // closure lands first and order placement is rejected.
+    $results = runConcurrently(2, function (int $i) use ($branch, $kacchi, $session) {
+        app(TenantContext::class)->set($session->tenant()->firstOrFail());
+        try {
+            if ($i === 0) {
+                app(TableSessionActions::class)->close($session->fresh(), null);
+
+                return 'closed';
+            }
+            app(PlaceOrder::class)->execute($branch, [['product_id' => $kacchi->id, 'qty' => 1]], 'closure-race-order-'.uniqid(), $session->fresh());
+
+            return 'ordered';
+        } catch (ValidationException) {
+            return 'rejected';
+        }
+    });
+
+    sort($results);
+    $fresh = $session->fresh();
+    // Exactly one side wins; never both, never neither.
+    expect(in_array($results, [['closed', 'rejected'], ['ordered', 'rejected']], true))->toBeTrue();
+    if ($fresh->status === 'closed') {
+        expect($fresh->hasCompleteFinancialCoverage())->toBeTrue();
+    } else {
+        expect($fresh->hasCompleteFinancialCoverage())->toBeFalse();
+    }
 });
