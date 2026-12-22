@@ -308,6 +308,12 @@ class BillingActions
     public function voidInvoice(Invoice $invoice, string $reason, TenantMembership $actor): Invoice
     {
         return DB::transaction(function () use ($invoice, $reason, $actor) {
+            // Lock the table session first (same order as
+            // TableSessionActions::close) so a void cannot race a
+            // closure coverage check and silently uncover items.
+            if ($invoice->table_session_id !== null) {
+                TableSession::query()->lockForUpdate()->find($invoice->table_session_id);
+            }
             $locked = Invoice::query()->lockForUpdate()->findOrFail($invoice->id);
 
             if ($locked->status === 'voided') {
