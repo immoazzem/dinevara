@@ -32,7 +32,7 @@ authorized by technical acceptance.
   review of `cecef2f`: served uninvoiced items could close
   normally; restored T1 QR payment journey accepted
 - [ ] V1 release-hardening PR merged and CI-green —
-  PR: PENDING, CI: PENDING (parent to fill); covers voided
+  PR #40, CI run #314 (`51115072320`) green, awaiting owner approval to merge; covers voided
   even-split recovery by exact residual reissuance,
   refunded-invoice immutability (no void with payment/
   refund history), session-first lock order in

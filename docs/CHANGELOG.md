@@ -42,7 +42,7 @@
 
 - PR #39 accepted on independent review and merged to main
   at `f1f25df` (branch preserved). Release-hardening follow-up
-  (this change; PR/CI PENDING): voiding one even-split share
+  (PR #40, CI run #314 green, awaiting merge approval): voiding one even-split share
   no longer strands a partially covered item — issuance is
   coverage-aware and reissues the voided share exactly
   (identical discount/service/VAT/lines) when the residual
