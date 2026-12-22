@@ -3,6 +3,7 @@
 namespace App\Modules\Customers;
 
 use App\Modules\Customers\Models\CustomerOtp;
+use Carbon\Carbon;
 use Illuminate\Support\Facades\Hash;
 
 /**
@@ -42,7 +43,7 @@ class OtpService
             ->latest('id')
             ->first();
 
-        if ($otp === null || $otp->expires_at->isPast() || $otp->attempts >= self::MAX_ATTEMPTS) {
+        if ($otp === null || Carbon::parse((string) $otp->expires_at)->isPast() || $otp->attempts >= self::MAX_ATTEMPTS) {
             return false;
         }
 
