@@ -12,9 +12,11 @@ use App\Modules\Ordering\Actions\PlaceOrder;
 use App\Modules\Platform\Models\Tenant;
 use App\Modules\Tenancy\TenantContext;
 use Database\Seeders\ScreenshotSeeder;
+use Illuminate\Database\Eloquent\ModelNotFoundException;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 use Livewire\Livewire;
+use Symfony\Component\HttpKernel\Exception\HttpException;
 
 /**
  * Floor-plan merge interface (Phase 2B corrective pass): merging
@@ -65,9 +67,17 @@ test('floor plan actions reject tables outside the branch scope', function () {
     [$t1, $t2] = floorMergeWorld();
     $banani = DiningTable::withoutTenantScope()->where('name', 'T1')->orderByDesc('id')->firstOrFail();
 
-    Livewire::test(FloorPlan::class)
-        ->call('selectTable', $banani->id)
-        ->assertNotFound();
+    // Call through the component instance: Livewire's testable
+    // assertNotFound() reads the last HTTP response, which is
+    // intermittently null when findOrFail aborts during an
+    // update request (CI run #312, PHP 8.6: "Call to a member
+    // function assertSuccessful() on null"). The instance call
+    // asserts the same branch-scope rejection deterministically,
+    // and that no table was selected.
+    $component = Livewire::test(FloorPlan::class)->instance();
+    expect(fn () => $component->selectTable($banani->id))
+        ->toThrow(ModelNotFoundException::class)
+        ->and($component->selectedTableId)->toBeNull();
 });
 
 test('floor plan requires the floor.session ability', function () {
@@ -77,9 +87,18 @@ test('floor plan requires the floor.session ability', function () {
     app(TenantContext::class)->setMembership($membership);
     $this->actingAs($kitchen);
 
-    Livewire::test(FloorPlan::class)
-        ->call('selectTable', $t1->id)
-        ->assertForbidden();
+    // Same deterministic instance-call pattern as the
+    // branch-scope test: assertForbidden() on the testable
+    // depends on last-response state that abort(403) during an
+    // update does not reliably populate.
+    $component = Livewire::test(FloorPlan::class)->instance();
+    try {
+        $component->selectTable($t1->id);
+        $this->fail('Expected a 403 abort for the kitchen role.');
+    } catch (HttpException $e) {
+        expect($e->getStatusCode())->toBe(403);
+    }
+    expect($component->selectedTableId)->toBeNull();
 });
 
 test('merge is rejected when either session has an unpaid invoice', function () {
