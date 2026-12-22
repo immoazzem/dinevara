@@ -264,11 +264,19 @@ await shot(page, 'kot');
   // Merge interface: open T2, merge it into T1, orders stay put.
   // Floor-plan tables are absolutely positioned and can overlap, so
   // click the T2 card directly rather than by hit-test.
-  await page.locator('button', { hasText: 'T2' }).first().click({ force: true });
-  await page.waitForTimeout(600);
-  await page.getByRole('button', { name: 'Open table' }).click({ force: true });
-  await page.waitForTimeout(800);
-  await page.locator('select[wire\\:model="mergeToId"]').selectOption({ label: 'T1' });
+  const mergeSelect = page.locator('select[wire\\:model="mergeToId"]');
+  for (let attempt = 0; attempt < 4; attempt++) {
+    await page.locator('button', { hasText: 'T2' }).first().click({ force: true });
+    await page.waitForTimeout(800);
+    const openButton = page.getByRole('button', { name: 'Open table' });
+    if (await openButton.isVisible().catch(() => false)) {
+      await openButton.click({ force: true });
+      await page.waitForTimeout(1000);
+    }
+    if (await mergeSelect.isVisible().catch(() => false)) break;
+    if (attempt === 3) await requireVisible(page, mergeSelect, 'floor plan merge select');
+  }
+  await mergeSelect.selectOption({ label: 'T1' });
   await page.getByRole('button', { name: 'Merge', exact: true }).click({ force: true });
   await page.waitForTimeout(800);
   await requireVisible(page, page.getByText('Sessions merged.').first(), 'floor plan merge');
