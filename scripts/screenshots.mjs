@@ -293,6 +293,13 @@ await shot(page, 'kot');
       await menuItem.click();
       await page.waitForTimeout(800);
     }
+    // Cart lines are not an order yet; fire to kitchen so the
+    // session has a placed order to invoice.
+    const fireButton = page.getByRole('button', { name: 'Fire to kitchen' });
+    if (await fireButton.isVisible().catch(() => false)) {
+      await fireButton.click();
+      await page.waitForTimeout(1200);
+    }
     const issueButton = page.getByRole('button', { name: 'Issue invoice' });
     if (await issueButton.isVisible().catch(() => false)) {
       await issueButton.click();
