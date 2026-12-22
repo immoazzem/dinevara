@@ -382,9 +382,6 @@ await shot(page, 'kot');
   }
   await page.waitForTimeout(600);
 
-  // Note: session merge UI landed in the Phase 2B corrective
-  // branch, not this portfolio branch, so it is not captured here.
-
   // POS: the earlier Z-report section closed the register, so
   // reopen it before accepting the QR cash payment.
   await goto(page, '/staff/pos-screen', 'pos qr payment');
@@ -397,72 +394,63 @@ await shot(page, 'kot');
   const zBefore = await page.locator('[data-testid="z-report"]').locator('..').innerText().catch(() => '');
   const collectedBefore = parseMoney(zBefore.match(/Collected\s*৳([\d,]+\.\d{2})/)?.[1]);
 
-  let panelVisible = false;
-  for (let attempt = 0; attempt < 3 && !panelVisible; attempt++) {
-    // Seeded occupied sessions are already bill_requested, which
-    // this branch's bill() cannot re-request; selecting a free
-    // table opens a fresh session to bill instead.
-    await page.locator('button', { hasText: 'T2' }).first().click({ force: true });
-    await page.waitForTimeout(800);
-    await page.getByText(/Table session/).first().waitFor({ state: 'visible', timeout: 8000 }).catch(() => {});
-    // On this branch the current order starts empty for the QR
-    // session; add an item so invoice issuance has lines to bill.
-    const menuItem = page.getByRole('button', { name: /Butter Naan/ }).first();
-    if (await menuItem.isVisible().catch(() => false)) {
-      await menuItem.click();
-      await page.waitForTimeout(800);
-    }
-    // Cart lines are not an order yet; fire to kitchen so the
-    // session has a placed order to invoice.
-    const fireButton = page.getByRole('button', { name: 'Fire to kitchen' });
-    if (await fireButton.isVisible().catch(() => false)) {
-      await fireButton.click();
-      await page.waitForTimeout(1200);
-    }
-    const issueButton = page.getByRole('button', { name: 'Issue invoice' });
-    if (await issueButton.isVisible().catch(() => false)) {
-      await issueButton.click();
-      await page.waitForTimeout(1200);
-    }
-    panelVisible = await page.locator('[data-testid="payment-panel"]').isVisible().catch(() => false);
-    if (!panelVisible && attempt < 2) {
-      console.log(`qr payment panel attempt ${attempt + 1} failed, retrying`);
-      await goto(page, '/staff/pos-screen', 'pos qr payment retry');
-      await page.waitForTimeout(800);
-    }
-  }
-  if (!panelVisible) {
-    console.log('POS page text at failure:', (await page.locator('body').innerText()).slice(0, 2000));
-  }
+  // Same-session journey (v1 release corrective): select the
+  // original QR table T1 in POS. Its session is already
+  // bill_requested by the guest; ensureBillRequested on merged
+  // main makes Issue invoice work without re-requesting.
+  await page.locator('button', { hasText: 'T1' }).filter({ hasText: 'Occupied' }).first().click({ force: true });
+  await page.waitForTimeout(800);
+  const orderPanelText = await page.locator('[data-testid="order-panel"]').innerText();
+  const sessionMatch = orderPanelText.match(/Table session #(\d+) · bill_requested/);
+  if (!sessionMatch) fail('qr session selected in pos', orderPanelText.slice(0, 300));
+  const qrSessionId = sessionMatch[1];
+  // The billable items on this session are the QR order itself.
+  await requireVisible(page, page.locator('[data-testid="split-by-items"]').getByText(/মাটন কাচ্চি বিরিয়ানি × 1/), 'qr item billable on original session');
+
+  await page.getByRole('button', { name: 'Issue invoice' }).click();
+  await page.waitForTimeout(1200);
   await requireVisible(page, '[data-testid="payment-panel"]', 'qr payment panel');
   await shot(page, 'pos-qr-payment');
 
-  // Capture the actual invoice being paid; the Close Table button
-  // alone proves nothing.
+  // The invoice covers the original QR order exactly: Mutton
+  // Kacchi Biryani 450.00 + Extra egg 30.00 = subtotal 480.00,
+  // 5% service charge 24.00, VAT inclusive, total 504.00.
   const panelText = await page.locator('[data-testid="payment-panel"]').innerText();
   const invoiceNo = panelText.match(/Invoice #(\S+)/)?.[1];
   const invoiceTotal = panelText.match(/Total\s*৳([\d,]+\.\d{2})/)?.[1];
   const receiptHref = await page.locator('[data-testid="payment-panel"] a', { hasText: 'Print receipt' }).getAttribute('href');
-  if (!invoiceNo || !invoiceTotal || !receiptHref) fail('qr invoice capture', 'invoice number, total or receipt link missing');
+  if (!invoiceNo || !receiptHref) fail('qr invoice capture', 'invoice number or receipt link missing');
+  for (const [label, pattern] of [
+    ['qr invoice item', /Mutton Kacchi Biryani × 1/],
+    ['qr invoice modifier', /অতিরিক্ত ডিম · ৳30\.00/],
+    ['qr invoice line total', /৳480\.00/],
+    ['qr invoice subtotal', /Subtotal\s*৳480\.00/],
+    ['qr invoice service charge', /Service charge\s*৳24\.00/],
+    ['qr invoice total', /Total\s*৳504\.00/],
+    ['qr invoice balance', /Balance\s*৳504\.00/],
+  ]) {
+    if (!pattern.test(panelText)) fail(label, panelText.slice(0, 400));
+  }
+  if (invoiceTotal !== '504.00') fail('qr invoice exact total', `total=${invoiceTotal}`);
 
   await page.getByRole('button', { name: 'Take payment' }).click();
   await page.waitForTimeout(1200);
 
-  // Paid in full: no further payment offered, and the panel (when
-  // it stays on screen) shows a zero balance. The receipt below
-  // carries the authoritative paid/zero-balance assertions.
+  // Paid in full and the original session auto-closes: coverage
+  // is complete, fulfilment terminal, balance zero.
+  await requireVisible(page, page.getByText('Table closed.').first(), 'qr session auto-closed after payment');
   if (await page.getByRole('button', { name: 'Take payment' }).count()) fail('qr payment completed', 'Take payment still offered after paying');
-  if (await page.locator('[data-testid="payment-panel"]').count()) {
-    const paidPanel = await page.locator('[data-testid="payment-panel"]').innerText();
-    if (!/Balance\s*৳0\.00/.test(paidPanel)) fail('qr invoice zero balance', paidPanel.slice(0, 200));
-  }
 
-  // The receipt is the same invoice, fully paid, with the modifier.
+  // The receipt is the same invoice, fully paid, with the
+  // original item and modifier at the exact amounts.
   await goto(page, receiptHref, 'qr receipt');
   await requireVisible(page, page.getByText(invoiceNo).first(), 'qr receipt invoice number');
+  await requireVisible(page, page.getByText(/Extra egg|অতিরিক্ত ডিম/).first(), 'qr receipt modifier');
   const receiptText = await page.locator('body').innerText();
-  if (!new RegExp(`Paid\\s*৳${invoiceTotal.replace('.', '\\.')}`).test(receiptText)) fail('qr receipt paid amount', receiptText.slice(0, 200));
-  if (!/Balance\s*৳0\.00/.test(receiptText)) fail('qr receipt zero balance', receiptText.slice(0, 200));
+  if (!/Mutton Kacchi Biryani/.test(receiptText)) fail('qr receipt item', receiptText.slice(0, 300));
+  if (!/৳480\.00/.test(receiptText)) fail('qr receipt line total', receiptText.slice(0, 300));
+  if (!/Paid\s*৳504\.00/.test(receiptText)) fail('qr receipt paid amount', receiptText.slice(0, 300));
+  if (!/Balance\s*৳0\.00/.test(receiptText)) fail('qr receipt zero balance', receiptText.slice(0, 300));
   await shot(page, 'qr-receipt');
 
   // Fulfilment is complete: the expo board no longer lists T1.
@@ -471,16 +459,16 @@ await shot(page, 'kot');
   await page.waitForTimeout(600);
   if (await page.getByText('T1', { exact: true }).count()) fail('qr fulfilment complete', 'T1 still on expo board');
 
-  // Close the table for real and verify it is free on the plan.
-  await goto(page, '/staff/pos-screen', 'pos qr close');
-  await page.getByRole('button', { name: /T1/ }).first().click();
-  await page.waitForTimeout(800);
-  await page.getByRole('button', { name: 'Close table' }).click();
-  await page.waitForTimeout(1000);
+  // The specific original table T1 is free on the floor plan
+  // (asserted on the T1 card itself, not a global first match).
   await goto(page, '/staff/floor-plan', 'floor plan after qr close');
-  await page.locator('button', { hasText: 'T1' }).first().click({ force: true });
+  const t1Card = page.locator('button', { hasText: 'T1' }).first();
+  await requireVisible(page, t1Card.filter({ hasText: 'Free' }), 'qr table T1 closed and free');
+  if (await page.locator('button', { hasText: 'T1' }).filter({ hasText: /Occupied|Bill requested|Settling/ }).count()) {
+    fail('qr table T1 still occupied', `session #${qrSessionId} did not close`);
+  }
+  await t1Card.click({ force: true });
   await page.waitForTimeout(600);
-  await requireVisible(page, page.getByText('Free').first(), 'qr table closed and free');
   await shot(page, 'floor-plan-closed');
 
   // Reconciliation: Collected grew by exactly the QR invoice total,

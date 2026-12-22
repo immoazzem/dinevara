@@ -3,8 +3,10 @@
 namespace App\Modules\Floor\Models;
 
 use App\Modules\Billing\Models\Invoice;
+use App\Modules\Billing\Models\InvoiceLine;
 use App\Modules\Identity\Models\TenantMembership;
 use App\Modules\Ordering\Models\Order;
+use App\Modules\Ordering\Models\OrderItem;
 use App\Modules\Tenancy\BelongsToTenant;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
@@ -69,6 +71,54 @@ class TableSession extends Model
             ->where('status', '!=', 'voided')
             ->where('balance_minor_cache', '>', 0)
             ->exists();
+    }
+
+    /**
+     * Chargeable items not yet covered by valid invoice lines
+     * (v1 release corrective, 2026-12-22): every non-voided item
+     * with a positive line total on a non-cancelled order must be
+     * covered, paisa for paisa, by invoice lines on non-voided
+     * invoices before normal closure. Even-split shares sum to
+     * the item total, item-split and full invoices cover it
+     * whole; a voided invoice satisfies nothing. Zero-price
+     * (complimentary-equivalent) lines need no coverage — there
+     * is no separate complimentary flag in the schema.
+     *
+     * @return array<int, array{item_id: int, uncovered_minor: int}>
+     */
+    public function uncoveredChargeableItems(): array
+    {
+        $items = OrderItem::query()
+            ->whereIn('order_id', $this->orders()->where('order_status', '!=', 'cancelled')->select('id'))
+            ->whereNull('voided_at')
+            ->where('line_total_minor', '>', 0)
+            ->orderBy('id')
+            ->get(['id', 'line_total_minor']);
+        if ($items->isEmpty()) {
+            return [];
+        }
+
+        $covered = InvoiceLine::query()
+            ->whereIn('order_item_id', $items->pluck('id'))
+            ->whereHas('invoice', fn ($q) => $q->where('status', '!=', 'voided'))
+            ->groupBy('order_item_id')
+            ->selectRaw('order_item_id, SUM(line_total_minor) as covered_minor')
+            ->pluck('covered_minor', 'order_item_id');
+
+        $uncovered = [];
+        foreach ($items as $item) {
+            $shortfall = (int) $item->line_total_minor - (int) ($covered[$item->id] ?? 0);
+            if ($shortfall > 0) {
+                $uncovered[] = ['item_id' => (int) $item->id, 'uncovered_minor' => $shortfall];
+            }
+        }
+
+        return $uncovered;
+    }
+
+    public function hasCompleteFinancialCoverage(): bool
+    {
+        return $this->uncoveredChargeableItems() === [];
     }
 
     /**

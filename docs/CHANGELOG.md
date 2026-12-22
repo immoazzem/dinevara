@@ -1,5 +1,43 @@
 # Changelog
 
+## 2026-12-22 — v1 stack merged to main; session-closure financial guard
+
+- Repository made public on 2026-12-22 at MH's instruction.
+  Public-repository Actions minutes are not billing-blocked, so
+  CI ran the same day. First runs failed on three issues: a new
+  league/commonmark advisory (GHSA-3jp3-hwvj-8g9p) tripping
+  `composer audit`, a Vite-manifest gap in the Redis resilience
+  job, and a Playwright screenshots timeout on PR #30.
+- CI corrective pass (MH-authorized, v1 functionality frozen):
+  league/commonmark updated 2.10.13 → 2.11.1 (`composer audit`
+  clean), Redis job builds frontend assets, Pint/Larastan fixes
+  on #32–#37, merge conflicts on #33/#35 resolved, screenshot
+  script repaired. All nine PRs CI-green on 2026-12-22
+  (#38: 260 tests / 1187 assertions in CI, matching local).
+- All nine PRs merged into `main` on 2026-12-22 evening in
+  dependency order: #31 `30afd3d` → #30 `3969a75` → #32
+  `f8942a5` → #33 `6b5e805` → #34 `e03ea5d` → #35 `70d5f2e` →
+  #36 `be7baee` → #37 `0a770a0` → #38 `57a0d3e`, plus
+  `cecef2f` (stale screenshot assertion removed on main).
+  Main CI run #310 (`51081964422`) green: PHP 8.5/8.6,
+  Redis resilience, backup/restore drill, Playwright.
+- Independent ChatGPT review of main `cecef2f` / CI #310
+  accepted the merge, dependency correction, OTP conflict
+  resolution and CI recovery, and found one financial defect:
+  a served session with uninvoiced chargeable items could
+  close normally, stranding revenue (`hasUnpaidInvoices()`
+  checked only existing invoices). Fixed in this corrective:
+  normal closure now requires complete financial coverage
+  (every chargeable non-voided item covered by valid invoice
+  lines), checked transactionally under the session row lock;
+  manager/owner override requires a reason and records an
+  audit event with the uncovered items. The QR screenshot
+  journey again proves the same-session flow end to end
+  (T1 QR order ৳480.00 → invoice ৳504.00 → paid → receipt
+  with modifier → T1 free → reconciliation +৳504.00).
+  Corrective PR: #39, CI run #311 (`51089901840`) green. v1.0.0 not tagged yet; Phase 3 design
+  remains frozen, implementation not authorized.
+
 ## 2026-12-20 — Dinevara v1 technical implementation accepted
 
 - MH officially accepted Phase 2C and the v1 technical

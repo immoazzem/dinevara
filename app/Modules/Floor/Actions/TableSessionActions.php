@@ -134,14 +134,18 @@ class TableSessionActions
     }
 
     /**
-     * Close only when settlement is complete. Unpaid-invoice guard is
-     * enforced by the Billing module hook (method_exists check keeps the
-     * Floor module independent until Billing lands).
-     */
-    /**
-     * Spec 8.2: a session closes only when fulfilment is terminal and
-     * invoices are paid/voided. A manager (or owner) may override either
-     * condition explicitly, with a recorded reason.
+     * Spec 8.2 + v1 release corrective (2026-12-22): a session
+     * closes normally only when fulfilment is terminal, every
+     * chargeable item is covered by valid (non-voided) invoice
+     * lines, and those invoices are settled. Checking only
+     * existing unpaid invoices let a served session with
+     * uninvoiced items close and strand the revenue. The session
+     * row lock serializes this check against concurrent order
+     * placement (PlaceOrder locks the session), invoicing
+     * (BillingActions locks the session) and invoice voiding
+     * (voidInvoice locks the session), so coverage cannot change
+     * between check and closure. A manager (or owner) may
+     * override explicitly, with a mandatory recorded reason.
      */
     public function close(TableSession $session, ?TenantMembership $actor, bool $managerOverride = false, ?string $overrideReason = null): TableSession
     {
@@ -156,18 +160,30 @@ class TableSessionActions
                 throw ValidationException::withMessages(['session' => 'Only a manager or owner may override session close conditions.']);
             }
 
-            if (! $managerOverride && $locked->hasUnpaidInvoices()) {
-                throw ValidationException::withMessages(['session' => 'Session has unpaid invoices; settle or void them first.']);
+            if ($managerOverride && trim((string) $overrideReason) === '') {
+                throw ValidationException::withMessages(['session' => 'A manager override requires a reason.']);
             }
+
+            $uncovered = $locked->uncoveredChargeableItems();
 
             if (! $managerOverride && ! $locked->fulfilmentTerminal()) {
                 throw ValidationException::withMessages(['session' => 'Kitchen fulfilment is not complete; the table stays open until everything is served.']);
             }
 
+            if (! $managerOverride && $locked->hasUnpaidInvoices()) {
+                throw ValidationException::withMessages(['session' => 'Session has unpaid invoices; settle or void them first.']);
+            }
+
+            if (! $managerOverride && $uncovered !== []) {
+                $total = array_sum(array_column($uncovered, 'uncovered_minor'));
+                throw ValidationException::withMessages(['session' => 'Session has uninvoiced chargeable items (৳'.number_format($total / 100, 2).' not covered by any invoice); invoice them before closing.']);
+            }
+
             $locked->forceFill(['status' => 'closed', 'closed_at' => now(), 'version' => $locked->version + 1])->save();
             $locked->recordEvent('closed', $locked->table_id, null, $actor?->id, [
                 'manager_override' => $managerOverride,
-                'override_reason' => $managerOverride ? $overrideReason : null,
+                'override_reason' => $managerOverride ? trim((string) $overrideReason) : null,
+                'uncovered_items' => $managerOverride ? $uncovered : [],
             ]);
             DiningTable::find($locked->table_id)?->refreshStatusCache();
 

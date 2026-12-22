@@ -540,6 +540,11 @@ class PosScreen extends Component
         }
 
         $session = TableSession::query()->findOrFail($invoice->table_session_id);
+        if (! $session->hasCompleteFinancialCoverage()) {
+            $this->message = 'Payment recorded.'.$change.' Other items on this table are not invoiced yet — table stays open.';
+
+            return;
+        }
         if ($session->hasUnpaidInvoices()) {
             $this->message = 'Payment recorded.'.$change.' Other invoices on this table are still open.';
 
@@ -586,7 +591,7 @@ class PosScreen extends Component
                 $session,
                 app(TenantContext::class)->membership(),
                 managerOverride: true,
-                overrideReason: $this->overrideReason !== '' ? $this->overrideReason : 'Manager override at POS',
+                overrideReason: $this->overrideReason,
             );
             $this->message = 'Table closed by manager override.';
             $this->sessionId = null;
