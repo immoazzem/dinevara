@@ -1,0 +1,77 @@
+captured pos-modifier-picker
+no overflow (pos desktop 1440): 1440 <= 1440
+captured pos-desktop
+captured pos-split-billing
+captured pos-payment
+captured split-receipt
+captured cash-management
+captured cash-zreport
+no overflow (kds desktop 1440): 1440 <= 1440
+captured kitchen-display-desktop
+captured receipt
+captured kot
+no overflow (qr menu 390): 390 <= 390
+captured qr-menu-mobile
+captured qr-cart-mobile
+captured qr-tracking-mobile
+captured kds-stations
+captured kds-expo
+captured qr-tracking-served
+captured floor-plan
+captured floor-plan-merged
+captured pos-qr-payment
+captured qr-receipt
+captured floor-plan-closed
+captured qr-reconciliation
+captured filament-menu-admin
+captured product-editor-tags
+captured filament-table-sessions
+no overflow (pos 360): 360 <= 360
+no overflow (kds 360): 360 <= 360
+no overflow (pos 390): 390 <= 390
+captured pos-mobile
+no overflow (kds 390): 390 <= 390
+captured kitchen-display-mobile
+no overflow (pos 412): 412 <= 412
+no overflow (kds 412): 412 <= 412
+no overflow (pos 768): 768 <= 768
+no overflow (kds 768): 768 <= 768
+no overflow (public home desktop 1440): 1440 <= 1440
+captured public-home-desktop
+captured public-home-visit
+no overflow (public menu desktop 1440): 1440 <= 1440
+captured public-menu-desktop
+captured public-menu-english
+captured public-item
+captured cms-site-contents
+captured cms-media-library
+no overflow (public home 360): 360 <= 360
+no overflow (public menu 360): 360 <= 360
+no overflow (public home 390): 390 <= 390
+captured public-home-mobile
+no overflow (public menu 390): 390 <= 390
+captured public-menu-mobile
+no overflow (public home 412): 412 <= 412
+no overflow (public menu 412): 412 <= 412
+no overflow (public home 768): 768 <= 768
+no overflow (public menu 768): 768 <= 768
+captured public-menu-banani
+captured public-item-banani
+captured cms-edit-content
+captured cms-preview
+captured public-home-published
+captured cms-media-uploaded
+captured online-order-mobile
+captured online-tracking-mobile
+captured reservation-booking-mobile
+captured reservation-manage-mobile
+captured customer-account-mobile
+captured customer-loyalty-mobile
+captured staff-online-orders
+captured staff-reservations
+captured reports-dashboard
+captured reports-financial
+captured reports-peak-hours
+PERF mobile home: domContentLoaded=223ms load=279ms bytes=164062 requests=4
+PERF mobile menu: domContentLoaded=229ms load=272ms bytes=157476 requests=4
+Visual CI validation passed.
