@@ -44,7 +44,7 @@ class BillingActions
                 throw ValidationException::withMessages(['session' => 'No billable items on this session.']);
             }
 
-            return $this->issueInvoice($session->branch()->firstOrFail(), $items, $discountBp, $discountMinor, $session, null, $customerLabel);
+            return $this->issueInvoice($session->branch()->firstOrFail(), $items, $discountBp, $discountMinor, $session, null, $customerLabel, 0);
         });
     }
 
@@ -59,7 +59,7 @@ class BillingActions
                 throw ValidationException::withMessages(['order' => 'No billable items on this order.']);
             }
 
-            return $this->issueInvoice($order->branch()->firstOrFail(), $items, $discountBp, $discountMinor, $order->tableSession()->first(), $order, $customerLabel);
+            return $this->issueInvoice($order->branch()->firstOrFail(), $items, $discountBp, $discountMinor, $order->tableSession()->first(), $order, $customerLabel, (int) $order->delivery_fee_minor);
         });
     }
 
@@ -502,7 +502,7 @@ class BillingActions
      *
      * @return array{subtotal: int, discount: int, service: int, vat: int, total: int, line_discounts: array<int, int>, line_vats: array<int, int>}
      */
-    private function computeTotals($items, ?int $discountBp, ?int $discountMinor): array
+    private function computeTotals($items, ?int $discountBp, ?int $discountMinor, int $deliveryFeeMinor = 0): array
     {
         $subtotal = (int) $items->sum('line_total_minor');
         $discount = $discountMinor ?? ($discountBp ? Money::of($subtotal)->percentage($discountBp)->minor : 0);
@@ -523,20 +523,27 @@ class BillingActions
 
         $lineVats = Money::of($vat)->allocate($items->pluck('line_total_minor')->all());
 
+        // Delivery fee is added after tax/service: it is a pass-through
+        // charge, not part of the taxable food total (P2C-02).
+        $total += $deliveryFeeMinor;
+
         return [
             'subtotal' => $subtotal,
             'discount' => $discount,
             'service' => $service,
             'vat' => $vat,
+            'delivery' => $deliveryFeeMinor,
             'total' => $total,
             'line_discounts' => array_map(fn (Money $m) => $m->minor, $lineDiscounts),
             'line_vats' => array_map(fn (Money $m) => $m->minor, $lineVats),
         ];
     }
 
-    private function issueInvoice(Branch $branch, $items, ?int $discountBp, ?int $discountMinor, ?TableSession $session, ?Order $order, ?string $customerLabel): Invoice
+    private function issueInvoice(Branch $branch, $items, ?int $discountBp, ?int $discountMinor, ?TableSession $session, ?Order $order, ?string $customerLabel, int $deliveryFeeMinor = 0): Invoice
     {
-        return $this->issueInvoiceWithTotals($branch, $items, $this->computeTotals($items, $discountBp, $discountMinor), $session, $order, $customerLabel);
+        $totals = $this->computeTotals($items, $discountBp, $discountMinor, $deliveryFeeMinor);
+
+        return $this->issueInvoiceWithTotals($branch, $items, $totals, $session, $order, $customerLabel);
     }
 
     private function issueInvoiceWithTotals(Branch $branch, $items, array $totals, ?TableSession $session, ?Order $order, ?string $customerLabel): Invoice
@@ -607,6 +614,7 @@ class BillingActions
             'discount_minor' => $totals['discount'],
             'service_charge_minor' => $totals['service'],
             'vat_minor' => $totals['vat'],
+            'delivery_fee_minor' => $totals['delivery'] ?? 0,
             'total_minor' => $totalMinor,
             'paid_minor_cache' => 0,
             'balance_minor_cache' => $totalMinor,

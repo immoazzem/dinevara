@@ -5,12 +5,14 @@ namespace Database\Seeders;
 use App\Modules\Billing\Actions\BillingActions;
 use App\Modules\Billing\Actions\CashActions;
 use App\Modules\Billing\Models\CashRegister;
+use App\Modules\Customers\Models\Customer;
 use App\Modules\Floor\Actions\TableSessionActions;
 use App\Modules\Floor\Models\Branch;
 use App\Modules\Floor\Models\DiningTable;
 use App\Modules\Menu\Models\Modifier;
 use App\Modules\Menu\Models\Product;
 use App\Modules\Ordering\Actions\PlaceOrder;
+use App\Modules\Ordering\Models\DeliveryZone;
 use App\Modules\Platform\Models\Tenant;
 use App\Modules\Tenancy\TenantContext;
 use Illuminate\Database\Seeder;
@@ -35,6 +37,26 @@ class ScreenshotSeeder extends Seeder
 
         $register = CashRegister::create(['tenant_id' => $tenant->id, 'branch_id' => $branch->id, 'name' => 'Counter']);
         app(CashActions::class)->openRegister($register, 100000, null);
+
+        // Demo delivery zones (P2C-02) + a demo customer account.
+        foreach ([
+            ['Dhanmondi', 'ধানমন্ডি', 6000, 30000],
+            ['Gulshan', 'গুলশান', 8000, 50000],
+            ['Mirpur', 'মিরপুর', 7000, 40000],
+        ] as $i => [$en, $bn, $fee, $min]) {
+            DeliveryZone::create([
+                'tenant_id' => $tenant->id, 'branch_id' => $branch->id,
+                'name_en' => $en, 'name_bn' => $bn,
+                'fee_minor' => $fee, 'min_order_minor' => $min, 'sort_order' => $i,
+            ]);
+        }
+        $demoCustomer = Customer::create([
+            'tenant_id' => $tenant->id, 'name' => 'Demo Customer', 'phone' => '+8801700000000',
+        ]);
+        $demoCustomer->addresses()->create([
+            'tenant_id' => $tenant->id, 'label' => 'Home',
+            'address' => 'House 12, Road 5, Dhanmondi', 'zone' => 'Dhanmondi', 'is_default' => true,
+        ]);
 
         $biryani = Product::query()->where('name_en', 'Chicken Biryani')->firstOrFail();
         $kacchi = Product::query()->where('name_en', 'Mutton Kacchi Biryani')->firstOrFail();

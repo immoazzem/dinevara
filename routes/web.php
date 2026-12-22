@@ -2,6 +2,8 @@
 
 use App\Modules\Billing\Models\Invoice;
 use App\Modules\Cms\Http\PublicSiteController;
+use App\Modules\Customers\Livewire\CustomerAccount;
+use App\Modules\Customers\Livewire\CustomerAuth;
 use App\Modules\Floor\Livewire\FloorPlan;
 use App\Modules\Floor\Models\Branch;
 use App\Modules\Identity\Livewire\Login;
@@ -9,6 +11,9 @@ use App\Modules\Identity\Livewire\PinSwitch;
 use App\Modules\Identity\RolePermissions;
 use App\Modules\Kitchen\Livewire\KitchenDisplay;
 use App\Modules\Kitchen\Models\KitchenTicket;
+use App\Modules\Ordering\Livewire\OnlineOrder;
+use App\Modules\Ordering\Livewire\OnlineOrdersBoard;
+use App\Modules\Ordering\Livewire\OnlineTracking;
 use App\Modules\Ordering\Livewire\QrMenu;
 use App\Modules\Ordering\Livewire\QrTracking;
 use App\Modules\Pos\Livewire\PosScreen;
@@ -47,6 +52,15 @@ Route::prefix('r/{tenant}')->name('public.')->group(function () {
     Route::get('/', [PublicSiteController::class, 'home'])->name('home');
     Route::get('/menu', [PublicSiteController::class, 'menuPage'])->name('menu');
     Route::get('/menu/{product}', [PublicSiteController::class, 'item'])->name('item');
+
+    // Customer accounts (Phase 2C): phone-first OTP login.
+    Route::get('/login', CustomerAuth::class)->name('login')->middleware('throttle:30,1');
+    Route::get('/account', CustomerAccount::class)->name('account');
+
+    // Online pickup/delivery ordering (Phase 2C).
+    Route::get('/order', OnlineOrder::class)->name('order');
+    Route::get('/order/{token}', OnlineTracking::class)->name('order-tracking')->middleware('throttle:120,1');
+
 });
 
 // QR table ordering (Phase 2B): signed, table-bound guest links.
@@ -116,6 +130,9 @@ Route::middleware(['auth', 'tenant.resolve', 'tenant.member'])->group(function (
     Route::get('/staff/floor-plan', FloorPlan::class)
         ->middleware('can:order.place')
         ->name('staff.floor.plan');
+    Route::get('/staff/online-orders', OnlineOrdersBoard::class)
+        ->middleware('can:order.place')
+        ->name('staff.online.orders');
     Route::get('/print/receipt/{invoice}', function (Invoice $invoice, TenantContext $context) {
         abort_unless($invoice->tenant_id === $context->get()?->id, 404);
 

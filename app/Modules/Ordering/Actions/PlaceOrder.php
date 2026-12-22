@@ -2,17 +2,20 @@
 
 namespace App\Modules\Ordering\Actions;
 
+use App\Modules\Customers\Models\Customer;
 use App\Modules\Floor\Models\Branch;
 use App\Modules\Floor\Models\TableSession;
 use App\Modules\Identity\Models\TenantMembership;
 use App\Modules\Kitchen\Actions\KitchenActions;
 use App\Modules\Menu\Services\MenuService;
 use App\Modules\Ordering\Events\OrderPlaced;
+use App\Modules\Ordering\Models\DeliveryZone;
 use App\Modules\Ordering\Models\Order;
 use App\Support\BusinessDate;
 use App\Support\OutboxRecorder;
 use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Str as StrHelper;
 use Illuminate\Validation\ValidationException;
 
 /**
@@ -43,6 +46,9 @@ class PlaceOrder
         ?string $guestName = null,
         ?string $guestPhone = null,
         bool $fireToKitchen = true,
+        ?Customer $customer = null,
+        ?DeliveryZone $deliveryZone = null,
+        ?string $deliveryAddress = null,
     ): Order {
         if ($lines === []) {
             throw ValidationException::withMessages(['lines' => 'An order needs at least one line.']);
@@ -54,7 +60,7 @@ class PlaceOrder
         }
 
         try {
-            return DB::transaction(function () use ($branch, $lines, $idempotencyKey, $session, $actor, $channel, $type, $guestName, $guestPhone, $fireToKitchen) {
+            return DB::transaction(function () use ($branch, $lines, $idempotencyKey, $session, $actor, $channel, $type, $guestName, $guestPhone, $fireToKitchen, $customer, $deliveryZone, $deliveryAddress) {
                 if ($session) {
                     $locked = TableSession::query()->lockForUpdate()->findOrFail($session->id);
                     if (! $locked->isActive()) {
@@ -65,10 +71,40 @@ class PlaceOrder
                     }
                 }
 
+                if ($customer !== null && $customer->tenant_id !== $branch->tenant_id) {
+                    throw ValidationException::withMessages(['customer_id' => 'Customer belongs to another restaurant.']);
+                }
+
+                // Delivery rules (P2C-02): zone must belong to this
+                // branch and be active; the priced subtotal must meet
+                // the zone minimum before anything is written.
+                $deliveryFeeMinor = 0;
+                if ($type === 'delivery') {
+                    if ($deliveryZone === null || $deliveryZone->branch_id !== $branch->id || ! $deliveryZone->is_active) {
+                        throw ValidationException::withMessages(['delivery_zone_id' => 'Please choose a delivery area for this branch.']);
+                    }
+                    if ($deliveryAddress === null || trim($deliveryAddress) === '') {
+                        throw ValidationException::withMessages(['delivery_address' => 'A delivery address is required.']);
+                    }
+                    $subtotal = 0;
+                    foreach ($lines as $line) {
+                        $subtotal += $this->menu->priceLine($branch, (int) $line['product_id'], (int) $line['qty'], $line['modifiers'] ?? [])['line_total_minor'];
+                    }
+                    if ($subtotal < $deliveryZone->min_order_minor) {
+                        throw ValidationException::withMessages(['delivery_zone_id' => 'This area needs a minimum order of ৳'.number_format($deliveryZone->min_order_minor / 100, 2).'.']);
+                    }
+                    $deliveryFeeMinor = $deliveryZone->fee_minor;
+                }
+
                 $order = Order::create([
                     'tenant_id' => $branch->tenant_id,
                     'branch_id' => $branch->id,
                     'table_session_id' => $session?->id,
+                    'customer_id' => $customer?->id,
+                    'delivery_zone_id' => $type === 'delivery' ? $deliveryZone?->id : null,
+                    'delivery_fee_minor' => $deliveryFeeMinor,
+                    'delivery_address' => $type === 'delivery' ? $deliveryAddress : null,
+                    'tracking_token' => $channel === 'online' ? (string) StrHelper::uuid() : null,
                     'channel' => $channel,
                     'type' => $type,
                     'business_date' => BusinessDate::forBranch($branch),
