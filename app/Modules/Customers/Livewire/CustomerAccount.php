@@ -3,10 +3,13 @@
 namespace App\Modules\Customers\Livewire;
 
 use App\Modules\Customers\Models\Customer;
+use App\Modules\Floor\Actions\ReservationActions;
+use App\Modules\Floor\Models\Reservation;
 use App\Modules\Ordering\Models\Order;
 use App\Modules\Platform\Models\Tenant;
 use App\Modules\Tenancy\TenantContext;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Validation\ValidationException;
 use Livewire\Attributes\Layout;
 use Livewire\Attributes\Locked;
 use Livewire\Component;
@@ -90,8 +93,22 @@ class CustomerAccount extends Component
 
     public function setTab(string $tab): void
     {
-        $this->tab = in_array($tab, ['orders', 'addresses', 'profile'], true) ? $tab : 'orders';
+        $this->tab = in_array($tab, ['orders', 'reservations', 'addresses', 'profile'], true) ? $tab : 'orders';
         $this->notice = '';
+    }
+
+    public function cancelReservation(int $reservationId): void
+    {
+        $customer = $this->requireCustomer();
+        $reservation = Reservation::query()
+            ->where('customer_id', $customer->id)
+            ->findOrFail($reservationId);
+        try {
+            app(ReservationActions::class)->cancel($reservation);
+            $this->notice = $this->locale === 'en' ? 'Reservation cancelled.' : 'রিজার্ভেশন বাতিল হয়েছে।';
+        } catch (ValidationException $e) {
+            $this->notice = collect($e->errors())->flatten()->first() ?? '';
+        }
     }
 
     public function saveProfile(): void
@@ -219,6 +236,12 @@ class CustomerAccount extends Component
             'customer' => $customer,
             'orders' => $customer->orders()->with('items')->latest('placed_at')->limit(20)->get(),
             'addresses' => $customer->addresses()->orderByDesc('is_default')->orderBy('id')->get(),
+            'reservations' => Reservation::query()
+                ->where('customer_id', $customer->id)
+                ->with(['branch', 'table'])
+                ->orderByDesc('reserved_for')
+                ->limit(20)
+                ->get(),
         ]);
     }
 }

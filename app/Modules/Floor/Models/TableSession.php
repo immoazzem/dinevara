@@ -25,7 +25,7 @@ class TableSession extends Model
     public const ACTIVE_STATUSES = ['open', 'bill_requested', 'settling'];
 
     protected $fillable = [
-        'tenant_id', 'branch_id', 'table_id', 'business_date', 'status',
+        'tenant_id', 'branch_id', 'table_id', 'reservation_id', 'business_date', 'status',
         'guest_count', 'opened_by_membership_id', 'opened_at', 'closed_at', 'source',
     ];
 

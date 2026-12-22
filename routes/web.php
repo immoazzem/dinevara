@@ -5,6 +5,8 @@ use App\Modules\Cms\Http\PublicSiteController;
 use App\Modules\Customers\Livewire\CustomerAccount;
 use App\Modules\Customers\Livewire\CustomerAuth;
 use App\Modules\Floor\Livewire\FloorPlan;
+use App\Modules\Floor\Livewire\ReservationBooking;
+use App\Modules\Floor\Livewire\ReservationsBoard;
 use App\Modules\Floor\Models\Branch;
 use App\Modules\Identity\Livewire\Login;
 use App\Modules\Identity\Livewire\PinSwitch;
@@ -61,6 +63,9 @@ Route::prefix('r/{tenant}')->name('public.')->group(function () {
     Route::get('/order', OnlineOrder::class)->name('order');
     Route::get('/order/{token}', OnlineTracking::class)->name('order-tracking')->middleware('throttle:120,1');
 
+    // Reservations (Phase 2C): public booking + manage by token.
+    Route::get('/reserve', ReservationBooking::class)->name('reserve');
+    Route::get('/reserve/{token}', ReservationBooking::class)->name('reserve-manage')->middleware('throttle:60,1');
 });
 
 // QR table ordering (Phase 2B): signed, table-bound guest links.
@@ -133,6 +138,9 @@ Route::middleware(['auth', 'tenant.resolve', 'tenant.member'])->group(function (
     Route::get('/staff/online-orders', OnlineOrdersBoard::class)
         ->middleware('can:order.place')
         ->name('staff.online.orders');
+    Route::get('/staff/reservations', ReservationsBoard::class)
+        ->middleware('can:order.place')
+        ->name('staff.reservations');
     Route::get('/print/receipt/{invoice}', function (Invoice $invoice, TenantContext $context) {
         abort_unless($invoice->tenant_id === $context->get()?->id, 404);
 
