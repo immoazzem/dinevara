@@ -6,6 +6,8 @@ use App\Modules\Cms\Models\Media;
 use App\Modules\Cms\Models\SiteContent;
 use App\Modules\Cms\Policies\MediaPolicy;
 use App\Modules\Cms\Policies\SiteContentPolicy;
+use App\Modules\Customers\LogOtpSender;
+use App\Modules\Customers\OtpSender;
 use App\Modules\Floor\Models\Branch;
 use App\Modules\Floor\Policies\BranchPolicy;
 use App\Modules\Identity\Models\TenantMembership;
@@ -34,6 +36,10 @@ class AppServiceProvider extends ServiceProvider
     {
         // Scoped: a fresh tenant context per request / queue job.
         $this->app->scoped(TenantContext::class);
+
+        // Customer OTP delivery (P2C-01): log sender until an SMS
+        // gateway is configured.
+        $this->app->bind(OtpSender::class, LogOtpSender::class);
     }
 
     public function boot(): void

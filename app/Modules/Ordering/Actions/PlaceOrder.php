@@ -2,6 +2,7 @@
 
 namespace App\Modules\Ordering\Actions;
 
+use App\Modules\Customers\Models\Customer;
 use App\Modules\Floor\Models\Branch;
 use App\Modules\Floor\Models\TableSession;
 use App\Modules\Identity\Models\TenantMembership;
@@ -43,6 +44,7 @@ class PlaceOrder
         ?string $guestName = null,
         ?string $guestPhone = null,
         bool $fireToKitchen = true,
+        ?Customer $customer = null,
     ): Order {
         if ($lines === []) {
             throw ValidationException::withMessages(['lines' => 'An order needs at least one line.']);
@@ -54,7 +56,7 @@ class PlaceOrder
         }
 
         try {
-            return DB::transaction(function () use ($branch, $lines, $idempotencyKey, $session, $actor, $channel, $type, $guestName, $guestPhone, $fireToKitchen) {
+            return DB::transaction(function () use ($branch, $lines, $idempotencyKey, $session, $actor, $channel, $type, $guestName, $guestPhone, $fireToKitchen, $customer) {
                 if ($session) {
                     $locked = TableSession::query()->lockForUpdate()->findOrFail($session->id);
                     if (! $locked->isActive()) {
@@ -65,10 +67,15 @@ class PlaceOrder
                     }
                 }
 
+                if ($customer !== null && $customer->tenant_id !== $branch->tenant_id) {
+                    throw ValidationException::withMessages(['customer_id' => 'Customer belongs to another restaurant.']);
+                }
+
                 $order = Order::create([
                     'tenant_id' => $branch->tenant_id,
                     'branch_id' => $branch->id,
                     'table_session_id' => $session?->id,
+                    'customer_id' => $customer?->id,
                     'channel' => $channel,
                     'type' => $type,
                     'business_date' => BusinessDate::forBranch($branch),

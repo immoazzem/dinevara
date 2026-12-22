@@ -2,6 +2,8 @@
 
 use App\Modules\Billing\Models\Invoice;
 use App\Modules\Cms\Http\PublicSiteController;
+use App\Modules\Customers\Livewire\CustomerAccount;
+use App\Modules\Customers\Livewire\CustomerAuth;
 use App\Modules\Floor\Livewire\FloorPlan;
 use App\Modules\Floor\Models\Branch;
 use App\Modules\Identity\Livewire\Login;
@@ -47,6 +49,11 @@ Route::prefix('r/{tenant}')->name('public.')->group(function () {
     Route::get('/', [PublicSiteController::class, 'home'])->name('home');
     Route::get('/menu', [PublicSiteController::class, 'menuPage'])->name('menu');
     Route::get('/menu/{product}', [PublicSiteController::class, 'item'])->name('item');
+
+    // Customer accounts (Phase 2C): phone-first OTP login.
+    Route::get('/login', CustomerAuth::class)->name('login')->middleware('throttle:30,1');
+    Route::get('/account', CustomerAccount::class)->name('account');
+
 });
 
 // QR table ordering (Phase 2B): signed, table-bound guest links.
