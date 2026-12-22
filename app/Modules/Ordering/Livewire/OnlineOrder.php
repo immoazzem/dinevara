@@ -61,7 +61,6 @@ class OnlineOrder extends Component
 
     public string $notice = '';
 
-
     /** Client-bound submission UUID: rotated only in the success response. */
     public string $submissionUuid = '';
 
