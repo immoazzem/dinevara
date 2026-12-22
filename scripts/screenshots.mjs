@@ -283,7 +283,7 @@ await shot(page, 'kot');
     await page.getByText(/Table session/).first().waitFor({ state: 'visible', timeout: 8000 }).catch(() => {});
     // On this branch the current order starts empty for the QR
     // session; add an item so invoice issuance has lines to bill.
-    const menuItem = page.locator('button', { hasText: 'Chicken Biryani' }).first();
+    const menuItem = page.getByRole('button', { name: /Butter Naan/ }).first();
     if (await menuItem.isVisible().catch(() => false)) {
       await menuItem.click();
       await page.waitForTimeout(800);
