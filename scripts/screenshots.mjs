@@ -283,7 +283,7 @@ await shot(page, 'kot');
     // Seeded occupied sessions are already bill_requested, which
     // this branch's bill() cannot re-request; selecting a free
     // table opens a fresh session to bill instead.
-    await page.locator('button', { hasText: 'T2' }).filter({ hasText: 'Free' }).first().click({ force: true });
+    await page.locator('button', { hasText: 'T2' }).first().click({ force: true });
     await page.waitForTimeout(800);
     await page.getByText(/Table session/).first().waitFor({ state: 'visible', timeout: 8000 }).catch(() => {});
     // On this branch the current order starts empty for the QR
