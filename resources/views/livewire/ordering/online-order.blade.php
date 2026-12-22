@@ -123,6 +123,12 @@
         <label class="mt-4 block text-sm font-semibold" for="notes">{{ $bn ? 'নোট (ঐচ্ছিক)' : 'Notes (optional)' }}</label>
         <input id="notes" type="text" wire:model="notes" class="mt-1 min-h-[44px] w-full rounded-xl border border-[var(--line)] px-3 py-2">
 
+        @if ($customer && $loyaltyBalance >= 100)
+            <label class="mt-4 flex items-center gap-2 text-sm font-semibold">
+                <input type="checkbox" wire:model="redeemPoints">
+                {{ $bn ? 'লয়ালটি পয়েন্ট ব্যবহার করুন' : 'Use loyalty points' }} ({{ $loyaltyBalance }} {{ $bn ? 'পয়েন্ট আছে' : 'points available' }})
+            </label>
+        @endif
 
         <button type="button" wire:click="placeOrder" class="mt-5 min-h-[44px] w-full rounded-xl bg-[var(--accent)] px-4 py-2 font-semibold text-white">
             {{ $bn ? 'অর্ডার করুন' : 'Place order' }}

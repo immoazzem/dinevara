@@ -19,7 +19,7 @@
     @endif
 
     <nav class="mt-5 flex flex-wrap gap-2 text-sm font-semibold">
-        @foreach (['orders' => $bn ? 'অর্ডার' : 'Orders', 'reservations' => $bn ? 'রিজার্ভেশন' : 'Reservations', 'addresses' => $bn ? 'ঠিকানা' : 'Addresses', 'profile' => $bn ? 'প্রোফাইল' : 'Profile'] as $key => $label)
+        @foreach (['orders' => $bn ? 'অর্ডার' : 'Orders', 'reservations' => $bn ? 'রিজার্ভেশন' : 'Reservations', 'loyalty' => $bn ? 'লয়ালটি' : 'Loyalty', 'addresses' => $bn ? 'ঠিকানা' : 'Addresses', 'profile' => $bn ? 'প্রোফাইল' : 'Profile'] as $key => $label)
             <button type="button" wire:click="setTab('{{ $key }}')" class="min-h-[44px] rounded-full px-4 py-2 {{ $tab === $key ? 'bg-[var(--accent)] text-white' : 'border border-[var(--line)] bg-white' }}">{{ $label }}</button>
         @endforeach
         <button type="button" wire:click="logout" class="ml-auto min-h-[44px] rounded-full border border-[var(--line)] bg-white px-4 py-2">{{ $bn ? 'লগআউট' : 'Log out' }}</button>
@@ -38,6 +38,21 @@
                             {{ $bn ? 'আবার অর্ডার করুন' : 'Reorder' }}
                         </button>
                     </div>
+                    @if (($order->order_status === 'completed' || $order->fulfilment_status === 'completed') && ! in_array($order->id, $reviewedOrderIds))
+                        @if ($reviewOrderId === $order->id)
+                            <div class="mt-3 border-t border-[var(--line)] pt-3">
+                                <div class="flex gap-1">
+                                    @for ($star = 1; $star <= 5; $star++)
+                                        <button type="button" wire:click="$set('reviewRating', {{ $star }})" class="min-h-[44px] min-w-[44px] text-2xl {{ $reviewRating >= $star ? 'text-amber-500' : 'text-neutral-300' }}">★</button>
+                                    @endfor
+                                </div>
+                                <textarea wire:model="reviewBody" rows="2" placeholder="{{ $bn ? 'আপনার অভিজ্ঞতা লিখুন (ঐচ্ছিক)' : 'Tell us about your experience (optional)' }}" class="mt-2 w-full rounded-xl border border-[var(--line)] px-3 py-2"></textarea>
+                                <button type="button" wire:click="submitReview" class="mt-2 min-h-[44px] rounded-xl bg-[var(--accent)] px-4 py-2 font-semibold text-white">{{ $bn ? 'রিভিউ পাঠান' : 'Submit review' }}</button>
+                            </div>
+                        @else
+                            <button type="button" wire:click="startReview({{ $order->id }})" class="mt-3 min-h-[44px] rounded-xl border border-[var(--line)] px-3 py-2 text-sm font-semibold">{{ $bn ? 'রিভিউ লিখুন' : 'Write a review' }}</button>
+                        @endif
+                    @endif
                     <ul class="mt-2 space-y-1 text-sm">
                         @foreach ($order->items as $item)
                             <li class="flex justify-between gap-3">
@@ -67,6 +82,22 @@
                 </article>
             @empty
                 <p class="rounded-2xl border border-[var(--line)] bg-white p-5 text-sm opacity-70">{{ $bn ? 'এখনো কোনো রিজার্ভেশন নেই।' : 'No reservations yet.' }}</p>
+            @endforelse
+        </div>
+    @elseif ($tab === 'loyalty')
+        <div class="mt-5 rounded-2xl border border-[var(--line)] bg-white p-5">
+            <p class="text-sm opacity-70">{{ $bn ? 'আপনার পয়েন্ট' : 'Your points' }}</p>
+            <p class="mt-1 text-3xl font-bold">{{ $loyaltyBalance }}</p>
+            <p class="mt-1 text-sm opacity-70">{{ $bn ? 'প্রতি ৳১০০ খরচে ১ পয়েন্ট · ১০০ পয়েন্ট = ৳৫০ ছাড়' : '1 point per ৳100 spent · 100 points = ৳50 off' }}</p>
+        </div>
+        <div class="mt-3 space-y-2">
+            @forelse ($loyaltyHistory as $tx)
+                <div class="flex justify-between rounded-2xl border border-[var(--line)] bg-white px-4 py-3 text-sm">
+                    <span>{{ $tx->created_at->format('d M Y') }} · {{ $tx->reason }}</span>
+                    <span class="font-semibold {{ $tx->points_delta >= 0 ? 'text-green-700' : 'text-red-700' }}">{{ $tx->points_delta >= 0 ? '+' : '' }}{{ $tx->points_delta }}</span>
+                </div>
+            @empty
+                <p class="rounded-2xl border border-[var(--line)] bg-white p-5 text-sm opacity-70">{{ $bn ? 'এখনো কোনো পয়েন্ট নেই।' : 'No points yet.' }}</p>
             @endforelse
         </div>
     @elseif ($tab === 'addresses')

@@ -3,6 +3,7 @@
 namespace App\Modules\Ordering\Livewire;
 
 use App\Modules\Billing\Actions\BillingActions;
+use App\Modules\Customers\LoyaltyService;
 use App\Modules\Customers\Models\Customer;
 use App\Modules\Floor\Models\Branch;
 use App\Modules\Menu\Services\MenuService;
@@ -60,6 +61,8 @@ class OnlineOrder extends Component
     public string $notes = '';
 
     public string $notice = '';
+
+    public bool $redeemPoints = false;
 
     /** Client-bound submission UUID: rotated only in the success response. */
     public string $submissionUuid = '';
@@ -212,8 +215,13 @@ class OnlineOrder extends Component
         // Invoice is issued at placement; payment is collected at
         // pickup/delivery by staff (cash on delivery/pickup).
         if ($order->invoices()->doesntExist()) {
+            $points = 0;
+            if ($this->redeemPoints && $customer !== null) {
+                $loyalty = app(LoyaltyService::class);
+                $points = intdiv($loyalty->balance($customer), $loyalty->redeemPoints()) * $loyalty->redeemPoints();
+            }
             try {
-                app(BillingActions::class)->issueForOrder($order, null, null, $name);
+                app(BillingActions::class)->issueForOrder($order, null, null, $name, $points);
             } catch (ValidationException $e) {
                 $this->notice = collect($e->errors())->flatten()->first() ?? '';
 
@@ -257,6 +265,7 @@ class OnlineOrder extends Component
             'zones' => $zones,
             'zone' => $zone,
             'customer' => $this->customer(),
+            'loyaltyBalance' => $this->customer() !== null ? app(LoyaltyService::class)->balance($this->customer()) : 0,
         ]);
     }
 }

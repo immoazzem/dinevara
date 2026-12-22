@@ -4,6 +4,7 @@ namespace App\Modules\Cms\Http;
 
 use App\Modules\Cms\Models\Media;
 use App\Modules\Cms\SiteContentService;
+use App\Modules\Customers\Models\Review;
 use App\Modules\Floor\Models\Branch;
 use App\Modules\Identity\Models\TenantMembership;
 use App\Modules\Identity\RolePermissions;
@@ -41,6 +42,17 @@ class PublicSiteController
             'media' => $this->mediaMap($tenant),
             'menuPreview' => $this->menu($branch, $request)->take(2),
             'branches' => $this->branches($tenant),
+            'reviews' => Review::query()
+                ->where('branch_id', $branch->id)
+                ->where('is_visible', true)
+                ->with('customer')
+                ->latest()
+                ->limit(6)
+                ->get(),
+            'averageRating' => Review::query()
+                ->where('branch_id', $branch->id)
+                ->where('is_visible', true)
+                ->avg('rating'),
         ]);
     }
 
