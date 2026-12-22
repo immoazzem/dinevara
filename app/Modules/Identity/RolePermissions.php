@@ -25,6 +25,7 @@ class RolePermissions
         'billing.view' => ['owner', 'manager', 'cashier', 'accountant'],
         'billing.charge' => ['owner', 'manager', 'cashier'],
         'kitchen.view' => ['owner', 'manager', 'kitchen'],
+        'kitchen.operate' => ['owner', 'manager', 'kitchen'],
         'reports.view' => ['owner', 'manager', 'accountant'],
         'cms.edit' => ['owner', 'manager'],
     ];

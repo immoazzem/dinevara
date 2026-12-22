@@ -13,6 +13,7 @@ use App\Modules\Ordering\Actions\PlaceOrder;
 use App\Modules\Ordering\Events\OrderPlaced;
 use App\Modules\Ordering\Events\ServiceRequestChanged;
 use App\Modules\Ordering\Models\ServiceRequest;
+use App\Modules\Ordering\QrGuestBinding;
 use App\Modules\Tenancy\TenantContext;
 use Database\Seeders\ScreenshotSeeder;
 use Illuminate\Support\Facades\Event;
@@ -92,8 +93,23 @@ test('guest channel auth requires the verified qr table session', function () {
     $this->post('/broadcasting/auth', ['channel_name' => "private-qr-session.{$session->id}", 'socket_id' => '123.456'])
         ->assertForbidden();
 
-    $this->withSession(['qr_table:'.$tenant->id => $table->id])
-        ->post('/broadcasting/auth', ['channel_name' => "private-qr-session.{$session->id}", 'socket_id' => '123.456'])
+    // A binding without a dining session is not enough: the guest
+    // must be bound to this session under the current token
+    // generation.
+    session([QrGuestBinding::key($tenant->id) => [
+        'table_id' => $table->id,
+        'token_hash' => (string) $table->qr_token_hash,
+        'session_id' => null,
+        'scan_max_session_id' => $session->id,
+    ]]);
+    $this->post('/broadcasting/auth', ['channel_name' => "private-qr-session.{$session->id}", 'socket_id' => '123.456'])
+        ->assertForbidden();
+
+    // Scanning while the session is active binds the guest to it
+    // immediately, before any order.
+    QrGuestBinding::bind($tenant, $table);
+    expect(QrGuestBinding::get($tenant->id)['session_id'])->toBe($session->id);
+    $this->post('/broadcasting/auth', ['channel_name' => "private-qr-session.{$session->id}", 'socket_id' => '123.456'])
         ->assertOk();
 });
 

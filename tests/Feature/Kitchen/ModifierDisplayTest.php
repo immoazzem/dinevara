@@ -22,7 +22,8 @@ function modifierOrder(): array
 }
 
 test('kitchen display shows selected modifiers and preparation notes', function () {
-    [, , , , $order] = modifierOrder();
+    [$tenant, $branch, , , $order] = modifierOrder();
+    actAsKitchen($tenant, $branch);
 
     Livewire::test(KitchenDisplay::class)
         ->assertSee('Order #'.$order->id)

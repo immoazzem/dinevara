@@ -2,9 +2,11 @@
 
 namespace App\Modules\Floor\Actions;
 
+use App\Modules\Billing\Models\Invoice;
 use App\Modules\Floor\Models\DiningTable;
 use App\Modules\Floor\Models\TableSession;
 use App\Modules\Identity\Models\TenantMembership;
+use App\Modules\Kitchen\Models\KitchenTicket;
 use App\Support\BusinessDate;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
@@ -88,7 +90,27 @@ class TableSessionActions
                 throw ValidationException::withMessages(['session' => 'Sessions must be in the same branch to merge.']);
             }
 
+            // Financial integrity: an issued invoice stays attached
+            // to its session, so merging would strand its balance
+            // on a closed session. Reject merges involving issued
+            // (non-voided) invoices — unpaid, partially paid or
+            // paid — until invoice transfer is supported. No
+            // outstanding balance can be bypassed through a merge.
+            $hasIssuedInvoice = Invoice::query()
+                ->whereIn('table_session_id', [$src->id, $dst->id])
+                ->where('status', '!=', 'voided')
+                ->exists();
+            if ($hasIssuedInvoice) {
+                throw ValidationException::withMessages(['session' => 'Sessions with issued invoices cannot be merged. Settle or void the invoices first.']);
+            }
+
+            $orderIds = $src->orders()->pluck('id');
             $src->orders()->update(['table_session_id' => $dst->id]);
+            // Kitchen tickets follow their orders so expo grouping,
+            // fulfilment and billing stay attached to the target.
+            KitchenTicket::query()
+                ->whereIn('order_id', $orderIds)
+                ->update(['table_session_id' => $dst->id]);
 
             $dst->forceFill(['guest_count' => $dst->guest_count + $src->guest_count, 'version' => $dst->version + 1])->save();
             $dst->recordEvent('merged_in', $src->table_id, $dst->table_id, $actor?->id, ['source_session_id' => $src->id]);

@@ -29,8 +29,8 @@ function floorSetup(): array
 }
 
 test('floor plan shows tables with states and zones', function () {
-    floorSetup();
-    $t1 = DiningTable::withoutTenantScope()->where('name', 'T1')->orderBy('id')->firstOrFail();
+    [$tenant] = floorSetup();
+    $t1 = DiningTable::withoutTenantScope()->where('tenant_id', $tenant->id)->where('name', 'T1')->orderBy('id')->firstOrFail();
     app(TableSessionActions::class)->open($t1, 3, null, 'staff');
 
     Livewire::test(FloorPlan::class)
@@ -44,7 +44,7 @@ test('floor plan shows tables with states and zones', function () {
 
 test('session actions run from the plan: open, bill, transfer, close', function () {
     [$tenant, $branch] = floorSetup();
-    $t2 = DiningTable::withoutTenantScope()->where('name', 'T2')->orderBy('id')->firstOrFail();
+    $t2 = DiningTable::withoutTenantScope()->where('tenant_id', $tenant->id)->where('name', 'T2')->orderBy('id')->firstOrFail();
     $t3 = DiningTable::withoutTenantScope()->where('branch_id', $branch->id)->get()
         ->first(fn (DiningTable $t) => $t->id !== $t2->id && $t->activeSession() === null);
 
@@ -72,7 +72,7 @@ test('session actions run from the plan: open, bill, transfer, close', function 
 
 test('waiter calls surface on the plan and can be handled', function () {
     [$tenant, $branch] = floorSetup();
-    $t1 = DiningTable::withoutTenantScope()->where('name', 'T1')->orderBy('id')->firstOrFail();
+    $t1 = DiningTable::withoutTenantScope()->where('tenant_id', $tenant->id)->where('name', 'T1')->orderBy('id')->firstOrFail();
     $session = app(TableSessionActions::class)->open($t1, 2, null, 'qr');
     $request = ServiceRequest::openFor($session, 'waiter');
 
@@ -91,9 +91,9 @@ test('waiter calls surface on the plan and can be handled', function () {
 
 test('close is refused while kitchen fulfilment is incomplete', function () {
     [$tenant, $branch] = floorSetup();
-    $t1 = DiningTable::withoutTenantScope()->where('name', 'T1')->orderBy('id')->firstOrFail();
+    $t1 = DiningTable::withoutTenantScope()->where('tenant_id', $tenant->id)->where('name', 'T1')->orderBy('id')->firstOrFail();
     $session = app(TableSessionActions::class)->open($t1, 2, null, 'staff');
-    $kacchi = Product::withoutTenantScope()->where('name_en', 'Mutton Kacchi Biryani')->orderBy('id')->firstOrFail();
+    $kacchi = Product::withoutTenantScope()->where('tenant_id', $tenant->id)->where('name_en', 'Mutton Kacchi Biryani')->orderBy('id')->firstOrFail();
     app(PlaceOrder::class)->execute($branch, [['product_id' => $kacchi->id, 'qty' => 1]], 'floor-1', $session);
 
     Livewire::test(FloorPlan::class)

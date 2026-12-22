@@ -1,0 +1,174 @@
+<?php
+
+use App\Modules\Floor\Actions\TableSessionActions;
+use App\Modules\Floor\Models\DiningTable;
+use App\Modules\Floor\Models\TableSession;
+use App\Modules\Menu\Models\Category;
+use App\Modules\Menu\Models\Product;
+use App\Modules\Ordering\Actions\PlaceOrder;
+use App\Modules\Ordering\Models\Order;
+use App\Modules\Ordering\Models\ServiceRequest;
+use App\Modules\Platform\Models\Tenant;
+use App\Modules\Tenancy\TenantContext;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
+use Illuminate\Validation\ValidationException;
+
+/**
+ * Genuine PostgreSQL concurrency tests (Phase 2B corrective pass):
+ * real parallel processes race duplicate QR submissions,
+ * simultaneous session opening and duplicate service requests.
+ * Skipped unless running on PostgreSQL with pcntl available.
+ */
+function concurrencyWorld(): array
+{
+    // A dedicated factory tenant: concurrency tests commit their
+    // data for the forked children, so nothing here may touch the
+    // shared seeded demo data. afterEach deletes the tenant again.
+    $tenant = Tenant::factory()->create();
+    app(TenantContext::class)->set($tenant);
+    $branch = $tenant->branches()->create(['name' => 'Main', 'slug' => 'main', 'is_active' => true]);
+    $category = Category::factory()->create(['tenant_id' => $tenant->id]);
+    $kacchi = Product::factory()->create(['tenant_id' => $tenant->id, 'category_id' => $category->id, 'name_en' => 'Concurrency Kacchi', 'price_minor' => 52000, 'station' => 'kitchen']);
+    $table = DiningTable::create([
+        'tenant_id' => $tenant->id, 'branch_id' => $branch->id,
+        'name' => 'TC-'.uniqid(), 'zone' => 'main', 'capacity' => 4, 'status' => 'free',
+    ]);
+
+    $GLOBALS['concurrency_tenant_id'] = $tenant->id;
+
+    return [$tenant, $table, $kacchi];
+}
+
+/**
+ * Run $work in $count forked children (each with its own database
+ * connection) and return their string results.
+ *
+ * @param  callable(int): string  $work
+ * @return list<string>
+ */
+function runConcurrently(int $count, callable $work): array
+{
+    // Forked children need committed seed data and must never share
+    // the parent's PDO socket: commit the test transaction, drop
+    // the parent connection, and reconnect after the children exit.
+    DB::commit();
+    DB::disconnect();
+
+    $dir = sys_get_temp_dir().'/dinevara-concurrency-'.getmypid().'-'.uniqid();
+    mkdir($dir, 0777, true);
+    $pids = [];
+
+    for ($i = 0; $i < $count; $i++) {
+        $pid = pcntl_fork();
+        if ($pid === 0) {
+            // Child: fresh connection, do the work, hard-exit so no
+            // test-framework teardown runs in the child.
+            try {
+                DB::purge();
+                DB::reconnect();
+                $result = $work($i);
+            } catch (Throwable $e) {
+                $result = 'error:'.get_class($e).':'.$e->getMessage();
+            }
+            file_put_contents("{$dir}/{$i}.txt", $result);
+            posix_kill(posix_getpid(), SIGKILL);
+        }
+        $pids[] = $pid;
+    }
+
+    foreach ($pids as $pid) {
+        pcntl_waitpid($pid, $status);
+    }
+
+    DB::reconnect();
+    DB::beginTransaction(); // restore RefreshDatabase's expected state
+
+    $results = [];
+    for ($i = 0; $i < $count; $i++) {
+        $results[] = (string) @file_get_contents("{$dir}/{$i}.txt");
+        @unlink("{$dir}/{$i}.txt");
+    }
+    @rmdir($dir);
+
+    return $results;
+}
+
+beforeEach(function () {
+    if (DB::connection()->getDriverName() !== 'pgsql' || ! function_exists('pcntl_fork')) {
+        $this->markTestSkipped('PostgreSQL + pcntl required for genuine concurrency tests.');
+    }
+});
+
+afterEach(function () {
+    $tenantId = $GLOBALS['concurrency_tenant_id'] ?? null;
+    if (! $tenantId) {
+        return;
+    }
+    // Committed concurrency data must not leak into other tests:
+    // delete the whole tenant in FK-safe order.
+    DB::commit();
+    foreach (['service_requests', 'kitchen_ticket_items', 'kitchen_tickets', 'order_item_modifiers', 'order_items', 'orders', 'table_session_events', 'table_sessions', 'tables', 'branch_products', 'products', 'categories', 'tenant_settings', 'branches'] as $table) {
+        if (Schema::hasTable($table) && Schema::hasColumn($table, 'tenant_id')) {
+            DB::table($table)->where('tenant_id', $tenantId)->delete();
+        }
+    }
+    DB::table('tenants')->where('id', $tenantId)->delete();
+    $GLOBALS['concurrency_tenant_id'] = null;
+    DB::beginTransaction(); // restore RefreshDatabase's expected state
+});
+
+test('concurrent duplicate qr submissions create exactly one order', function () {
+    [$tenant, $table, $kacchi] = concurrencyWorld();
+    $session = app(TableSessionActions::class)->open($table, 2, null, 'qr');
+    $key = 'concurrency-qr-'.uniqid();
+    $branch = $table->branch;
+
+    $results = runConcurrently(4, function () use ($branch, $kacchi, $key, $session) {
+        $order = app(PlaceOrder::class)->execute($branch, [['product_id' => $kacchi->id, 'qty' => 1]], $key, $session->fresh(), null, 'qr');
+
+        return 'order:'.$order->id;
+    });
+
+    $orderIds = array_unique(array_map(fn ($r) => str_replace('order:', '', $r), $results));
+    expect(Order::query()->where('idempotency_key', $key)->count())->toBe(1)
+        ->and($orderIds)->toHaveCount(1);
+
+    // Exactly one kitchen ticket set was created for the order.
+    $order = Order::query()->where('idempotency_key', $key)->firstOrFail();
+    expect($order->kitchenTickets)->toHaveCount(1)
+        ->and($order->kitchenTickets->first()->items)->toHaveCount(1);
+});
+
+test('simultaneous session opening yields exactly one active session', function () {
+    [$tenant, $table] = concurrencyWorld();
+
+    $results = runConcurrently(4, function () use ($table) {
+        try {
+            $session = app(TableSessionActions::class)->open($table->fresh(), 2, null, 'staff');
+
+            return 'opened:'.$session->id;
+        } catch (ValidationException) {
+            return 'rejected';
+        }
+    });
+
+    $active = TableSession::query()->where('table_id', $table->id)->whereIn('status', TableSession::ACTIVE_STATUSES)->count();
+    expect($active)->toBe(1)
+        ->and(collect($results)->filter(fn ($r) => str_starts_with($r, 'opened:')))->toHaveCount(1);
+});
+
+test('concurrent duplicate service requests yield exactly one open row', function () {
+    [$tenant, $table] = concurrencyWorld();
+    $session = app(TableSessionActions::class)->open($table, 2, null, 'qr');
+
+    $results = runConcurrently(4, function () use ($session) {
+        $request = ServiceRequest::openFor($session->fresh(), 'waiter');
+
+        return 'request:'.$request->id;
+    });
+
+    $ids = array_unique(array_map(fn ($r) => str_replace('request:', '', $r), $results));
+    expect(ServiceRequest::where('table_session_id', $session->id)->where('type', 'waiter')->whereIn('status', ['open', 'acknowledged'])->count())->toBe(1)
+        ->and($ids)->toHaveCount(1);
+});

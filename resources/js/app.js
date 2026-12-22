@@ -29,11 +29,18 @@ window.dinevaraRealtime = function (channel, events, refresh, badgeEl) {
     }
     const connection = window.Echo.connector?.pusher?.connection;
     if (connection) {
-        connection.bind('connected', () => setBadge(true));
+        // A connected socket alone does not prove this screen is
+        // receiving events: the badge turns live only when the
+        // private channel subscription succeeds (below).
         connection.bind('disconnected', () => setBadge(false));
         connection.bind('unavailable', () => setBadge(false));
         connection.bind('failed', () => setBadge(false));
     }
     const subscription = window.Echo.private(channel);
+    subscription.subscribed(() => {
+        setBadge(true);
+        refresh(); // recover any state missed while disconnected
+    });
+    subscription.error(() => setBadge(false));
     events.forEach((name) => subscription.listen('.' + name, () => refresh()));
 };

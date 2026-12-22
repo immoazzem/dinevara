@@ -32,3 +32,44 @@ PHP runs the latest stable patch; CI runs `composer audit` on every push.
 Phase 0 baseline: nightly `pg_dump` + restore drill verified in CI
 (restored counts and relationships asserted); object-storage backups and
 PITR arrive with hosting (P0-10).
+
+
+## QR guest sessions (Phase 2B corrective pass)
+
+A QR scan binds the guest's browser session to one dining session
+and one token generation (`QrGuestBinding`). Every guest action
+and tracking request revalidates the table, the current token hash
+and the bound session. Rotating a table token, closing the
+session, transferring it or merging it into another revokes guest
+actions and realtime channel access immediately; a previous guest
+can never reach a later session at the same table. The closed
+session stays visible to its own guest as a read-only summary.
+Livewire identifiers for tenant/table/order are locked and
+re-derived server-side; KDS and floor-plan actions enforce
+role abilities (`kitchen.operate`, `floor.session`) and branch
+scope on every call.
+
+
+## Second corrective pass (2026-12-20)
+
+- Guests bind to the active dining session at QR scan time,
+  before their first order. A browser scanned while no session
+  exists binds to the first session opened after the scan; if a
+  post-scan session has already ended, the binding is revoked
+  and a rescan is required — no silent inheritance of a
+  subsequent session.
+- QR submission uses one stable UUID per logical order: retries
+  and concurrent submits reuse it (the original order is
+  returned), and it rotates after a confirmed success so an
+  intentional identical repeat order is a new order.
+- Session merges are rejected while either session has an issued
+  (non-voided) invoice, so no outstanding balance can be
+  bypassed or stranded by a merge.
+
+
+## Third corrective pass (2026-12-20)
+
+- The QR submission UUID is client-bound: it travels with the
+  browser's component state and is rotated only in a success
+  response the browser receives. A lost response therefore
+  cannot turn a retry into a duplicate order.

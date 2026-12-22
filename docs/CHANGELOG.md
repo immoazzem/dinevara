@@ -1,5 +1,80 @@
 # Changelog
 
+## 2026-12-20 — Phase 2B third corrective pass
+
+- QR idempotency: the submission UUID is bound to the logical
+  client request (browser-held component state), never to mutable
+  server session storage. Rotation happens only inside the
+  success response, so a retry after a lost response reuses the
+  original UUID and cannot duplicate the order.
+- Regression tests: lost-response retry without server-session
+  manipulation; intentional identical repeat creates a second
+  order; simultaneous same-UUID submissions yield exactly one
+  order and one kitchen ticket set.
+
+## 2026-12-20 — Phase 2B second corrective pass
+
+- QR idempotency: stable submission UUID per logical order —
+  preserved across retries/concurrent submits, rotated after a
+  confirmed success, so intentional identical repeat orders work.
+  The cart-fingerprint key is removed.
+- Merge financial integrity: merges involving issued invoices
+  (unpaid, partially paid or paid) are rejected until invoice
+  transfer is supported; voided-invoice merges proceed. No
+  outstanding balance can be bypassed through a merge.
+- QR binding: guests bind to the active session at scan time
+  (before the first order); a browser scanned before any session
+  binds to the first post-scan session and must rescan if one has
+  already ended — no silent inheritance of subsequent sessions.
+- Evidence: sanitized local verification logs and screenshots
+  published under `docs/evidence/phase-2b/`; local totals remain
+  distinguished from GitHub Actions verification (CI pending).
+
+## 2026-12-18 — Phase 2B corrective pass
+
+- QR guest authorization is now bound to the specific dining session
+  and token generation, revalidated on every action and tracking
+  request, and revoked on token rotation, session closure, transfer
+  and merge; previous guests can never reach later sessions.
+- Livewire authorization hardened: locked identifiers, per-action
+  tenant/branch/role/session checks on KDS (`kitchen.operate`) and
+  floor-plan (`floor.session`) operations, branch-scoped lookups.
+- Duplicate prevention: fingerprint-stable QR submission keys,
+  partial unique indexes (one active session per table, one open
+  service request per session+type), genuine PostgreSQL concurrency
+  tests (forked connections).
+- Floor plan: merge-session interface; merges move kitchen tickets
+  with their orders (bug found by the new tests). The plan now always
+  scopes to one branch.
+- Realtime badge turns live only after a successful channel
+  subscription; verified against a real local Reverb server
+  (`scripts/realtime-verify.mjs`, 11/11 checks).
+- E2E script corrected: reopens the cash register before the QR
+  payment flow and asserts the paid invoice, zero balance, receipt,
+  completed fulfilment, table closure and zero-variance
+  reconciliation. POS billing now works on sessions the guest
+  already marked bill-requested.
+- Verification is local while GitHub Actions is billing-blocked:
+  PostgreSQL 16 full suite 172 tests / 765 assertions; CI evidence
+  pending (PR #30 stays unmerged until checks pass).
+
+## 2026-12-18 — Phase 2B: QR ordering, KDS, floor plan
+
+- Product editor: dietary tags, allergens and allergen
+  verification fields (PR #26).
+- Secure QR table ordering: signed rotatable tokens, guest cart
+  with modifiers, idempotent submit, live order tracking, waiter
+  calls and bill requests (service_requests) (PR #27).
+- Interactive floor plan: zoned tables with live states, open /
+  bill / transfer / close and service-request handling (PR #27).
+- Full KDS: station boards, expo readiness, ticking timers with
+  amber/red escalation, new-ticket sound, rush priority, 86 and
+  restore syncing to POS/QR/public menu (PR #28).
+- Test determinism fix: lookups across both seeded tenants now
+  order explicitly (PostgreSQL row order is unspecified).
+- Restore drill expectation updated for the new seeded setting
+  (14 settings rows).
+
 ## 2026-12-17 — Phase 2A corrective pass
 
 - Branch choice persists across the public website (session +

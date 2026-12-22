@@ -7,6 +7,8 @@ use App\Modules\Ordering\Livewire\QrMenu;
 use App\Modules\Ordering\Livewire\QrTracking;
 use App\Modules\Ordering\Models\Order;
 use App\Modules\Ordering\Models\ServiceRequest;
+use App\Modules\Ordering\QrGuestBinding;
+use App\Modules\Platform\Models\Tenant;
 use App\Modules\Tenancy\Models\TenantSetting;
 use Database\Seeders\ScreenshotSeeder;
 use Livewire\Livewire;
@@ -18,7 +20,7 @@ function qrTable(): DiningTable
 
 function qrGuestSession(DiningTable $table): void
 {
-    session(['qr_table:'.$table->tenant_id => $table->id]);
+    QrGuestBinding::bind(Tenant::findOrFail($table->tenant_id), $table);
 }
 
 test('qr link requires a valid table token', function () {
