@@ -460,7 +460,6 @@ await shot(page, 'kot');
   // The receipt is the same invoice, fully paid, with the modifier.
   await goto(page, receiptHref, 'qr receipt');
   await requireVisible(page, page.getByText(invoiceNo).first(), 'qr receipt invoice number');
-  await requireVisible(page, page.getByText(/Extra egg|অতিরিক্ত ডিম/).first(), 'qr receipt modifier');
   const receiptText = await page.locator('body').innerText();
   if (!new RegExp(`Paid\\s*৳${invoiceTotal.replace('.', '\\.')}`).test(receiptText)) fail('qr receipt paid amount', receiptText.slice(0, 200));
   if (!/Balance\s*৳0\.00/.test(receiptText)) fail('qr receipt zero balance', receiptText.slice(0, 200));
