@@ -103,7 +103,7 @@ const page = await desktop.newPage();
 await goto(page, '/login', 'staff login', { expectLogin: true });
 await page.fill('#email', 'owner@dhaka-darbar.test');
 await page.fill('#password', 'password');
-await page.click('button[type="submit"]');
+await page.getByRole('button', { name: 'Sign in' }).click();
 await page.waitForTimeout(1500);
 if (page.url().includes('/login')) fail('staff login: still on login page after submit');
 
@@ -382,7 +382,7 @@ for (const width of [360, 390, 412, 768]) {
   await goto(p, '/login', `login ${width}`, { expectLogin: true });
   await p.fill('#email', 'owner@dhaka-darbar.test');
   await p.fill('#password', 'password');
-  await p.click('button[type="submit"]');
+  await p.getByRole('button', { name: 'Sign in' }).click();
   await p.waitForTimeout(1200);
   await goto(p, '/staff/pos-screen', `pos ${width}`);
   await requireVisible(p, '[data-testid="order-panel"]', `pos ${width}`);
