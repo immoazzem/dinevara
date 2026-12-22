@@ -103,6 +103,13 @@ test('only the owner of a completed order can review it, once', function () {
 
     $order->forceFill(['order_status' => 'completed', 'fulfilment_status' => 'completed'])->save();
 
+    // Completed but unpaid: verified reviews require payment.
+    expect(fn () => $reviews->review($customer, $order->fresh(), 5))
+        ->toThrow(ValidationException::class);
+
+    $invoice = app(BillingActions::class)->issueForOrder($order->fresh());
+    payInvoice($branch, $invoice);
+
     // Another customer cannot review it.
     $other = Customer::create(['tenant_id' => $tenant->id, 'name' => 'Other', 'phone' => '+8801812345678']);
     expect(fn () => $reviews->review($other, $order->fresh(), 5))
@@ -121,6 +128,8 @@ test('hidden reviews disappear from the public home page', function () {
     [$tenant, $branch, $customer, $kacchi] = loyaltyWorld();
     $order = app(PlaceOrder::class)->execute($branch, [['product_id' => $kacchi->id, 'qty' => 1]], (string) Str::uuid(), null, null, 'online', 'takeaway', 'Loyal', '+8801712345678', true, $customer);
     $order->forceFill(['order_status' => 'completed', 'fulfilment_status' => 'completed'])->save();
+    $invoice = app(BillingActions::class)->issueForOrder($order->fresh());
+    payInvoice($branch, $invoice);
     $review = app(ReviewService::class)->review($customer, $order->fresh(), 5, 'Best biryani in town');
 
     test()->get('/r/dhaka-darbar')->assertOk()->assertSee('Best biryani in town');

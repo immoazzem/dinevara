@@ -18,7 +18,7 @@ use Livewire\Component;
  * Staff reservations board (P2C-03): today's bookings, seating
  * into real table sessions, no-show handling, and the waitlist.
  */
-#[Layout('layouts.staff')]
+#[Layout('layouts.staff-wide')]
 class ReservationsBoard extends Component
 {
     public string $notice = '';

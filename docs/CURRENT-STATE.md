@@ -1,6 +1,20 @@
 # Current State
 
-Updated: 2026-12-20 (Phase 2B officially accepted after three corrective rounds; Phase 2C approved and implemented: P2C-01 customer accounts with phone-first OTP auth, P2C-02 online pickup/delivery ordering with zones/fees/minimums and token tracking, P2C-03 reservations + waitlist with seat-to-session integration, P2C-04 loyalty earn/redeem with void refunds and verified reviews with moderation, P2C-05 management reports with CSV exports, P2C-06 v1 audit; stacked PRs on the corrected Phase 2B code; PRs #30/#31 and the 2C stack stay unmerged until required CI checks pass — GitHub Actions billing-blocked (included minutes exhausted, reset 2027-01-01), so verification is local: PostgreSQL + SQLite suites, real-Reverb 11/11, Playwright E2E with inspected screenshots; merge order #31 → #30 → 2C stack; Phase 3/hosting/deployment blocked pending MH approval)
+Updated: 2026-12-20 (**Dinevara v1 technical implementation
+officially accepted by MH on 2026-12-20** following independent
+ChatGPT review of PR #38 at commit `79e498d8`; all four Phase 2C
+corrective rounds accepted; v1 functionality frozen — no
+additional development or unrelated refactoring; PRs #30/#31 and
+the 2C stack #32–#38 stay unmerged until required CI checks pass
+— GitHub Actions billing-blocked (included minutes exhausted,
+reset 2027-01-01), so verification is local: PostgreSQL + SQLite
+suites, real-Reverb 11/11, Playwright E2E with inspected
+screenshots; merge order #31 → #30 → #32 → #33 → #34 → #35 →
+#36 → #37 → #38; public release approval remains separate —
+Phase 3, hosting purchases, billing changes and public
+deployment blocked pending MH's explicit approval;
+release-readiness checklist in `docs/V1-RELEASE-READINESS.md`,
+proposed Phase 3 plan in `docs/PHASE-3-PLAN.md`)
 
 ## Versions (verified)
 
@@ -43,12 +57,19 @@ Updated: 2026-12-20 (Phase 2B officially accepted after three corrective rounds;
 
 ## Phase 2B status
 
-- [x] P2B-01 Product editor (dietary tags, allergens, verification) — PR #26
-- [x] P2B-02 Secure QR ordering + order tracking + service requests — PR #27
-- [x] P2B-03 Floor plan (states, open/bill/transfer/close, requests) — PR #27
-- [x] P2B-04 Full KDS (stations, expo, timers, 86 sync, sound) — PR #28
-- [x] P2B-05 Reverb realtime with polling fallback + live badge — PR #29
-- [x] E2E evidence + portfolio release — PR #30 (open; CI billing-blocked)
+- [x] P2B-01 QR guest flow (signed table links, cart, modifiers,
+  idempotent submit, tracking, waiter/bill calls) — PR #27
+- [x] P2B-02 Full KDS (station boards, expo, timers/escalation,
+  sound, 86 action) — PR #28
+- [x] P2B-03 Reverb realtime (tenant/branch channels, auth,
+  polling fallback, connection badge) — PR #29
+- [x] P2B-04 Floor plan (visual tables/zones/states, session
+  actions from plan) — PR #27
+- [x] P2B-05 Portfolio release (staging demo, README, screenshots,
+  demo script, restore drill) — PR #30 (open; locally verified
+  portfolio demo, CI billing-blocked; public deployment pending)
+- [x] Additional (no specification task ID): product-editor
+  improvements (dietary tags, allergens, verification) — PR #26
 - [x] Phase 2B audit (`docs/PHASE-2B-AUDIT.md`) — conditionally accepted
   2026-12-18; corrective pass: QR guest session binding with revocation
   on rotation/closure/transfer/merge, per-action Livewire authorization,
@@ -58,12 +79,83 @@ Updated: 2026-12-20 (Phase 2B officially accepted after three corrective rounds;
   Locally verified on PostgreSQL 16 (172 tests / 765 assertions);
   CI verification pending until the GitHub Actions billing block clears.
 
+## Phase 2C status
+
+- [x] P2C-01 Customer accounts (OTP phone-first auth, addresses,
+  history/reorder) — PR #32
+- [x] P2C-02 Online pickup/delivery ordering (zones/fees/minimums,
+  token tracking) — PR #33
+- [x] P2C-03 Reservations + waitlist (seat→linked session) — PR #34
+- [x] P2C-04 Loyalty (earn once per paid invoice, 100pts=৳50, void
+  refunds) + verified reviews — PR #35
+- [x] P2C-05 Management reports + CSV — PR #36
+- [x] P2C-06 v1 audit + evidence — PR #37
+- [x] Phase 2C corrective pass (MH conditional acceptance
+  2026-12-20, ten items): atomic online checkout; loyalty
+  redemption capped to absorbable blocks with explicit
+  shared-table redeemer and refund/void reversal; reservation
+  table locking with PostgreSQL forked concurrency tests;
+  atomic single-use OTP with rate limits and production
+  fail-closed sender; `billing.charge` on cash collection plus
+  delivery-zone/review policies; completion guards and
+  paid+completed review eligibility; invoice-line reporting
+  reconciliation with branch-local peak hours; full tracking
+  financial breakdown; wide-layout dashboard/boards with E2E
+  visual-regression assertions. Revised audit:
+  `docs/PHASE-2C-AUDIT.md` §7; consolidated matrix:
+  `docs/V1-ACCEPTANCE-MATRIX.md`. Locally verified (PostgreSQL +
+  SQLite suites, Reverb 11/11, Playwright E2E); CI pending.
+- [x] Phase 2C final focused pass (independent review round 2,
+  2026-12-20): split-bill quantities count once in item/category
+  reporting; refunds group by branch business date (timezone +
+  04:00 cutoff) with sale-date vs refund-date reconciliation;
+  POS clears customer phone/loyalty points on every transaction
+  change; delivery-zone branch assignment enforced in form,
+  validation and pages with Filament create/edit tests. Audit
+  §7.13; regressions in `tests/Feature/Phase2cFinalPassTest.php`.
+  Ships on PR #38 (`phase-2c-corrective`).
+- [x] Phase 2C final corrective pass (independent review
+  round 3, 2026-12-20): POS `billing.charge` enforced
+  server-side on bill/split/pay with unauthorized controls
+  hidden; branch ownership on table/invoice/payment selection
+  and `recordPayment` allocations; `selectInvoice()` clears
+  customer loyalty state; acceptance-matrix documentation
+  corrections. Audit §7.14; regressions in
+  `tests/Feature/Pos/PosAuthorizationTest.php`. Ships on
+  PR #38.
+- [x] Phase 2C financial-control corrective pass
+  (independent review round 4, 2026-12-20): cash register
+  authorization per spec section 10 (`cash.open`/`cash.count`
+  for cashiers, `cash.close`/`cash.movements` manager-only,
+  `cash.zreport` restricted, branch ownership, recorded
+  counts before manager close-out); takeaway invoice
+  reopening derives context from the invoice and never
+  touches an unrelated table; original P2B specification
+  task IDs restored. Audit §7.15; regressions in
+  `tests/Feature/Pos/CashAuthorizationTest.php` and
+  `tests/Feature/Pos/TakeawayInvoiceReopenTest.php`. Ships
+  on PR #38.
+
 ## Next task
 
-MH resolves the GitHub Actions billing block (Settings → Billing &
-plans); PR #30 then runs CI and merges only on green checks. Phase 2C,
-hosting purchases and production deployment stay blocked until MH
-explicitly approves.
+v1 technical acceptance is recorded; v1 functionality is
+frozen. **Phase 3 design frozen**: MH approved and froze
+the Phase 3 engineering design at commit `be93273` on
+2026-12-21 (ADR-0012), including the operating-policy
+defaults and permission decisions in plan section 11. No
+further planning rounds unless a material contradiction
+appears. Implementation is **not authorized**: it begins
+only after the v1 stack merges on green CI and MH
+explicitly authorizes it. MH reviews
+`docs/V1-RELEASE-READINESS.md` (v1 release-readiness
+checklist). When GitHub Actions
+minutes reset (2027-01-01) or MH raises the budget / provides
+a runner, CI runs on the open stack and PRs merge only on
+green checks, in order #31 → #30 → #32 → #33 → #34 → #35 →
+#36 → #37 → #38. Phase 3, hosting purchases, billing changes
+and public deployment stay blocked until MH explicitly
+approves; public release approval is separate from technical
+acceptance.
 
 ## Known limitations
 

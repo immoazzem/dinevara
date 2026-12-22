@@ -1,5 +1,194 @@
 # Changelog
 
+## 2026-12-20 — Dinevara v1 technical implementation accepted
+
+- MH officially accepted Phase 2C and the v1 technical
+  implementation on 2026-12-20 following independent ChatGPT
+  review of PR #38 at commit `79e498d8`. All four corrective
+  rounds are accepted.
+- v1 functionality is frozen: no additional development or
+  unrelated refactoring. Outstanding PRs (#30, #31, #32–#38)
+  stay unmerged until required CI checks pass, then merge in
+  dependency order #31 → #30 → #32 → #33 → #34 → #35 → #36 →
+  #37 → #38. All verification evidence and documentation are
+  preserved.
+- Public release approval remains separate: no hosting
+  purchase, billing change, public deployment or paid service
+  without MH's explicit approval.
+- Prepared for MH's review: `docs/V1-RELEASE-READINESS.md`
+  (release-readiness checklist) and `docs/PHASE-3-PLAN.md`
+  (proposed Phase 3 implementation plan, not started).
+- MH approved the overall Phase 3 direction on 2026-12-20
+  subject to a revised plan; `docs/PHASE-3-PLAN.md` was
+  revised to incorporate the independent review findings
+  (quantity/cost precision, immutable recipe versions,
+  exactly-once deductions, shortage/FEFO/transfer rules,
+  purchasing depth, food-cost acceptance milestone,
+  preserved v1 financial semantics, scheduled-order
+  lifecycle, attendance rules, catalogue/ERD/permissions/
+  test plan/migration strategy). Planning only: no
+  implementation started, accepted v1 unchanged.
+- Independent review of plan `e50bb3d` accepted the
+  direction, architecture, task IDs and sequence; the plan
+  remains conditionally accepted. A consolidated
+  documentation-only pass applied the ten outstanding
+  corrections (overflow-safe valuation and cumulative
+  proportional rounding; atomic serve+deduction; physical
+  vs management reconciliation with in-transit valuation
+  and cost snapshots; settled-invoice refund semantics
+  with payment- and allocation-level limits; multi-station
+  tickets and full delivery lifecycle; per-batch transfer
+  allocations; expiry/alert/count-concurrency/supplier-
+  credit rules; versioned modifier effects and
+  missing-recipe/cost behaviour; attendance uniqueness
+  and approval separation; spec-reconciled permissions
+  with flagged expansions), recorded the recommended
+  operating defaults awaiting MH confirmation, and added
+  hand-calculated fixtures (Appendix A). Implementation
+  remains unauthorized.
+- Final documentation consistency patch after independent
+  review of `b467125a` (architecture accepted; no redesign):
+  section 10.3 aligned with atomic serve+deduction;
+  branch-local calendar/timestamp expiry with non-expiring
+  batches sorting last, batch-targeted write-offs and
+  served-waste duplicate prevention; obsolete outstanding
+  formula removed; Fixture C corrected (theoretical
+  ৳4,807.50, price variance ৳25.50, weighted-average
+  agreement, count adjustment applied once); Fixture E2
+  overflow case added; damaged-goods supplier credit from
+  receipt price snapshots; delivery failure recoverable;
+  `no_recipe` status, transfer paisa preservation, refund
+  request/approve permission split, zero/negative
+  net-sales reporting, count approval-window
+  reconciliation, idempotency payload-conflict rejection
+  and explicit cashier expansion flags. Design ready for
+  freeze subject to MH's operating-policy decisions;
+  implementation remains unauthorized.
+- **Phase 3 design frozen (2026-12-21)**: MH approved and
+  froze the Phase 3 engineering design at `be93273` with a
+  documentation cleanup (count adjustments separate from
+  recorded consumption cost, applied exactly once;
+  physical supplier returns in the reconciliation identity
+  with expiry write-offs counted once as spoilage;
+  permission wording reconciled — cashier waste recording
+  is an approved expansion, cashier refund requests use
+  `billing.refunds.request`). Operating defaults and
+  permission decisions recorded in ADR-0012 and plan
+  section 11. Design approval only: implementation remains
+  unauthorized until the v1 stack merges on green CI and
+  MH explicitly authorizes it.
+
+## 2026-12-20 — Phase 2C financial-control corrective pass (review round 4)
+
+- Cash register authorization (spec section 10): new
+  abilities `cash.open`/`cash.count` (owner, manager,
+  cashier), `cash.close`/`cash.movements` (owner, manager),
+  `cash.zreport` (owner, manager, accountant), enforced in
+  `CashActions` and `CashPanel` with branch ownership;
+  unavailable controls hidden. Cashier counts are recorded
+  (`counted_by`/`counted_at`, migration 000022) before a
+  manager finalizes close-out. `CashAuthorizationTest`
+  covers authorized/unauthorized roles with unchanged
+  records on denial.
+- Takeaway invoice reopening: `selectInvoice()` derives the
+  transaction context from the invoice and clears stale
+  table/session state for takeaway invoices; payment follows
+  the invoice's own context and can never close an unrelated
+  table. `TakeawayInvoiceReopenTest` covers reopening after
+  a dine-in selection, fresh page load, exactly one payment,
+  unchanged dine-in session, and switching back to dine-in.
+- Documentation: original specification task IDs restored
+  (P2B-01 QR guest flow, P2B-02 Full KDS, P2B-03 Reverb
+  realtime, P2B-04 Floor plan, P2B-05 Portfolio release);
+  product-editor improvements listed separately without an
+  invented ID; the locally verified portfolio demo is
+  distinguished from the still-pending public deployment.
+- Screenshot seeder opens the demo register as the seeded
+  owner membership (cash actions now require an authorized
+  actor).
+
+## 2026-12-20 — Phase 2C final corrective pass (review round 3)
+
+- POS payment authorization: `billing.charge` enforced
+  server-side on bill/split/pay, `billing.view` on invoice
+  access, unauthorized controls hidden; branch ownership on
+  table/invoice/payment selection and on `recordPayment`
+  allocations. `PosAuthorizationTest` proves waiter denial,
+  cashier success, cross-branch denial, and unchanged records
+  after denied attempts.
+- `selectInvoice()` clears customer loyalty state when
+  reopening an invoice.
+- Acceptance matrix corrections: skipped-test count (eight),
+  Phase 1 CI totals (run #127, 116/458), CI-verified vs
+  locally verified Phase 2B split, specification task IDs
+  preserved, pending items (public deployment, production
+  SMS, GitHub Actions verification) explicit.
+- `billingWorld()` test helper now acts as a cashier
+  membership, matching real POS usage.
+
+## 2026-12-20 — Phase 2C final focused pass (review round 2)
+
+- Split-bill reporting: item/category quantities count each
+  order item's physical quantity exactly once across even-split
+  share invoices while revenue sums the allocated amounts
+  (two biryanis split three ways report as 2 sold). Tests cover
+  even/item splits, discounts, partial/full refunds and voids.
+- Refund business dates: dashboard and financial refunded
+  figures group by branch business date (timezone + 04:00
+  cutoff) instead of calendar date; sale-date vs refund-date
+  attribution documented and reconciled in `ReportsService`.
+- POS loyalty isolation: customer phone and loyalty points
+  clear whenever the transaction changes (table switch, mode
+  switch, bill issued, payment completed, table closed), so
+  consecutive customers cannot inherit each other's state.
+- Delivery zones: branch assignment enforced in form options,
+  server-side validation and create/edit pages; Filament tests
+  cover unauthorized branches, cross-tenant access and review
+  moderation.
+
+## 2026-12-20 — Phase 2C corrective pass (conditional acceptance)
+
+- Atomic online checkout: order, kitchen tickets, invoice and
+  loyalty redemption commit or roll back together; duplicate
+  submissions return the original order/invoice; order notes
+  persist; quantity caps enforced.
+- Loyalty integrity: redemption spends only blocks the bill can
+  absorb (unabsorbed points preserved); the redeeming customer
+  is pinned per invoice and must be explicit on shared tables;
+  refunds reverse earn and restore redeemed points
+  proportionally; zero-total invoices settle as paid; POS can
+  attach a customer by phone and refuses splits that would drop
+  points. A refund no longer reopens an invoice balance.
+- Reservations: transactional table locking prevents
+  double-booking (PostgreSQL forked concurrency test); state
+  transitions re-check under row lock; booking rate-limited.
+- Auth: OTP verification is atomic and single-use under
+  concurrency; replacement codes invalidate earlier ones;
+  password login and OTP verify are rate-limited with
+  constant-time password checks; production OTP sender fails
+  closed until an SMS provider is bound.
+- Authorization: cash collection requires `billing.charge`;
+  delivery-zone and review policies enforce role, tenant and
+  branch; Gate membership resolution is user-correct.
+- Lifecycle: online completion requires served items and a
+  settled invoice and cannot repeat; verified reviews require
+  a paid, completed order.
+- Reports: item/category revenue reconciles from invoice lines
+  net of refunds; voided/cancelled excluded; peak hours are
+  branch-local with placed-vs-sales split; refunded/net totals
+  added; CSV formula injection sanitized.
+- Tracking page shows the full financial breakdown
+  (subtotal, discounts, loyalty, service, VAT, delivery, total,
+  paid, balance) reconciling exactly.
+- UI: reports and staff boards moved to the wide layout with
+  working active-tab contrast; stat cards no longer clip or
+  overlap (E2E visual-regression assertions incl. large
+  monetary values, desktop + mobile); Bengali font stack;
+  44px touch targets.
+- Docs: revised Phase 2C audit (§7) and consolidated
+  `docs/V1-ACCEPTANCE-MATRIX.md` (Phase 0–2C; CI-verified vs
+  locally verified vs unverified).
+
 ## 2026-12-20 — Phase 2C (customer experience + management)
 
 - P2C-01 Customer accounts: tenant-scoped customers with

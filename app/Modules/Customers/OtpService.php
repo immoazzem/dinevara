@@ -63,9 +63,9 @@ class OtpService
                 ->lockForUpdate()
                 ->first();
 
-        if ($otp === null || Carbon::parse((string) $otp->expires_at)->isPast() || $otp->attempts >= self::MAX_ATTEMPTS) {
-            return false;
-        }
+            if ($otp === null || Carbon::parse((string) $otp->expires_at)->isPast() || $otp->attempts >= self::MAX_ATTEMPTS) {
+                return false;
+            }
 
             $otp->forceFill(['attempts' => $otp->attempts + 1])->save();
 

@@ -7,6 +7,7 @@
     @vite(['resources/css/app.css', 'resources/js/app.js'])
     @livewireStyles
     <style>
+        :root { --wash: #faf8f4; --ink: #1c1917; --accent: #14532d; --accent-ink: #ffffff; --line: #e7e2d9; }
         html, body { overflow-x: hidden; }
         .staff-shell { max-width: 1680px; margin: 0 auto; padding: 20px 16px 48px; box-sizing: border-box; width: 100%; }
         @media (min-width: 768px) { .staff-shell { padding: 28px 28px 56px; } }
@@ -25,6 +26,9 @@
                 <a href="{{ route('staff.pos.screen') }}">Point of Sale</a>
                 <a href="{{ route('staff.floor.plan') }}">Floor plan</a>
                 <a href="{{ route('staff.kitchen.display') }}">Kitchen</a>
+                <a href="{{ route('staff.online.orders') }}">Online orders</a>
+                <a href="{{ route('staff.reservations') }}">Reservations</a>
+                <a href="{{ route('staff.reports') }}">Reports</a>
                 <a href="/admin">Admin</a>
             </nav>
         </div>

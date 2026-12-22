@@ -4,9 +4,13 @@ namespace App\Modules\Pos\Livewire;
 
 use App\Modules\Billing\Actions\BillingActions;
 use App\Modules\Billing\Models\Invoice;
+use App\Modules\Customers\Models\Customer;
 use App\Modules\Floor\Actions\TableSessionActions;
+use App\Modules\Floor\Models\Branch;
 use App\Modules\Floor\Models\DiningTable;
 use App\Modules\Floor\Models\TableSession;
+use App\Modules\Identity\Models\TenantMembership;
+use App\Modules\Identity\RolePermissions;
 use App\Modules\Menu\Models\Modifier;
 use App\Modules\Menu\Models\Product;
 use App\Modules\Menu\Services\MenuService;
@@ -14,6 +18,7 @@ use App\Modules\Ordering\Actions\PlaceOrder;
 use App\Modules\Ordering\Models\Order;
 use App\Modules\Ordering\Models\OrderItem;
 use App\Modules\Tenancy\TenantContext;
+use App\Support\BdPhone;
 use App\Support\Money;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
@@ -59,6 +64,9 @@ class PosScreen extends Component
     public string $discountPercent = '';
 
     public string $loyaltyPoints = '';
+
+    /** Optional customer mobile for loyalty earn/redeem at the counter. */
+    public string $customerPhone = '';
 
     public int $splitCount = 2;
 
@@ -106,12 +114,88 @@ class PosScreen extends Component
         }
     }
 
+    /**
+     * Customer-specific loyalty state belongs to one transaction
+     * only. Changing table, mode, reopening an invoice or
+     * finishing a bill clears it so the next customer can never
+     * inherit the previous customer's phone or points.
+     */
+    private function clearCustomerState(): void
+    {
+        $this->customerPhone = '';
+        $this->loyaltyPoints = '';
+    }
+
+    private function membership(): ?TenantMembership
+    {
+        return app(TenantContext::class)->membership();
+    }
+
+    private function canCharge(): bool
+    {
+        return RolePermissions::allows($this->membership(), 'billing.charge');
+    }
+
+    private function canViewBilling(): bool
+    {
+        return RolePermissions::allows($this->membership(), 'billing.view');
+    }
+
+    /**
+     * Financial actions (issuing invoices, splits, collecting
+     * payment) require billing.charge server-side — the POS is
+     * reachable by waiters through order.place, but waiters must
+     * never move money. Denial is a hard 403 before any state
+     * changes, so denied attempts leave records untouched.
+     */
+    private function guardBillingCharge(): void
+    {
+        abort_unless($this->canCharge(), 403, 'You do not have permission to collect payment.');
+    }
+
+    /**
+     * Branch ownership for POS records. A branch-assigned
+     * membership may only touch its own branch's tables,
+     * sessions and invoices. An unassigned membership (owner,
+     * tenant-wide manager) may work any branch; selecting a
+     * record from another branch switches this POS's operating
+     * branch to it, so payments, cash sessions and business
+     * dates always attribute to the record's branch.
+     */
+    private function guardBranch(int $branchId): void
+    {
+        $membership = $this->membership();
+        abort_unless($membership !== null, 403, 'No active staff membership.');
+
+        if ($membership->branch_id !== null) {
+            abort_unless((int) $membership->branch_id === $branchId, 403, 'That record belongs to another branch.');
+
+            return;
+        }
+
+        $context = app(TenantContext::class);
+        $currentBranch = $context->branch();
+        if ($currentBranch === null || (int) $currentBranch->id !== $branchId) {
+            $branch = Branch::query()->findOrFail($branchId);
+            $context->setBranch($branch);
+        }
+    }
+
+    private function branchPermitted(int $branchId): bool
+    {
+        $membership = $this->membership();
+
+        return $membership !== null
+            && ($membership->branch_id === null || (int) $membership->branch_id === $branchId);
+    }
+
     public function setMode(string $mode): void
     {
         $this->mode = $mode === 'takeaway' ? 'takeaway' : 'dine_in';
         $this->cart = [];
         $this->invoiceId = null;
         $this->lastOrderId = null;
+        $this->clearCustomerState();
         if ($this->mode === 'takeaway') {
             $this->tableId = null;
             $this->sessionId = null;
@@ -122,6 +206,7 @@ class PosScreen extends Component
     public function selectTable(int $tableId): void
     {
         $table = DiningTable::query()->findOrFail($tableId);
+        $this->guardBranch((int) $table->branch_id);
         $this->tableId = $table->id;
         $session = $table->activeSession();
         if (! $session) {
@@ -131,6 +216,7 @@ class PosScreen extends Component
         $this->cart = [];
         $this->invoiceId = null;
         $this->lastOrderId = null;
+        $this->clearCustomerState();
         $this->idempotencyKey = (string) Str::uuid();
         $this->message = '';
     }
@@ -227,6 +313,17 @@ class PosScreen extends Component
 
     // ---- Ordering ----
 
+    /** Resolve the optional loyalty customer by mobile number. */
+    private function loyaltyCustomer(): ?Customer
+    {
+        $phone = BdPhone::normalize($this->customerPhone);
+        if ($phone === null) {
+            return null;
+        }
+
+        return Customer::query()->where('phone', $phone)->first();
+    }
+
     public function placeOrder(): void
     {
         $branch = app(TenantContext::class)->branch();
@@ -234,12 +331,25 @@ class PosScreen extends Component
             ? TableSession::query()->find($this->sessionId)
             : null;
 
+        // Attach the counter customer (when staff entered their
+        // mobile) so loyalty earn/redeem works for counter sales.
+        $customer = $this->loyaltyCustomer();
+        if (trim($this->customerPhone) !== '' && $customer === null) {
+            $this->message = 'No customer account found for that mobile number; order placed without loyalty.';
+        }
+
         $order = app(PlaceOrder::class)->execute(
             $branch,
             array_values($this->cart),
             $this->idempotencyKey,
             $session,
             app(TenantContext::class)->membership(),
+            'pos',
+            $this->mode === 'takeaway' ? 'takeaway' : 'dine_in',
+            $customer?->name,
+            $customer?->phone,
+            true,
+            $customer,
         );
 
         $this->lastOrderId = $order->id;
@@ -264,6 +374,14 @@ class PosScreen extends Component
 
     public function bill(): void
     {
+        $this->guardBillingCharge();
+        if ($this->mode !== 'takeaway') {
+            $session = TableSession::query()->findOrFail($this->sessionId);
+            $this->guardBranch((int) $session->branch_id);
+        } else {
+            $order = Order::query()->findOrFail($this->lastOrderId);
+            $this->guardBranch((int) $order->branch_id);
+        }
         $discountBp = $this->discountBp();
         $loyaltyPoints = max(0, (int) $this->loyaltyPoints);
         try {
@@ -273,21 +391,30 @@ class PosScreen extends Component
             } else {
                 $session = TableSession::query()->findOrFail($this->sessionId);
                 $this->ensureBillRequested($session);
-                $invoice = app(BillingActions::class)->issueForSession($session->fresh(), $discountBp, null, null, $loyaltyPoints);
+                $invoice = app(BillingActions::class)->issueForSession($session->fresh(), $discountBp, null, null, $loyaltyPoints, $this->loyaltyCustomer());
             }
         } catch (ValidationException $e) {
             $this->message = collect($e->errors())->flatten()->first() ?? 'Billing failed.';
 
             return;
         }
-        $this->loyaltyPoints = '';
+        // The invoice now pins its loyalty customer; the entered
+        // phone/points must not leak into the next bill.
+        $this->clearCustomerState();
         $this->selectInvoice($invoice->id);
         $this->message = 'Invoice #'.$invoice->invoice_no.' issued: '.$this->money($invoice->total_minor);
     }
 
     public function splitEvenly(): void
     {
+        $this->guardBillingCharge();
+        if (max(0, (int) $this->loyaltyPoints) > 0) {
+            $this->message = 'Loyalty redemption applies to a single bill. Clear the points or issue one invoice instead of splitting.';
+
+            return;
+        }
         $session = TableSession::query()->findOrFail($this->sessionId);
+        $this->guardBranch((int) $session->branch_id);
         $this->ensureBillRequested($session);
         $invoices = app(BillingActions::class)->splitEvenly($session->fresh(), max(2, $this->splitCount), $this->discountBp());
         $this->selectInvoice($invoices[0]->id);
@@ -307,7 +434,14 @@ class PosScreen extends Component
 
     public function splitByItems(): void
     {
+        $this->guardBillingCharge();
+        if (max(0, (int) $this->loyaltyPoints) > 0) {
+            $this->message = 'Loyalty redemption applies to a single bill. Clear the points or issue one invoice instead of splitting.';
+
+            return;
+        }
         $session = TableSession::query()->findOrFail($this->sessionId);
+        $this->guardBranch((int) $session->branch_id);
         $groups = [1 => [], 2 => []];
         foreach ($this->billableItems($session) as $item) {
             $groups[(int) ($this->itemGuests[$item->id] ?? 1)][] = $item->id;
@@ -325,28 +459,46 @@ class PosScreen extends Component
 
     public function selectInvoice(int $invoiceId): void
     {
+        abort_unless($this->canViewBilling(), 403, 'You do not have permission to view invoices.');
+        $invoice = Invoice::query()->findOrFail($invoiceId);
+        $this->guardBranch((int) $invoice->branch_id);
+
+        // Reopening an invoice switches transactions: the
+        // previous customer's phone/points must not carry over.
+        $this->clearCustomerState();
         $this->invoiceId = $invoiceId;
         // A new logical payment attempt gets a fresh key; retries of the
         // same attempt (double-tap, network retry) reuse it.
         $this->paymentKey = (string) Str::uuid();
         $this->tendered = '';
 
-        // Reopening an invoice (e.g. after navigation/refresh) restores
-        // its table context so payment and close rules apply correctly.
-        $invoice = Invoice::query()->find($invoiceId);
-        if ($invoice?->table_session_id) {
+        // The transaction context is derived from the invoice
+        // itself, never inherited from whatever was on screen:
+        // a dine-in invoice restores its table/session; a
+        // takeaway invoice clears any stale table/session so
+        // payment can never close or modify an unrelated table.
+        if ($invoice->table_session_id) {
             $this->sessionId = $invoice->table_session_id;
             $this->tableId = $invoice->tableSession?->table_id;
             $this->mode = 'dine_in';
+            $this->lastOrderId = $invoice->order_id;
+        } else {
+            $this->sessionId = null;
+            $this->tableId = null;
+            $this->mode = 'takeaway';
+            $this->lastOrderId = $invoice->order_id;
         }
+        $this->cart = [];
     }
 
     // ---- Payment & close (spec 8.2) ----
 
     public function pay(): void
     {
-        $branch = app(TenantContext::class)->branch();
+        $this->guardBillingCharge();
         $invoice = Invoice::query()->findOrFail($this->invoiceId);
+        $this->guardBranch((int) $invoice->branch_id);
+        $branch = app(TenantContext::class)->branch();
         $tendered = null;
         if ($this->payMethod === 'cash' && $this->tendered !== '') {
             try {
@@ -374,14 +526,20 @@ class PosScreen extends Component
 
         $change = $payment->change_minor > 0 ? ' Change: '.$this->money($payment->change_minor).'.' : '';
 
-        if ($this->mode === 'takeaway') {
+        // Payment follows the invoice's own context: a takeaway
+        // invoice (no table session) never touches a table, and
+        // a dine-in invoice acts on its own session only.
+        if ($invoice->table_session_id === null) {
             $this->message = 'Paid.'.$change;
             $this->invoiceId = null;
+            $this->sessionId = null;
+            $this->tableId = null;
+            $this->clearCustomerState();
 
             return;
         }
 
-        $session = TableSession::query()->findOrFail($this->sessionId);
+        $session = TableSession::query()->findOrFail($invoice->table_session_id);
         if ($session->hasUnpaidInvoices()) {
             $this->message = 'Payment recorded.'.$change.' Other invoices on this table are still open.';
 
@@ -400,17 +558,20 @@ class PosScreen extends Component
         $this->sessionId = null;
         $this->tableId = null;
         $this->invoiceId = null;
+        $this->clearCustomerState();
     }
 
     public function closeTable(): void
     {
         $session = TableSession::query()->findOrFail($this->sessionId);
+        $this->guardBranch((int) $session->branch_id);
         try {
             app(TableSessionActions::class)->close($session, app(TenantContext::class)->membership());
             $this->message = 'Table closed.';
             $this->sessionId = null;
             $this->tableId = null;
             $this->invoiceId = null;
+            $this->clearCustomerState();
         } catch (ValidationException $e) {
             $this->message = collect($e->errors())->flatten()->first() ?? 'Table cannot be closed yet.';
         }
@@ -419,6 +580,7 @@ class PosScreen extends Component
     public function overrideClose(): void
     {
         $session = TableSession::query()->findOrFail($this->sessionId);
+        $this->guardBranch((int) $session->branch_id);
         try {
             app(TableSessionActions::class)->close(
                 $session,
@@ -430,6 +592,7 @@ class PosScreen extends Component
             $this->sessionId = null;
             $this->tableId = null;
             $this->invoiceId = null;
+            $this->clearCustomerState();
         } catch (ValidationException $e) {
             $this->message = collect($e->errors())->flatten()->first() ?? 'Override not allowed.';
         }
@@ -510,6 +673,13 @@ class PosScreen extends Component
             : collect();
         $menu = $branch ? app(MenuService::class)->menuForBranch($branch) : collect();
         $invoice = $this->invoiceId ? Invoice::query()->with('lines')->find($this->invoiceId) : null;
+        if ($invoice !== null && (! $this->branchPermitted((int) $invoice->branch_id) || ! $this->canViewBilling())) {
+            // Never render another branch's invoice (or any
+            // invoice without billing.view), even if the
+            // component property was tampered with.
+            $invoice = null;
+            $this->invoiceId = null;
+        }
         $session = $this->sessionId ? TableSession::query()->find($this->sessionId) : null;
 
         $cartLines = [];
@@ -563,6 +733,8 @@ class PosScreen extends Component
             'recentPaid' => $recentPaid,
             'sessionItems' => $sessionItems,
             'canOverride' => in_array($membership?->role, ['owner', 'manager'], true),
+            'canCharge' => $this->canCharge(),
+            'canViewBilling' => $this->canViewBilling(),
         ]);
     }
 }

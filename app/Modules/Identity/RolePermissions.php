@@ -24,10 +24,20 @@ class RolePermissions
         'order.place' => ['owner', 'manager', 'cashier', 'waiter'],
         'billing.view' => ['owner', 'manager', 'cashier', 'accountant'],
         'billing.charge' => ['owner', 'manager', 'cashier'],
+        // Spec section 10: cash session open/count for
+        // cashiers; close-out, non-sale movements and the
+        // Z-report are restricted financial controls.
+        'cash.open' => ['owner', 'manager', 'cashier'],
+        'cash.count' => ['owner', 'manager', 'cashier'],
+        'cash.close' => ['owner', 'manager'],
+        'cash.movements' => ['owner', 'manager'],
+        'cash.zreport' => ['owner', 'manager', 'accountant'],
         'kitchen.view' => ['owner', 'manager', 'kitchen'],
         'kitchen.operate' => ['owner', 'manager', 'kitchen'],
         'reports.view' => ['owner', 'manager', 'accountant'],
         'cms.edit' => ['owner', 'manager'],
+        'delivery.zones.manage' => ['owner', 'manager'],
+        'reviews.moderate' => ['owner', 'manager'],
     ];
 
     public static function allows(?TenantMembership $membership, string $ability): bool

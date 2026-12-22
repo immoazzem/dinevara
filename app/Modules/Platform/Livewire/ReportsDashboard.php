@@ -17,7 +17,7 @@ use Symfony\Component\HttpFoundation\StreamedResponse;
  * item/category sales, peak hours, payments, CSV exports.
  * Restricted to reports.view roles (owner/manager/accountant).
  */
-#[Layout('layouts.staff')]
+#[Layout('layouts.staff-wide')]
 class ReportsDashboard extends Component
 {
     public string $from = '';
@@ -46,6 +46,32 @@ class ReportsDashboard extends Component
         return app(TenantContext::class)->branch() ?? Branch::query()->where('slug', 'main')->firstOrFail();
     }
 
+    /** Validated report range; invalid input falls back to today. */
+    private function range(): array
+    {
+        $today = BusinessDate::forBranch($this->branch());
+        $from = $this->parseDate($this->from) ?? Carbon::parse($today);
+        $to = $this->parseDate($this->to) ?? Carbon::parse($today);
+        if ($from->greaterThan($to)) {
+            [$from, $to] = [$to, $from];
+        }
+        // Bound the range so a stray date cannot scan years.
+        if ($from->diffInDays($to) > 366) {
+            $from = $to->copy()->subDays(366);
+        }
+
+        return [$from, $to];
+    }
+
+    private function parseDate(string $value): ?Carbon
+    {
+        try {
+            return Carbon::createFromFormat('Y-m-d', $value)?->startOfDay();
+        } catch (\Throwable) {
+            return null;
+        }
+    }
+
     public function setTab(string $tab): void
     {
         $this->authorizeReports();
@@ -57,15 +83,14 @@ class ReportsDashboard extends Component
         $this->authorizeReports();
         $branch = $this->branch();
         $service = app(ReportsService::class);
-        $from = Carbon::parse($this->from);
-        $to = Carbon::parse($this->to);
+        [$from, $to] = $this->range();
         $money = fn ($minor) => number_format(((int) $minor) / 100, 2, '.', '');
 
         [$headers, $rows, $name] = match ($report) {
             'financial' => [
-                ['Business date', 'Invoices', 'Subtotal', 'Discount', 'Service', 'VAT', 'Delivery', 'Loyalty discount', 'Total', 'Paid', 'Balance'],
+                ['Business date', 'Invoices', 'Subtotal', 'Discount', 'Service', 'VAT', 'Delivery', 'Loyalty discount', 'Total', 'Refunded', 'Net total', 'Paid', 'Balance'],
                 $service->financial($branch, $from, $to)->map(fn ($r) => [
-                    (string) $r->business_date, $r->invoices, $money($r->subtotal), $money($r->discount), $money($r->service), $money($r->vat), $money($r->delivery), $money($r->loyalty_discount), $money($r->total), $money($r->paid), $money($r->balance),
+                    (string) $r->business_date, $r->invoices, $money($r->subtotal), $money($r->discount), $money($r->service), $money($r->vat), $money($r->delivery), $money($r->loyalty_discount), $money($r->total), $money($r->refunded), $money($r->net_total), $money($r->paid), $money($r->balance),
                 ]),
                 'financial-report',
             ],
@@ -75,8 +100,8 @@ class ReportsDashboard extends Component
                 'item-sales',
             ],
             'peak' => [
-                ['Hour', 'Orders', 'Revenue'],
-                $service->peakHours($branch, $from, $to)->map(fn ($r) => [sprintf('%02d:00', $r->hour), $r->orders, $money($r->revenue)]),
+                ['Hour (branch time)', 'Orders placed', 'Placed value', 'Sales revenue (net)'],
+                $service->peakHours($branch, $from, $to)->map(fn ($r) => [sprintf('%02d:00', $r->hour), $r->orders, $money($r->placed_revenue), $money($r->revenue)]),
                 'peak-hours',
             ],
             default => [
@@ -98,12 +123,11 @@ class ReportsDashboard extends Component
         $this->authorizeReports();
         $branch = $this->branch();
         $service = app(ReportsService::class);
-        $from = Carbon::parse($this->from);
-        $to = Carbon::parse($this->to);
+        [$from, $to] = $this->range();
 
         return view('livewire.platform.reports-dashboard', [
             'branch' => $branch,
-            'dashboard' => $service->dashboard($branch, Carbon::parse($this->to)),
+            'dashboard' => $service->dashboard($branch, $to),
             'financial' => $service->financial($branch, $from, $to),
             'items' => $service->itemSales($branch, $from, $to),
             'categories' => $service->categorySales($branch, $from, $to),

@@ -11,6 +11,7 @@ use App\Modules\Identity\Models\User;
 use App\Modules\Kitchen\Actions\KitchenActions;
 use App\Modules\Ordering\Actions\PlaceOrder;
 use App\Modules\Ordering\Models\Order;
+use App\Modules\Tenancy\TenantContext;
 use App\Modules\Tenancy\TenantSettings;
 use App\Support\Money;
 use Illuminate\Support\Str;
@@ -19,12 +20,34 @@ use Illuminate\Validation\ValidationException;
 function billingWorld(): array
 {
     [$tenant, $branch, $biryani, $kebab] = orderWorld();
+    // The POS always runs as an authenticated staff member; the
+    // acting membership here is a cashier (billing.charge).
+    $cashier = TenantMembership::create([
+        'tenant_id' => $tenant->id,
+        'user_id' => User::create(['name' => 'Cashier', 'email' => 'cashier@test.local', 'password' => 'password'])->id,
+        'role' => 'cashier',
+        'status' => 'active',
+        'branch_id' => $branch->id,
+    ]);
+    app(TenantContext::class)->setMembership($cashier);
     $table = DiningTable::create(['tenant_id' => $tenant->id, 'branch_id' => $branch->id, 'name' => 'T1']);
     $session = app(TableSessionActions::class)->open($table, 2, null);
     $register = CashRegister::create(['tenant_id' => $tenant->id, 'branch_id' => $branch->id, 'name' => 'Counter']);
-    $cashSession = app(CashActions::class)->openRegister($register, 100000, null);
+    $cashSession = app(CashActions::class)->openRegister($register, 100000, $cashier);
 
     return [$tenant, $branch, $biryani, $kebab, $session, $cashSession];
+}
+
+/** A manager membership for restricted cash operations (close, Z-report). */
+function cashManager($tenant, $branch): TenantMembership
+{
+    return TenantMembership::create([
+        'tenant_id' => $tenant->id,
+        'user_id' => User::create(['name' => 'Cash Manager', 'email' => 'cash-manager-'.Str::random(6).'@test.local', 'password' => 'password'])->id,
+        'role' => 'manager',
+        'status' => 'active',
+        'branch_id' => $branch->id,
+    ]);
 }
 
 test('money math: percentages round half-up and splits sum exactly', function () {
@@ -162,7 +185,7 @@ test('split by items partitions the bill', function () {
 });
 
 test('cash reconciliation counts payments and refunds exactly once', function () {
-    [, $branch, $biryani, , $session, $cashSession] = billingWorld();
+    [$tenant, $branch, $biryani, , $session, $cashSession] = billingWorld();
     app(TenantSettings::class)->set('billing.vat_rate_bp', 0);
     app(TenantSettings::class)->set('billing.service_charge_bp', 0);
 
@@ -183,17 +206,21 @@ test('cash reconciliation counts payments and refunds exactly once', function ()
     app(BillingActions::class)->approveRefund($refund, $manager);
     app(BillingActions::class)->payRefund($refund);
 
-    // refund counted once: 128000 - 8000 = 120000
+    // refund counted once: 128000 - 8000 = 120000. A refund
+    // returns money to the customer; it never reopens the
+    // invoice balance for a second collection (Phase 2C
+    // corrective pass, item 2).
     expect($cashSession->fresh()->expectedCashMinor())->toBe(120000)
         ->and($invoice->fresh()->status)->toBe('partially_refunded')
-        ->and($invoice->fresh()->balance_minor_cache)->toBe(8000);
+        ->and($invoice->fresh()->balance_minor_cache)->toBe(0)
+        ->and($invoice->fresh()->paid_minor_cache)->toBe(20000);
 
-    $closed = app(CashActions::class)->closeRegister($cashSession, 120000, null);
+    $closed = app(CashActions::class)->closeRegister($cashSession, 120000, cashManager($tenant, $branch));
     expect($closed->variance_minor)->toBe(0);
 });
 
 test('z-report summarises the business date', function () {
-    [, $branch, $biryani, , $session] = billingWorld();
+    [$tenant, $branch, $biryani, , $session] = billingWorld();
     app(TenantSettings::class)->set('billing.vat_rate_bp', 500);
     app(TenantSettings::class)->set('billing.service_charge_bp', 0);
 
@@ -201,7 +228,7 @@ test('z-report summarises the business date', function () {
     $invoice = app(BillingActions::class)->issueForSession($session);
     app(BillingActions::class)->recordPayment($branch, 'bkash', $invoice->total_minor, [$invoice->id => $invoice->total_minor], (string) Str::uuid());
 
-    $report = app(CashActions::class)->zReport($branch->id, $invoice->business_date->toDateString());
+    $report = app(CashActions::class)->zReport($branch->id, $invoice->business_date->toDateString(), cashManager($tenant, $branch));
 
     expect($report['invoices_issued'])->toBe(1)
         ->and($report['vat_minor'])->toBe(1400)

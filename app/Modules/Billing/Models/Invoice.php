@@ -18,13 +18,14 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
  * @property int $balance_minor_cache
  * @property int $version
  * @property int $invoice_no
+ * @property int|null $loyalty_customer_id
  */
 class Invoice extends Model
 {
     use BelongsToTenant;
 
     protected $fillable = [
-        'tenant_id', 'branch_id', 'table_session_id', 'order_id', 'business_date',
+        'tenant_id', 'branch_id', 'table_session_id', 'order_id', 'loyalty_customer_id', 'business_date',
         'invoice_no', 'status', 'subtotal_minor', 'discount_minor', 'service_charge_minor',
         'vat_minor', 'delivery_fee_minor', 'loyalty_points_redeemed', 'loyalty_discount_minor', 'total_minor', 'paid_minor_cache', 'balance_minor_cache', 'issued_at',
         'voided_at', 'void_reason', 'tenant_name_snapshot', 'branch_name_snapshot',
@@ -50,18 +51,43 @@ class Invoice extends Model
         return $this->belongsTo(TableSession::class);
     }
 
-    /** @return BelongsTo<Order, $this> */
-    /** The customer behind this invoice (direct order, or a session order). */
+    /** @return BelongsTo<Customer, $this> */
+    public function loyaltyCustomerRelation(): BelongsTo
+    {
+        return $this->belongsTo(Customer::class, 'loyalty_customer_id');
+    }
+
+    /**
+     * The customer loyalty points attach to: the explicit loyalty
+     * customer pinned at issue time, else the unambiguous customer
+     * behind the bill. On a shared table with several customers
+     * and no explicit selection this returns null — points are
+     * never attributed to an arbitrary guest.
+     */
+    public function loyaltyCustomer(): ?Customer
+    {
+        if ($this->loyalty_customer_id !== null) {
+            return $this->loyaltyCustomerRelation()->first();
+        }
+
+        return $this->customer();
+    }
+
+    /** The unambiguous customer behind this invoice, if there is one. */
     public function customer(): ?Customer
     {
         if ($this->order_id !== null) {
             return $this->order()->first()?->customer()->first();
         }
         if ($this->table_session_id !== null) {
-            return Order::query()
+            $customerIds = Order::query()
                 ->where('table_session_id', $this->table_session_id)
                 ->whereNotNull('customer_id')
-                ->first()?->customer()->first();
+                ->distinct()
+                ->pluck('customer_id');
+            if ($customerIds->count() === 1) {
+                return Customer::query()->find($customerIds->first());
+            }
         }
 
         return null;
@@ -92,15 +118,17 @@ class Invoice extends Model
     }
 
     /**
-     * Paid/balance caches derive from allocations minus paid refund
-     * reversals and must reconcile to the same totals (spec 8.5).
+     * Paid cache is net collected (allocations minus paid refunds).
+     * Balance is what remains collectible: refunds return money
+     * already received, they do not reopen the bill, so balance
+     * derives from gross allocations (spec 8.5, corrective pass).
      */
     public function refreshPaymentCache(): void
     {
         $allocated = (int) $this->allocations()->sum('amount_minor');
         $refunded = (int) $this->refunds()->where('status', 'paid')->sum('amount_minor');
         $paid = max(0, $allocated - $refunded);
-        $balance = max(0, $this->total_minor - $paid);
+        $balance = max(0, $this->total_minor - $allocated);
 
         $status = $this->status;
         if (! in_array($status, ['voided'], true)) {

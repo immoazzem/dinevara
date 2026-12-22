@@ -3,18 +3,33 @@
 namespace App\Modules\Customers;
 
 use App\Modules\Billing\Models\Invoice;
+use App\Modules\Billing\Models\Refund;
 use App\Modules\Customers\Models\Customer;
 use App\Modules\Customers\Models\LoyaltyTransaction;
 use App\Modules\Tenancy\TenantSettings;
+use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 
 /**
- * Loyalty points (P2C-04). Default rules from spec §21.2 —
- * 1 point per ৳100 spent, 100 points = ৳50 — owner-configurable
- * through tenant settings. Points are earned when an invoice is
- * fully paid (once per invoice), redeemed as a discount at
- * invoice issue, and returned if that invoice is voided.
+ * Loyalty points (P2C-04, corrective pass). Default rules from
+ * spec §21.2 — 1 point per ৳100 spent, 100 points = ৳50 —
+ * owner-configurable through tenant settings.
+ *
+ * Integrity rules:
+ * - Redemption spends only whole blocks whose value the bill can
+ *   actually absorb after other discounts; unabsorbed points stay
+ *   in the customer's balance.
+ * - Earn is once per invoice, enforced by a partial unique index.
+ * - Points attach to the invoice's explicit loyalty customer
+ *   (shared tables never attribute points arbitrarily).
+ * - Paid refunds reverse earn and restore redeemed points
+ *   proportionally to the refunded share; a full refund reverses
+ *   everything. Earn reversal may take a balance negative when
+ *   points were already spent — the customer re-earns before
+ *   redeeming again.
+ * - Earn base is the invoice total actually paid (post-discount,
+ *   including service/VAT/delivery), floored to whole ৳100s.
  */
 class LoyaltyService
 {
@@ -41,6 +56,31 @@ class LoyaltyService
         $blocks = intdiv($points, $this->redeemPoints());
 
         return $blocks * $this->redeemValueMinor();
+    }
+
+    /**
+     * Plan a redemption against the discount room left on a bill:
+     * spend only the blocks fully absorbed by the room, so a
+     * customer never loses points for discount they did not get.
+     *
+     * @return array{points: int, discount: int}
+     */
+    public function planRedemption(int $requestedPoints, int $discountRoomMinor): array
+    {
+        $value = $this->redeemValueMinor();
+        if ($requestedPoints < $this->redeemPoints() || $value < 1 || $discountRoomMinor < $value) {
+            return ['points' => 0, 'discount' => 0];
+        }
+
+        $blocks = min(
+            intdiv($requestedPoints, $this->redeemPoints()),
+            intdiv($discountRoomMinor, $value),
+        );
+
+        return [
+            'points' => $blocks * $this->redeemPoints(),
+            'discount' => $blocks * $value,
+        ];
     }
 
     public function balance(Customer $customer): int
@@ -80,10 +120,10 @@ class LoyaltyService
         return $blocks * $this->redeemValueMinor();
     }
 
-    /** Award points for a fully paid invoice, once. */
+    /** Award points for a fully paid invoice, once (DB-enforced). */
     public function earnForPaidInvoice(Invoice $invoice): void
     {
-        $customer = $invoice->customer();
+        $customer = $invoice->loyaltyCustomer();
         if ($customer === null || $invoice->balance_minor_cache > 0 || ! in_array($invoice->status, ['issued', 'paid'], true)) {
             return;
         }
@@ -92,23 +132,98 @@ class LoyaltyService
             return;
         }
 
-        DB::transaction(function () use ($invoice, $customer, $points) {
-            $already = LoyaltyTransaction::query()
-                ->where('invoice_id', $invoice->id)
-                ->where('reason', 'earn')
-                ->lockForUpdate()
-                ->exists();
-            if ($already) {
-                return;
+        try {
+            DB::transaction(function () use ($invoice, $customer, $points) {
+                $already = LoyaltyTransaction::query()
+                    ->where('invoice_id', $invoice->id)
+                    ->where('reason', 'earn')
+                    ->lockForUpdate()
+                    ->exists();
+                if ($already) {
+                    return;
+                }
+                LoyaltyTransaction::create([
+                    'tenant_id' => $invoice->tenant_id,
+                    'customer_id' => $customer->id,
+                    'order_id' => $invoice->order_id,
+                    'invoice_id' => $invoice->id,
+                    'points_delta' => $points,
+                    'reason' => 'earn',
+                ]);
+                $customer->forceFill(['loyalty_points_cache' => $this->balance($customer)])->save();
+            });
+        } catch (QueryException) {
+            // The partial unique index rejected a concurrent earn;
+            // the winning transaction already credited the points.
+        }
+    }
+
+    /**
+     * Reverse loyalty effects of paid refunds on an invoice:
+     * earned points are clawed back and redeemed points restored,
+     * each proportional to the cumulative refunded share of the
+     * invoice total. Idempotent across partial refunds because
+     * targets are recomputed from cumulative totals.
+     */
+    public function reverseForRefund(Invoice $invoice, Refund $refund): void
+    {
+        if ($invoice->total_minor < 1) {
+            return;
+        }
+
+        $customer = $invoice->loyaltyCustomer();
+        if ($customer === null) {
+            return;
+        }
+
+        $refundedTotal = (int) $invoice->refunds()->where('status', 'paid')->sum('amount_minor');
+        if ($refundedTotal < 1) {
+            return;
+        }
+
+        $earned = (int) LoyaltyTransaction::query()
+            ->where('invoice_id', $invoice->id)->where('reason', 'earn')->sum('points_delta');
+        $redeemed = -(int) LoyaltyTransaction::query()
+            ->where('invoice_id', $invoice->id)->where('reason', 'redeem')->sum('points_delta');
+
+        $targetEarnReversal = intdiv($earned * $refundedTotal, $invoice->total_minor);
+        $alreadyReversed = -(int) LoyaltyTransaction::query()
+            ->where('invoice_id', $invoice->id)->where('reason', 'earn_reversal')->sum('points_delta');
+
+        $targetRestore = intdiv($redeemed * $refundedTotal, $invoice->total_minor);
+        $alreadyRestored = (int) LoyaltyTransaction::query()
+            ->where('invoice_id', $invoice->id)->where('reason', 'refund_restore')->sum('points_delta');
+
+        $earnDelta = $targetEarnReversal - $alreadyReversed;
+        $restoreDelta = $targetRestore - $alreadyRestored;
+
+        if ($earnDelta < 1 && $restoreDelta < 1) {
+            return;
+        }
+
+        DB::transaction(function () use ($invoice, $refund, $customer, $earnDelta, $restoreDelta) {
+            if ($earnDelta > 0) {
+                LoyaltyTransaction::create([
+                    'tenant_id' => $invoice->tenant_id,
+                    'customer_id' => $customer->id,
+                    'order_id' => $invoice->order_id,
+                    'invoice_id' => $invoice->id,
+                    'refund_id' => $refund->id,
+                    'points_delta' => -$earnDelta,
+                    'reason' => 'earn_reversal',
+                ]);
             }
-            LoyaltyTransaction::create([
-                'tenant_id' => $invoice->tenant_id,
-                'customer_id' => $customer->id,
-                'order_id' => $invoice->order_id,
-                'invoice_id' => $invoice->id,
-                'points_delta' => $points,
-                'reason' => 'earn',
-            ]);
+            if ($restoreDelta > 0) {
+                LoyaltyTransaction::create([
+                    'tenant_id' => $invoice->tenant_id,
+                    'customer_id' => $customer->id,
+                    'order_id' => $invoice->order_id,
+                    'invoice_id' => $invoice->id,
+                    'refund_id' => $refund->id,
+                    'points_delta' => $restoreDelta,
+                    'reason' => 'refund_restore',
+                ]);
+            }
             $customer->forceFill(['loyalty_points_cache' => $this->balance($customer)])->save();
         });
     }

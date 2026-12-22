@@ -3,6 +3,7 @@
 use App\Modules\Billing\Actions\BillingActions;
 use App\Modules\Floor\Models\Branch;
 use App\Modules\Identity\Models\User;
+use App\Modules\Kitchen\Actions\KitchenActions;
 use App\Modules\Menu\Models\Product;
 use App\Modules\Ordering\Actions\PlaceOrder;
 use App\Modules\Ordering\Livewire\OnlineOrder;
@@ -42,8 +43,9 @@ test('delivery orders enforce the zone minimum and carry the fee into the invoic
         ->and($order->tracking_token)->not->toBeNull();
 
     $invoice = app(BillingActions::class)->issueForOrder($order);
+    $vatAdded = $invoice->vat_mode_snapshot === 'inclusive' ? 0 : $invoice->vat_minor;
     expect($invoice->delivery_fee_minor)->toBe(6000)
-        ->and($invoice->total_minor)->toBe($invoice->subtotal_minor - $invoice->discount_minor + $invoice->service_charge_minor + $invoice->vat_minor + 6000);
+        ->and($invoice->total_minor)->toBe($invoice->subtotal_minor - $invoice->discount_minor + $invoice->service_charge_minor + $vatAdded + 6000);
 
     // Below minimum: a cheap item alone is rejected before any write.
     $cheap = Product::withoutTenantScope()->where('tenant_id', $tenant->id)->orderBy('price_minor')->firstOrFail();
@@ -139,10 +141,30 @@ test('staff collect cash and complete the handover from the online board', funct
     app(TenantContext::class)->setMembership($membership);
     app(TenantContext::class)->setBranch($branch);
 
+    // Completion is refused while the kitchen still holds items.
+    Livewire::test(OnlineOrdersBoard::class)
+        ->call('complete', $order->id)
+        ->assertSet('notice', 'Order #'.$order->id.' still has items in the kitchen.');
+    expect($order->fresh()->order_status)->not->toBe('completed');
+
+    // Kitchen finishes every item, then cash + handover.
+    $kitchen = app(KitchenActions::class);
+    foreach ($order->kitchenTickets as $ticket) {
+        foreach ($ticket->items as $item) {
+            $kitchen->startItem($item);
+            $kitchen->readyItem($item->fresh());
+            $kitchen->serveItem($item->fresh());
+        }
+    }
+
     Livewire::test(OnlineOrdersBoard::class)
         ->call('collectCash', $order->id)
-        ->call('complete', $order->id);
+        ->call('complete', $order->id)
+        // Repeating completion is a no-op, not a second handover.
+        ->call('complete', $order->id)
+        ->assertSet('notice', 'Order #'.$order->id.' is already completed.');
 
     expect($invoice->fresh()->balance_minor_cache)->toBe(0)
-        ->and($order->fresh()->order_status)->toBe('completed');
+        ->and($order->fresh()->order_status)->toBe('completed')
+        ->and($order->events()->where('event', 'completed')->count())->toBe(1);
 });

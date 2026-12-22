@@ -138,3 +138,58 @@ Guaranteed delivery is not claimed.
 **Boot checks.** The CI Horizon/Reverb step now fails the job when
 Reverb is not listening or `horizon:status` does not report running;
 the previous ignored-status behaviour was removed.
+
+## ADR-0012 — Phase 3 design freeze and operating policy (2026-12-21)
+
+Context: the Phase 3 plan (`docs/PHASE-3-PLAN.md`) went through
+independent review rounds on 2026-12-20 (commits `e50bb3d`,
+`b467125`, `be93273`): direction, architecture, task IDs P3-01…P3-06
+and sequencing accepted; corrections applied for overflow-safe
+valuation with cumulative proportional rounding, atomic
+serve+deduction, physical vs management reconciliation,
+settled-invoice refund semantics with dual refund limits,
+multi-station tickets, per-batch transfer allocations, expiry
+semantics, supplier-credit valuation and attendance separation.
+
+Decision: **MH approves and freezes the Phase 3 engineering design
+at commit `be93273`**, with a documentation cleanup (count
+adjustments separate from recorded consumption cost, applied
+exactly once; physical supplier returns in the reconciliation
+identity with expiry write-offs counted once as spoilage;
+permission wording reconciled). No further scope expansion or
+planning rounds unless a material contradiction is discovered.
+
+Approved configurable operating defaults:
+
+- Permissive inventory, strict mode opt-in per branch.
+- BDT 500 operational waste threshold; BDT 5,000 manager
+  write-off ceiling.
+- Independent count review above BDT 1,000 or 2% absolute
+  variance, whichever triggers first.
+- Weighted-average historical reference costs (period snapshots).
+- BDT 2,000 cumulative manager refund approval ceiling for
+  related refunds; owner above it.
+- Eight scheduled orders per 30-minute branch slot; 30-minute
+  preparation lead time; free cancellation before kitchen
+  release; no cancellation fee.
+- Zero percent purchase over-receipt tolerance.
+- Net food sales excluding VAT, service and delivery.
+- Recipe cloning included in P3-01; bulk import deferred.
+
+Permission decisions:
+
+- Accountant: inventory, purchasing and food-cost reports
+  read-only.
+- Kitchen and cashier: stock counting allowed without
+  adjustment approval; waste recording allowed within approved
+  thresholds.
+- Cashier: stock availability visibility allowed without
+  purchase costs; purchasing receipts disabled by default,
+  configurable by owner; no refund approval and no inventory
+  adjustment approval.
+
+This approves the **design only**. Phase 3 implementation remains
+unauthorized until the v1 PR stack (#31 → #30 → #32 → … → #38)
+merges on green CI and MH explicitly authorizes implementation.
+v1 functionality stays frozen; no billing changes, spending,
+deployment, hosting purchases or Phase 4 work.

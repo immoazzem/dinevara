@@ -34,12 +34,12 @@ function reportsWorld(): array
 
     // Two paid orders today at different hours + one voided invoice.
     $o1 = app(PlaceOrder::class)->execute($branch, [['product_id' => $kacchi->id, 'qty' => 2]], (string) Str::uuid(), null, null, 'pos');
-    $o1->forceFill(['placed_at' => now()->setTime(13, 15)])->save();
+    $o1->forceFill(['placed_at' => Carbon::now('Asia/Dhaka')->setTime(13, 15)->utc()])->save();
     $i1 = app(BillingActions::class)->issueForOrder($o1);
     app(BillingActions::class)->recordPayment($branch, 'cash', $i1->balance_minor_cache, [$i1->id => $i1->balance_minor_cache], (string) Str::uuid(), null, $i1->balance_minor_cache);
 
     $o2 = app(PlaceOrder::class)->execute($branch, [['product_id' => $biryani->id, 'qty' => 1], ['product_id' => $kacchi->id, 'qty' => 1]], (string) Str::uuid(), null, null, 'online', 'takeaway');
-    $o2->forceFill(['placed_at' => now()->setTime(20, 5)])->save();
+    $o2->forceFill(['placed_at' => Carbon::now('Asia/Dhaka')->setTime(20, 5)->utc()])->save();
     $i2 = app(BillingActions::class)->issueForOrder($o2);
 
     $o3 = app(PlaceOrder::class)->execute($branch, [['product_id' => $biryani->id, 'qty' => 5]], (string) Str::uuid(), null, null, 'pos');

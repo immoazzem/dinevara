@@ -49,9 +49,19 @@ class PlaceOrder
         ?Customer $customer = null,
         ?DeliveryZone $deliveryZone = null,
         ?string $deliveryAddress = null,
+        ?string $notes = null,
     ): Order {
         if ($lines === []) {
             throw ValidationException::withMessages(['lines' => 'An order needs at least one line.']);
+        }
+        if (count($lines) > 50) {
+            throw ValidationException::withMessages(['lines' => 'An order may have at most 50 lines.']);
+        }
+        foreach ($lines as $line) {
+            $qty = (int) $line['qty'];
+            if ($qty < 1 || $qty > 100) {
+                throw ValidationException::withMessages(['lines' => 'Each line quantity must be between 1 and 100.']);
+            }
         }
 
         $existing = Order::query()->where('idempotency_key', $idempotencyKey)->first();
@@ -60,7 +70,7 @@ class PlaceOrder
         }
 
         try {
-            return DB::transaction(function () use ($branch, $lines, $idempotencyKey, $session, $actor, $channel, $type, $guestName, $guestPhone, $fireToKitchen, $customer, $deliveryZone, $deliveryAddress) {
+            return DB::transaction(function () use ($branch, $lines, $idempotencyKey, $session, $actor, $channel, $type, $guestName, $guestPhone, $fireToKitchen, $customer, $deliveryZone, $deliveryAddress, $notes) {
                 if ($session) {
                     $locked = TableSession::query()->lockForUpdate()->findOrFail($session->id);
                     if (! $locked->isActive()) {
@@ -115,6 +125,7 @@ class PlaceOrder
                     'placed_by_membership_id' => $actor?->id,
                     'guest_name' => $guestName,
                     'guest_phone' => $guestPhone,
+                    'notes' => $notes !== null && trim($notes) !== '' ? trim($notes) : null,
                     'placed_at' => now(),
                 ]);
 

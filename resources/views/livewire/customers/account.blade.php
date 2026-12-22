@@ -9,8 +9,8 @@
             <p class="mt-1 text-sm opacity-70">{{ $customer->name }} · {{ $customer->phone }}</p>
         </div>
         <div class="flex overflow-hidden rounded-full border border-[var(--line)] text-sm">
-            <button type="button" wire:click="setLocale('bn')" class="px-3 py-1.5 {{ $bn ? 'bg-[var(--accent)] text-white' : 'bg-white' }}">বাংলা</button>
-            <button type="button" wire:click="setLocale('en')" class="px-3 py-1.5 {{ ! $bn ? 'bg-[var(--accent)] text-white' : 'bg-white' }}">EN</button>
+            <button type="button" wire:click="setLocale('bn')" class="min-h-[44px] px-3 py-1.5 {{ $bn ? 'bg-[var(--accent)] text-white' : 'bg-white' }}">বাংলা</button>
+            <button type="button" wire:click="setLocale('en')" class="min-h-[44px] px-3 py-1.5 {{ ! $bn ? 'bg-[var(--accent)] text-white' : 'bg-white' }}">EN</button>
         </div>
     </header>
 
@@ -38,7 +38,7 @@
                             {{ $bn ? 'আবার অর্ডার করুন' : 'Reorder' }}
                         </button>
                     </div>
-                    @if (($order->order_status === 'completed' || $order->fulfilment_status === 'completed') && ! in_array($order->id, $reviewedOrderIds))
+                    @if ($order->order_status === 'completed' && $order->payment_status_cache === 'paid' && ! in_array($order->id, $reviewedOrderIds))
                         @if ($reviewOrderId === $order->id)
                             <div class="mt-3 border-t border-[var(--line)] pt-3">
                                 <div class="flex gap-1">

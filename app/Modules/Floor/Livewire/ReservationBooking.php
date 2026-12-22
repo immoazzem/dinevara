@@ -11,6 +11,7 @@ use App\Modules\Tenancy\TenantContext;
 use App\Support\BdPhone;
 use Carbon\Carbon;
 use Illuminate\Support\Facades\Auth;
+use Illuminate\Support\Facades\RateLimiter;
 use Illuminate\Validation\ValidationException;
 use Livewire\Attributes\Layout;
 use Livewire\Attributes\Locked;
@@ -98,6 +99,18 @@ class ReservationBooking extends Component
 
             return;
         }
+
+        // Public booking abuse guard: bound submissions per
+        // phone + IP so tables cannot be blocked in bulk.
+        $limiterKey = 'reservation-book:'.$this->tenantId.':'.$phone.':'.request()->ip();
+        if (RateLimiter::tooManyAttempts($limiterKey, 5)) {
+            $this->notice = $this->locale === 'en'
+                ? 'Too many booking attempts. Please wait a minute.'
+                : 'অনেকবার বুকিংয়ের চেষ্টা হয়েছে। এক মিনিট অপেক্ষা করুন।';
+
+            return;
+        }
+        RateLimiter::hit($limiterKey, 60);
 
         $reservedFor = Carbon::parse($this->date.' '.$this->time, config('app.timezone'));
 

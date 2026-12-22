@@ -1,5 +1,5 @@
 @php $money = fn ($minor) => '৳'.number_format($minor / 100, 2); @endphp
-<div class="mx-auto max-w-4xl">
+<div class="mx-auto w-full max-w-6xl">
     <h1 class="text-2xl font-bold tracking-tight">Online orders — {{ $branch->name }}</h1>
     <p class="mt-1 text-sm opacity-70">Pickup and delivery orders for today. Kitchen progress flows through the KDS.</p>
 

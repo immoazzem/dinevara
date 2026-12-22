@@ -8,15 +8,36 @@ use App\Modules\Billing\Models\CashRegisterSession;
 use App\Modules\Billing\Models\Invoice;
 use App\Modules\Billing\Models\Payment;
 use App\Modules\Identity\Models\TenantMembership;
+use App\Modules\Identity\RolePermissions;
 use App\Support\BusinessDate;
+use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 
-/** Cash register sessions and the Z-report (spec 8.5). */
+/**
+ * Cash register sessions and the Z-report (spec 8.5).
+ * Every operation enforces its spec section 10 permission
+ * and branch ownership server-side: cashiers open and count,
+ * managers/owners record movements and finalize close-out,
+ * and the Z-report is a restricted financial report. Denied
+ * operations throw before any record changes.
+ */
 class CashActions
 {
+    private function authorize(?TenantMembership $actor, string $ability, int $branchId): void
+    {
+        if (! RolePermissions::allows($actor, $ability)) {
+            throw new AuthorizationException('You do not have permission for this cash operation.');
+        }
+        if ($actor->branch_id !== null && (int) $actor->branch_id !== $branchId) {
+            throw new AuthorizationException('That cash register belongs to another branch.');
+        }
+    }
+
     public function openRegister(CashRegister $register, int $openingFloatMinor, ?TenantMembership $actor): CashRegisterSession
     {
+        $this->authorize($actor, 'cash.open', (int) $register->branch_id);
+
         return DB::transaction(function () use ($register, $openingFloatMinor, $actor) {
             $locked = CashRegister::query()->lockForUpdate()->findOrFail($register->id);
 
@@ -40,6 +61,7 @@ class CashActions
     /** Non-sale cash only (float top-ups, petty cash, bank drops). */
     public function recordMovement(CashRegisterSession $session, string $type, int $amountMinor, string $reason, ?TenantMembership $actor): CashMovement
     {
+        $this->authorize($actor, 'cash.movements', (int) $session->branch_id);
         if (! in_array($type, ['in', 'out', 'drop', 'payout'], true)) {
             throw ValidationException::withMessages(['type' => 'Unknown cash movement type.']);
         }
@@ -61,8 +83,36 @@ class CashActions
         });
     }
 
+    /**
+     * Record the close-out count (spec section 10: cashiers
+     * open/count). The session stays open until a manager or
+     * owner finalizes the close with closeRegister().
+     */
+    public function recordCount(CashRegisterSession $session, int $countedCashMinor, ?TenantMembership $actor): CashRegisterSession
+    {
+        $this->authorize($actor, 'cash.count', (int) $session->branch_id);
+
+        return DB::transaction(function () use ($session, $countedCashMinor, $actor) {
+            $locked = CashRegisterSession::query()->lockForUpdate()->findOrFail($session->id);
+            if ($locked->status !== 'open') {
+                throw ValidationException::withMessages(['session' => 'Cash session is already closed.']);
+            }
+
+            $locked->forceFill([
+                'counted_cash_minor' => $countedCashMinor,
+                'counted_by' => $actor?->id,
+                'counted_at' => now(),
+                'version' => $locked->version + 1,
+            ])->save();
+
+            return $locked;
+        });
+    }
+
     public function closeRegister(CashRegisterSession $session, int $countedCashMinor, ?TenantMembership $actor): CashRegisterSession
     {
+        $this->authorize($actor, 'cash.close', (int) $session->branch_id);
+
         return DB::transaction(function () use ($session, $countedCashMinor, $actor) {
             $locked = CashRegisterSession::query()->lockForUpdate()->findOrFail($session->id);
             if ($locked->status !== 'open') {
@@ -88,8 +138,9 @@ class CashActions
      * Z-report for a branch business date: generated from records,
      * reprintable, never editable (spec 8.5).
      */
-    public function zReport(int $branchId, string $businessDate): array
+    public function zReport(int $branchId, string $businessDate, ?TenantMembership $actor): array
     {
+        $this->authorize($actor, 'cash.zreport', $branchId);
         $invoices = Invoice::query()
             ->where('branch_id', $branchId)
             ->whereDate('business_date', $businessDate)
