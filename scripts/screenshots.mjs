@@ -248,10 +248,17 @@ await shot(page, 'kot');
   await goto(page, '/staff/floor-plan', 'floor plan');
   await requireVisible(page, page.getByText('Bill requested').first(), 'floor plan bill state');
   await shot(page, 'floor-plan');
-  await page.locator('button', { hasText: 'T1' }).first().click({ force: true });
-  await page.waitForTimeout(600);
+  // The request panel can miss the first table click when cards
+  // overlap; retry opening T1 until the Done action is visible.
+  const doneButton = page.getByRole('button', { name: 'Done' }).first();
+  for (let attempt = 0; attempt < 4; attempt++) {
+    await page.locator('button', { hasText: 'T1' }).first().click({ force: true });
+    await page.waitForTimeout(800);
+    if (await doneButton.isVisible().catch(() => false)) break;
+    if (attempt === 3) await requireVisible(page, doneButton, 'floor plan done action');
+  }
   await requireVisible(page, page.getByText('Bill requested').first(), 'floor plan request panel');
-  await page.getByRole('button', { name: 'Done' }).first().click({ force: true });
+  await doneButton.click({ force: true });
   await page.waitForTimeout(600);
 
   // Merge interface: open T2, merge it into T1, orders stay put.
