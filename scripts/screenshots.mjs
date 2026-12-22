@@ -263,23 +263,35 @@ await shot(page, 'kot');
 
   // Merge interface: open T2, merge it into T1, orders stay put.
   // Floor-plan tables are absolutely positioned and can overlap, so
-  // click the T2 card directly rather than by hit-test.
-  const mergeSelect = page.locator('select[wire\\:model="mergeToId"]');
-  for (let attempt = 0; attempt < 4; attempt++) {
-    await page.locator('button', { hasText: 'T2' }).first().click({ force: true });
-    await page.waitForTimeout(800);
-    const openButton = page.getByRole('button', { name: 'Open table' });
-    if (await openButton.isVisible().catch(() => false)) {
-      await openButton.click({ force: true });
-      await page.waitForTimeout(1000);
+  // click the T2 card directly rather than by hit-test. The panel
+  // occasionally misses clicks in CI; reload and retry the whole
+  // sequence before giving up.
+  let merged = false;
+  for (let attempt = 0; attempt < 3 && !merged; attempt++) {
+    try {
+      await goto(page, '/staff/floor-plan', 'floor plan merge');
+      const mergeSelect = page.locator('select[wire\\:model="mergeToId"]');
+      for (let i = 0; i < 4; i++) {
+        await page.locator('button', { hasText: 'T2' }).first().click({ force: true });
+        await page.waitForTimeout(800);
+        const openButton = page.getByRole('button', { name: 'Open table' });
+        if (await openButton.isVisible().catch(() => false)) {
+          await openButton.click({ force: true });
+          await page.waitForTimeout(1000);
+        }
+        if (await mergeSelect.isVisible().catch(() => false)) break;
+      }
+      await requireVisible(page, mergeSelect, 'floor plan merge select');
+      await mergeSelect.selectOption({ label: 'T1' });
+      await page.getByRole('button', { name: 'Merge', exact: true }).click({ force: true });
+      await page.waitForTimeout(800);
+      await requireVisible(page, page.getByText('Sessions merged.').first(), 'floor plan merge');
+      merged = true;
+    } catch (e) {
+      if (attempt === 2) throw e;
+      console.log(`merge attempt ${attempt + 1} failed, retrying`);
     }
-    if (await mergeSelect.isVisible().catch(() => false)) break;
-    if (attempt === 3) await requireVisible(page, mergeSelect, 'floor plan merge select');
   }
-  await mergeSelect.selectOption({ label: 'T1' });
-  await page.getByRole('button', { name: 'Merge', exact: true }).click({ force: true });
-  await page.waitForTimeout(800);
-  await requireVisible(page, page.getByText('Sessions merged.').first(), 'floor plan merge');
   await shot(page, 'floor-plan-merged');
 
   // POS: the earlier Z-report section closed the register, so
