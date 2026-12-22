@@ -45,6 +45,22 @@ implementation not authorized; v1.0.0 not tagged yet)
   Redis resilience, backup/restore, Playwright screenshots. v1.0.0 not tagged yet; Phase 3 design
   remains frozen, implementation not authorized.
 
+- PR #39 accepted on independent review and merged to main
+  at `f1f25df` (branch preserved). Release-hardening follow-up
+  (this change; PR/CI PENDING): voiding one even-split share
+  no longer strands a partially covered item — issuance is
+  coverage-aware and reissues the voided share exactly
+  (identical discount/service/VAT/lines) when the residual
+  matches voided history; invoices with any payment
+  allocation or refund history cannot be voided, including
+  fully refunded invoices at zero paid cache;
+  `issueForOrder()` locks the table session before order/item
+  rows for dining orders; FloorMergeTest Livewire assertions
+  stabilized (instance-call pattern); QR order_item_id →
+  invoice-line linkage asserted in an integration test.
+  v1.0.0 not tagged yet; Phase 3 design remains frozen,
+  implementation not authorized.
+
 ## Versions (verified)
 
 - Laravel 13.47.0 · PHP runtime 8.5 latest patch, 8.6 matrix-green (ADR-0008;
