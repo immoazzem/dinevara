@@ -26,10 +26,19 @@ authorized by technical acceptance.
   #31 `30afd3d` → #30 `3969a75` → #32 `f8942a5` → #33
   `6b5e805` → #34 `e03ea5d` → #35 `70d5f2e` → #36
   `be7baee` → #37 `0a770a0` → #38 `57a0d3e` (+ `cecef2f`)
-- [ ] Session-closure financial-coverage corrective merged
-  and CI-green — PR #39, CI run #311 (`51089901840`) green
-  (awaiting final review/merge); defect found by independent review of
-  `cecef2f`: served uninvoiced items could close normally
+- [x] Session-closure financial-coverage corrective merged
+  and CI-green — PR #39 merged to main at `f1f25df`
+  (CI runs #311/#312 green); defect found by independent
+  review of `cecef2f`: served uninvoiced items could close
+  normally; restored T1 QR payment journey accepted
+- [ ] V1 release-hardening PR merged and CI-green —
+  PR #40, CI run #314 (`51115072320`) green, awaiting owner approval to merge; covers voided
+  even-split recovery by exact residual reissuance,
+  refunded-invoice immutability (no void with payment/
+  refund history), session-first lock order in
+  `issueForOrder()`, FloorMergeTest stabilization, and a QR
+  order_item_id → invoice-line integration assertion.
+  Do not merge without MH approval; v1.0.0 not tagged yet
 - [ ] Tag the merged v1 release (e.g. `v1.0.0`) after the
   final merge; keep PRs, audits and evidence preserved
 

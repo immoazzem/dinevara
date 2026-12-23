@@ -38,6 +38,24 @@
   Corrective PR: #39, CI run #311 (`51089901840`) green. v1.0.0 not tagged yet; Phase 3 design
   remains frozen, implementation not authorized.
 
+## 2026-12-22 — v1 release hardening (PR #39 merged `f1f25df`)
+
+- PR #39 accepted on independent review and merged to main
+  at `f1f25df` (branch preserved). Release-hardening follow-up
+  (PR #40, CI run #314 green, awaiting merge approval): voiding one even-split share
+  no longer strands a partially covered item — issuance is
+  coverage-aware and reissues the voided share exactly
+  (identical discount/service/VAT/lines) when the residual
+  matches voided history; invoices with any payment
+  allocation or refund history cannot be voided, including
+  fully refunded invoices at zero paid cache;
+  `issueForOrder()` locks the table session before order/item
+  rows for dining orders; FloorMergeTest Livewire assertions
+  stabilized (instance-call pattern); QR order_item_id →
+  invoice-line linkage asserted in an integration test.
+  v1.0.0 not tagged yet; Phase 3 design remains frozen,
+  implementation not authorized.
+
 ## 2026-12-20 — Dinevara v1 technical implementation accepted
 
 - MH officially accepted Phase 2C and the v1 technical

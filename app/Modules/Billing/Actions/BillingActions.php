@@ -4,6 +4,7 @@ namespace App\Modules\Billing\Actions;
 
 use App\Modules\Billing\Models\CashRegisterSession;
 use App\Modules\Billing\Models\Invoice;
+use App\Modules\Billing\Models\InvoiceLine;
 use App\Modules\Billing\Models\Payment;
 use App\Modules\Billing\Models\Refund;
 use App\Modules\Billing\Services\BillingSettings;
@@ -48,6 +49,19 @@ class BillingActions
 
             $loyaltyCustomer = $this->resolveSessionLoyaltyCustomer($session, $loyaltyPoints, $loyaltyCustomer);
 
+            // Exact residual reissuance (v1 hardening): when the
+            // billable residual is precisely the lines of voided
+            // invoice(s) — e.g. one voided even-split share — copy
+            // those invoices' components instead of recomputing, so
+            // discount/service/VAT are never duplicated or shifted
+            // by allocation rounding.
+            if ($discountBp === null && $discountMinor === null && $loyaltyPoints === 0) {
+                $reissued = $this->reissueVoidedResidual($session->branch()->firstOrFail(), $items, $session, null, $customerLabel);
+                if ($reissued !== null) {
+                    return $reissued;
+                }
+            }
+
             return $this->issueInvoice($session->branch()->firstOrFail(), $items, $discountBp, $discountMinor, $session, null, $customerLabel, 0, $loyaltyPoints, $loyaltyCustomer);
         });
     }
@@ -88,14 +102,37 @@ class BillingActions
     public function issueForOrder(Order $order, ?int $discountBp = null, ?int $discountMinor = null, ?string $customerLabel = null, int $loyaltyPoints = 0): Invoice
     {
         return DB::transaction(function () use ($order, $discountBp, $discountMinor, $customerLabel, $loyaltyPoints) {
-            Order::query()->lockForUpdate()->findOrFail($order->id);
-            $items = $order->items()->whereNull('voided_at')->lockForUpdate()->get()
-                ->reject(fn (OrderItem $i) => $this->itemAlreadyInvoiced($i));
+            // Lock order (v1 hardening): dining orders lock their
+            // table session BEFORE the order and item rows — the
+            // same order TableSessionActions::close, PlaceOrder,
+            // session invoicing and voidInvoice use — so closure
+            // and single-order invoicing serialize instead of
+            // deadlocking or stranding uncovered items. Takeaway
+            // and online orders have no session and skip this lock.
+            $sessionId = Order::query()->whereKey($order->id)->value('table_session_id');
+            $session = null;
+            if ($sessionId !== null) {
+                $session = TableSession::query()->lockForUpdate()->findOrFail($sessionId);
+            }
+            $lockedOrder = Order::query()->lockForUpdate()->findOrFail($order->id);
+            if ((int) ($lockedOrder->table_session_id ?? 0) !== (int) ($sessionId ?? 0)) {
+                throw ValidationException::withMessages(['order' => 'Order moved to another table session; please retry.']);
+            }
+            $items = $this->residualBillableItems(
+                $lockedOrder->items()->whereNull('voided_at')->orderBy('id')->lockForUpdate()->get()
+            );
             if ($items->isEmpty()) {
                 throw ValidationException::withMessages(['order' => 'No billable items on this order.']);
             }
 
-            return $this->issueInvoice($order->branch()->firstOrFail(), $items, $discountBp, $discountMinor, $order->tableSession()->first(), $order, $customerLabel, (int) $order->delivery_fee_minor, $loyaltyPoints, $order->customer()->first());
+            if ($discountBp === null && $discountMinor === null && $loyaltyPoints === 0) {
+                $reissued = $this->reissueVoidedResidual($lockedOrder->branch()->firstOrFail(), $items, $session, $lockedOrder, $customerLabel);
+                if ($reissued !== null) {
+                    return $reissued;
+                }
+            }
+
+            return $this->issueInvoice($lockedOrder->branch()->firstOrFail(), $items, $discountBp, $discountMinor, $session, $lockedOrder, $customerLabel, (int) $lockedOrder->delivery_fee_minor, $loyaltyPoints, $lockedOrder->customer()->first());
         });
     }
 
@@ -322,6 +359,16 @@ class BillingActions
             if ($locked->paid_minor_cache > 0) {
                 throw ValidationException::withMessages(['invoice' => 'A paid invoice cannot be voided; refund it instead.']);
             }
+            // Refunded-invoice immutability (v1 hardening): any
+            // historical payment allocation or refund row makes
+            // the invoice part of settled financial history — even
+            // a fully refunded invoice whose paid cache returned
+            // to zero. Voiding it would orphan allocations,
+            // refunds and loyalty reversals, so reject before any
+            // mutation; history stays byte-identical.
+            if ($locked->allocations()->exists() || $locked->refunds()->exists()) {
+                throw ValidationException::withMessages(['invoice' => 'An invoice with payment or refund history cannot be voided.']);
+            }
 
             $locked->forceFill(['status' => 'voided', 'voided_at' => now(), 'void_reason' => $reason, 'version' => $locked->version + 1])->save();
             app(LoyaltyService::class)->refundForVoidedInvoice($locked);
@@ -422,14 +469,14 @@ class BillingActions
     {
         TableSession::query()->lockForUpdate()->findOrFail($session->id);
 
-        return OrderItem::query()
-            ->whereIn('order_id', $session->orders()->select('id'))
-            ->whereNull('voided_at')
-            ->orderBy('id')
-            ->lockForUpdate()
-            ->get()
-            ->reject(fn (OrderItem $i) => $this->itemAlreadyInvoiced($i))
-            ->values();
+        return $this->residualBillableItems(
+            OrderItem::query()
+                ->whereIn('order_id', $session->orders()->select('id'))
+                ->whereNull('voided_at')
+                ->orderBy('id')
+                ->lockForUpdate()
+                ->get()
+        );
     }
 
     /**
@@ -537,12 +584,146 @@ class BillingActions
         return $shares;
     }
 
-    private function itemAlreadyInvoiced(OrderItem $item): bool
+    /**
+     * Coverage-aware billable items (v1 hardening): an item is
+     * billable for its uncovered residual — line total minus the
+     * invoice lines on non-voided invoices — not merely when it
+     * has no invoice line at all. Voiding one even-split share
+     * therefore leaves a residual that can be invoiced again
+     * exactly, instead of a partially covered item that no
+     * issuance path could ever bill and closure could never
+     * accept. Returned clones carry the residual as
+     * line_total_minor; the stored order items are untouched.
+     * Zero-price lines stay billable at zero only when never
+     * invoiced, preserving complimentary behaviour.
+     */
+    private function residualBillableItems($items)
     {
-        return $item->newQuery()
-            ->whereKey($item->id)
-            ->whereHas('invoiceLines', fn ($q) => $q->whereHas('invoice', fn ($q2) => $q2->where('status', '!=', 'voided')))
-            ->exists();
+        $items = collect($items)->values();
+        if ($items->isEmpty()) {
+            return $items;
+        }
+
+        $covered = InvoiceLine::query()
+            ->whereIn('order_item_id', $items->pluck('id'))
+            ->whereHas('invoice', fn ($q) => $q->where('status', '!=', 'voided'))
+            ->groupBy('order_item_id')
+            ->selectRaw('order_item_id, SUM(line_total_minor) as covered_minor')
+            ->pluck('covered_minor', 'order_item_id');
+
+        return $items
+            ->map(function (OrderItem $item) use ($covered) {
+                $residual = (int) $item->line_total_minor - (int) ($covered[$item->id] ?? 0);
+                if ($residual < 0 || ($residual === 0 && (int) $item->line_total_minor > 0)) {
+                    return null;
+                }
+                if ($residual === 0 && isset($covered[$item->id])) {
+                    return null;
+                }
+                $clone = clone $item;
+                $clone->line_total_minor = $residual;
+
+                return $clone;
+            })
+            ->filter()
+            ->values();
+    }
+
+    /**
+     * Exact residual reissuance: if voided invoice(s) on this
+     * session/order exactly partition the billable residual
+     * (every residual paisa matched by a voided line, nothing
+     * left over), reissue copies with identical subtotal,
+     * discount, service, VAT, delivery fee, total and lines —
+     * no recomputation, so nothing is duplicated or shifted.
+     * Returns the last reissued invoice, or null when the
+     * residual does not match voided history exactly (caller
+     * falls back to ordinary residual billing). Invoices that
+     * redeemed loyalty points are never copied: their points
+     * were restored on void and must be redeemed afresh.
+     */
+    private function reissueVoidedResidual(Branch $branch, $items, ?TableSession $session, ?Order $order, ?string $customerLabel): ?Invoice
+    {
+        $residual = [];
+        foreach ($items as $item) {
+            if ((int) $item->line_total_minor > 0) {
+                $residual[(int) $item->id] = (int) $item->line_total_minor;
+            }
+        }
+        if ($residual === []) {
+            return null;
+        }
+
+        $voided = Invoice::query()
+            ->where('status', 'voided')
+            ->where('loyalty_points_redeemed', 0)
+            ->where('loyalty_discount_minor', 0)
+            ->when($session !== null, fn ($q) => $q->where('table_session_id', $session->id))
+            ->when($session === null && $order !== null, fn ($q) => $q->where('order_id', $order->id))
+            ->whereHas('lines', fn ($q) => $q->whereIn('order_item_id', array_keys($residual)))
+            ->orderBy('id')
+            ->lockForUpdate()
+            ->get();
+
+        $matched = [];
+        foreach ($voided as $invoice) {
+            $lines = $invoice->lines()->get();
+            $fits = $lines->isNotEmpty();
+            foreach ($lines as $line) {
+                if (($residual[(int) $line->order_item_id] ?? 0) < (int) $line->line_total_minor) {
+                    $fits = false;
+                    break;
+                }
+            }
+            if (! $fits) {
+                continue;
+            }
+            foreach ($lines as $line) {
+                $residual[(int) $line->order_item_id] -= (int) $line->line_total_minor;
+            }
+            $matched[] = $invoice;
+        }
+        if ($matched === [] || array_filter($residual) !== []) {
+            return null;
+        }
+
+        $last = null;
+        foreach ($matched as $voidedInvoice) {
+            $totals = [
+                'subtotal' => (int) $voidedInvoice->subtotal_minor,
+                'discount' => (int) $voidedInvoice->discount_minor,
+                'service' => (int) $voidedInvoice->service_charge_minor,
+                'vat' => (int) $voidedInvoice->vat_minor,
+                'delivery' => (int) $voidedInvoice->delivery_fee_minor,
+                'total' => (int) $voidedInvoice->total_minor,
+                'loyalty_points' => 0,
+                'loyalty_discount' => 0,
+                'loyalty_customer_id' => null,
+            ];
+            $invoice = $this->createInvoiceRow(
+                $branch, $totals, $totals['total'], $session, $order,
+                $customerLabel ?? 'Reissued after void of invoice #'.$voidedInvoice->invoice_no,
+            );
+            foreach ($voidedInvoice->lines()->orderBy('id')->get() as $line) {
+                $invoice->lines()->create([
+                    'tenant_id' => $invoice->tenant_id,
+                    'order_item_id' => $line->order_item_id,
+                    'description_snapshot' => $line->description_snapshot,
+                    'modifiers_snapshot' => $line->modifiers_snapshot,
+                    'qty' => $line->qty,
+                    'unit_price_minor' => $line->unit_price_minor,
+                    'line_total_minor' => $line->line_total_minor,
+                    'discount_minor' => $line->discount_minor,
+                    'vat_minor' => $line->vat_minor,
+                ]);
+            }
+            $this->outbox->record('invoice.reissued', 'invoice', (string) $invoice->id, [
+                'voided_invoice_id' => $voidedInvoice->id,
+            ]);
+            $last = $invoice->fresh('lines');
+        }
+
+        return $last;
     }
 
     /**
