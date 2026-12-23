@@ -30,6 +30,10 @@ use Illuminate\Validation\ValidationException;
  *   redeeming again.
  * - Earn base is the invoice total actually paid (post-discount,
  *   including service/VAT/delivery), floored to whole ৳100s.
+ * - Lock order everywhere: invoice rows in ID order, then
+ *   customer rows in ID order, then journal/cache mutations —
+ *   so loyalty_points_cache always equals the ledger SUM even
+ *   when different invoices of one customer settle at once.
  */
 class LoyaltyService
 {
@@ -120,37 +124,48 @@ class LoyaltyService
         return $blocks * $this->redeemValueMinor();
     }
 
-    /** Award points for a fully paid invoice, once (DB-enforced). */
+    /**
+     * Award points for a fully paid invoice, once (DB-enforced).
+     * Lock order (QA round 3): invoice row, then customer row,
+     * then journal/cache — the customer lock serializes cache
+     * writes across different invoices of one customer so
+     * loyalty_points_cache always equals the ledger SUM.
+     */
     public function earnForPaidInvoice(Invoice $invoice): void
     {
-        $customer = $invoice->loyaltyCustomer();
-        if ($customer === null || $invoice->balance_minor_cache > 0 || ! in_array($invoice->status, ['issued', 'paid'], true)) {
-            return;
-        }
-        $points = intdiv($invoice->total_minor, 10000) * $this->pointsPer100();
-        if ($points < 1) {
-            return;
-        }
-
         try {
-            DB::transaction(function () use ($invoice, $customer, $points) {
+            DB::transaction(function () use ($invoice) {
+                $lockedInvoice = Invoice::query()->lockForUpdate()->findOrFail($invoice->id);
+                $customer = $lockedInvoice->loyaltyCustomer();
+                if ($customer === null || $lockedInvoice->balance_minor_cache > 0 || ! in_array($lockedInvoice->status, ['issued', 'paid'], true)) {
+                    return;
+                }
+                $points = intdiv($lockedInvoice->total_minor, 10000) * $this->pointsPer100();
+                if ($points < 1) {
+                    return;
+                }
+                $lockedCustomer = Customer::query()->lockForUpdate()->findOrFail($customer->id);
                 $already = LoyaltyTransaction::query()
-                    ->where('invoice_id', $invoice->id)
+                    ->where('invoice_id', $lockedInvoice->id)
                     ->where('reason', 'earn')
                     ->lockForUpdate()
                     ->exists();
                 if ($already) {
+                    // Still refresh the cache under the lock: a
+                    // concurrent writer may have left it stale.
+                    $lockedCustomer->forceFill(['loyalty_points_cache' => $this->balance($lockedCustomer)])->save();
+
                     return;
                 }
                 LoyaltyTransaction::create([
-                    'tenant_id' => $invoice->tenant_id,
-                    'customer_id' => $customer->id,
-                    'order_id' => $invoice->order_id,
-                    'invoice_id' => $invoice->id,
+                    'tenant_id' => $lockedInvoice->tenant_id,
+                    'customer_id' => $lockedCustomer->id,
+                    'order_id' => $lockedInvoice->order_id,
+                    'invoice_id' => $lockedInvoice->id,
                     'points_delta' => $points,
                     'reason' => 'earn',
                 ]);
-                $customer->forceFill(['loyalty_points_cache' => $this->balance($customer)])->save();
+                $lockedCustomer->forceFill(['loyalty_points_cache' => $this->balance($lockedCustomer)])->save();
             });
         } catch (QueryException) {
             // The partial unique index rejected a concurrent earn;
@@ -167,47 +182,49 @@ class LoyaltyService
      */
     public function reverseForRefund(Invoice $invoice, Refund $refund): void
     {
-        if ($invoice->total_minor < 1) {
-            return;
-        }
+        // Lock order (QA round 3): invoice row, then customer
+        // row, then target computation + journal/cache. Targets
+        // and the cache are computed only under the customer
+        // lock, so simultaneous refunds on different invoices of
+        // one customer serialize and the cache equals the ledger.
+        DB::transaction(function () use ($invoice, $refund) {
+            $lockedInvoice = Invoice::query()->lockForUpdate()->findOrFail($invoice->id);
+            if ($lockedInvoice->total_minor < 1) {
+                return;
+            }
+            $customer = $lockedInvoice->loyaltyCustomer();
+            if ($customer === null) {
+                return;
+            }
+            $lockedCustomer = Customer::query()->lockForUpdate()->findOrFail($customer->id);
 
-        $customer = $invoice->loyaltyCustomer();
-        if ($customer === null) {
-            return;
-        }
+            $refundedTotal = (int) $lockedInvoice->refunds()->where('status', 'paid')->sum('amount_minor');
+            if ($refundedTotal < 1) {
+                return;
+            }
 
-        $refundedTotal = (int) $invoice->refunds()->where('status', 'paid')->sum('amount_minor');
-        if ($refundedTotal < 1) {
-            return;
-        }
+            $earned = (int) LoyaltyTransaction::query()
+                ->where('invoice_id', $lockedInvoice->id)->where('reason', 'earn')->sum('points_delta');
+            $redeemed = -(int) LoyaltyTransaction::query()
+                ->where('invoice_id', $lockedInvoice->id)->where('reason', 'redeem')->sum('points_delta');
 
-        $earned = (int) LoyaltyTransaction::query()
-            ->where('invoice_id', $invoice->id)->where('reason', 'earn')->sum('points_delta');
-        $redeemed = -(int) LoyaltyTransaction::query()
-            ->where('invoice_id', $invoice->id)->where('reason', 'redeem')->sum('points_delta');
+            $targetEarnReversal = intdiv($earned * $refundedTotal, $lockedInvoice->total_minor);
+            $alreadyReversed = -(int) LoyaltyTransaction::query()
+                ->where('invoice_id', $lockedInvoice->id)->where('reason', 'earn_reversal')->sum('points_delta');
 
-        $targetEarnReversal = intdiv($earned * $refundedTotal, $invoice->total_minor);
-        $alreadyReversed = -(int) LoyaltyTransaction::query()
-            ->where('invoice_id', $invoice->id)->where('reason', 'earn_reversal')->sum('points_delta');
+            $targetRestore = intdiv($redeemed * $refundedTotal, $lockedInvoice->total_minor);
+            $alreadyRestored = (int) LoyaltyTransaction::query()
+                ->where('invoice_id', $lockedInvoice->id)->where('reason', 'refund_restore')->sum('points_delta');
 
-        $targetRestore = intdiv($redeemed * $refundedTotal, $invoice->total_minor);
-        $alreadyRestored = (int) LoyaltyTransaction::query()
-            ->where('invoice_id', $invoice->id)->where('reason', 'refund_restore')->sum('points_delta');
+            $earnDelta = $targetEarnReversal - $alreadyReversed;
+            $restoreDelta = $targetRestore - $alreadyRestored;
 
-        $earnDelta = $targetEarnReversal - $alreadyReversed;
-        $restoreDelta = $targetRestore - $alreadyRestored;
-
-        if ($earnDelta < 1 && $restoreDelta < 1) {
-            return;
-        }
-
-        DB::transaction(function () use ($invoice, $refund, $customer, $earnDelta, $restoreDelta) {
             if ($earnDelta > 0) {
                 LoyaltyTransaction::create([
-                    'tenant_id' => $invoice->tenant_id,
-                    'customer_id' => $customer->id,
-                    'order_id' => $invoice->order_id,
-                    'invoice_id' => $invoice->id,
+                    'tenant_id' => $lockedInvoice->tenant_id,
+                    'customer_id' => $lockedCustomer->id,
+                    'order_id' => $lockedInvoice->order_id,
+                    'invoice_id' => $lockedInvoice->id,
                     'refund_id' => $refund->id,
                     'points_delta' => -$earnDelta,
                     'reason' => 'earn_reversal',
@@ -215,44 +232,60 @@ class LoyaltyService
             }
             if ($restoreDelta > 0) {
                 LoyaltyTransaction::create([
-                    'tenant_id' => $invoice->tenant_id,
-                    'customer_id' => $customer->id,
-                    'order_id' => $invoice->order_id,
-                    'invoice_id' => $invoice->id,
+                    'tenant_id' => $lockedInvoice->tenant_id,
+                    'customer_id' => $lockedCustomer->id,
+                    'order_id' => $lockedInvoice->order_id,
+                    'invoice_id' => $lockedInvoice->id,
                     'refund_id' => $refund->id,
                     'points_delta' => $restoreDelta,
                     'reason' => 'refund_restore',
                 ]);
             }
-            $customer->forceFill(['loyalty_points_cache' => $this->balance($customer)])->save();
+            // Always refresh under the lock, even when this refund
+            // added no journal rows, so the cache cannot stay
+            // stale from a concurrent writer.
+            $lockedCustomer->forceFill(['loyalty_points_cache' => $this->balance($lockedCustomer)])->save();
         });
     }
 
     /** Return redeemed points when an invoice is voided. */
     public function refundForVoidedInvoice(Invoice $invoice): void
     {
-        $redeemed = LoyaltyTransaction::query()
-            ->where('invoice_id', $invoice->id)
-            ->where('reason', 'redeem')
-            ->get();
-        foreach ($redeemed as $tx) {
+        // Lock order: invoice row, then customer rows in ID
+        // order, then journal/cache (QA round 3).
+        DB::transaction(function () use ($invoice) {
+            $lockedInvoice = Invoice::query()->lockForUpdate()->findOrFail($invoice->id);
+            $redeemed = LoyaltyTransaction::query()
+                ->where('invoice_id', $lockedInvoice->id)
+                ->where('reason', 'redeem')
+                ->get();
+            if ($redeemed->isEmpty()) {
+                return;
+            }
+            $customers = [];
+            foreach ($redeemed->pluck('customer_id')->unique()->sort()->values() as $customerId) {
+                $customers[$customerId] = Customer::query()->lockForUpdate()->find($customerId);
+            }
             $already = LoyaltyTransaction::query()
-                ->where('invoice_id', $invoice->id)
+                ->where('invoice_id', $lockedInvoice->id)
                 ->where('reason', 'void_refund')
                 ->exists();
             if ($already) {
                 return;
             }
-            LoyaltyTransaction::create([
-                'tenant_id' => $invoice->tenant_id,
-                'customer_id' => $tx->customer_id,
-                'order_id' => $tx->order_id,
-                'invoice_id' => $invoice->id,
-                'points_delta' => -$tx->points_delta,
-                'reason' => 'void_refund',
-            ]);
-            $customer = Customer::find($tx->customer_id);
-            $customer?->forceFill(['loyalty_points_cache' => $this->balance($customer)])->save();
-        }
+            foreach ($redeemed as $tx) {
+                LoyaltyTransaction::create([
+                    'tenant_id' => $lockedInvoice->tenant_id,
+                    'customer_id' => $tx->customer_id,
+                    'order_id' => $tx->order_id,
+                    'invoice_id' => $lockedInvoice->id,
+                    'points_delta' => -$tx->points_delta,
+                    'reason' => 'void_refund',
+                ]);
+            }
+            foreach ($customers as $customer) {
+                $customer?->forceFill(['loyalty_points_cache' => $this->balance($customer)])->save();
+            }
+        });
     }
 }
