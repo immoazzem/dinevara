@@ -1,5 +1,19 @@
 # Current State
 
+Updated: 2026-12-23 (QA round 2 on PR #43, HOLD merge/deploy:
+reissuance scope now prioritizes the order when supplied — a
+sibling order's complimentary line is no longer copied into a
+single-order invoice (red/green regression); voided items and
+cancelled-order items are out of reissuance scope and cancelled
+orders are not billable; CI `composer audit` moved to a separate
+required "Security audit" job that still fails on the openspout
+advisory so Pest jobs finish independently — no suppression;
+advisory verified: reader DoS fixed only in openspout 5.16.1+,
+4.x unpatched, filament/actions ^4.23 blocks upgrade, reader
+path unreachable in app/vendor — disposition pending MH, see
+docs/SECURITY.md; P2 recommendation A/B (৳557.87) awaiting MH
+policy approval, not implemented; no merge/tag/deploy/Phase 3)
+
 Updated: 2026-12-23 (QA corrective, PR/CI PENDING: complimentary
 zero-price lines no longer crash exact residual reissuance on
 even-split/item-split/single-order paths; payRefund locks the

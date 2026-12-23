@@ -44,12 +44,17 @@ authorized by technical acceptance.
   2026-12-23 on main `ec1496a`; professional README merged
   in PR #42 (`78fe2cb`), main CI #321 green
 - [ ] QA corrective (2026-12-23) merged and CI-green —
-  PR/CI PENDING; complimentary zero-price reissuance crash
-  fixed on even-split/item-split/single-order paths,
-  payRefund invoice locking with genuine PG race test;
-  production release hold until independent review.
-  P2 mixed residual+new-item discount policy decision
-  pending MH (figures reproduced, policy unchanged).
+  PR #43, HOLD merge/deployment per QA round 2;
+  complimentary zero-price reissuance crash fixed on
+  even-split/item-split/single-order paths, payRefund invoice
+  locking with genuine PG race test; round 2: sibling-order
+  complimentary line no longer copied into single-order
+  reissue (order-priority scope, red/green), voided/cancelled
+  zero lines out of scope; CI audit separated into required
+  "Security audit" job (still failing on openspout advisory,
+  no suppression) so Pest finishes independently; advisory
+  disposition pending MH (docs/SECURITY.md). P2: QA recommends
+  A/B (৳557.87), awaiting MH policy approval, not implemented.
   No Phase 3, deployment, tag or merge until review
 
 ## B. Infrastructure decisions (MH approval required)

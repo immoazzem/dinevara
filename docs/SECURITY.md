@@ -73,3 +73,34 @@ scope on every call.
   browser's component state and is rotated only in a success
   response the browser receives. A lost response therefore
   cannot turn a retry into a duplicate order.
+
+## Dependency advisory disposition — openspout (2026-12-23, QA round 2)
+
+Advisory GHSA-84qc-g7hh-cwgg / PKSA-fzw3-cjhk-3239 (high, no CVE,
+reported 2026-12-23): ODS/XLSX *readers* — unbounded attributes in
+a crafted file (`text:c` repeated spaces → `str_repeat()`; XLSX row
+`spans` → `array_fill()`) cause memory-exhaustion DoS in the reading
+process. Affected `>=3.4.0,<=5.16.0`; fixed in 5.16.1+ only — the
+3.x/4.x lines will not receive a fix.
+Source: https://github.com/openspout/openspout/security/advisories/GHSA-84qc-g7hh-cwgg
+
+Exposure in Dinevara: `openspout/openspout` v4.33.0 is transitive
+only — `filament/filament` v5.12.6 → `filament/actions` v5.12.6
+requires `openspout/openspout ^4.23`. App code has no OpenSpout,
+ExportAction/ImportAction, or ODS/XLSX usage (grep of app/, routes/,
+config/ clean; reports CSV is hand-rolled `fputcsv`). Vendor
+Filament uses OpenSpout only as an XLSX *writer*; its import path is
+CSV via league/csv. The vulnerable reader path is therefore not
+reachable as inspected. This changes only if untrusted ODS/XLSX
+import is ever added.
+
+Options: (1) preferred — wait for Filament to allow OpenSpout
+^5.16.1+ (latest Filament 5.12.7 still requires ^4.23; dry-run
+updates fail on the advisory block), then update; (2) exact,
+time-limited `policy.advisories.ignore-id` exception — requires
+explicit MH approval after this analysis, not applied; (3) forcing
+OpenSpout 5.x against Filament's constraint — not recommended
+(untested writer API). No blanket audit bypass. CI runs
+`composer audit --locked` as a separate required "Security audit"
+job that still fails on this advisory; functional Pest jobs run
+independently. Disposition pending MH.

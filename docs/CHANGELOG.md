@@ -1,5 +1,26 @@
 # Changelog
 
+## 2026-12-23 — QA round 2: sibling scope, CI audit separation, advisory analysis
+
+- Reissuance scope prioritizes the order when supplied
+  (`issueForOrder` passes session+order): a voided session
+  invoice mixing order A's chargeable item with sibling order
+  B's complimentary item is no longer copied into order A's
+  invoice. Voided items and cancelled-order items are out of
+  scope; cancelled orders are not billable. Red/green
+  regressions added; original three paths still pass.
+- CI: `composer audit --locked` moved out of the PHP test jobs
+  into a separate required "Security audit" job that still
+  fails on advisories (no suppression/ignore-id), so Pest jobs
+  finish independently.
+- openspout advisory GHSA-84qc-g7hh-cwgg verified (reader DoS,
+  fixed 5.16.1+ only, 4.x unpatched, Filament ^4.23 blocks
+  upgrade, reader path unreachable) — exposure analysis and
+  options in docs/SECURITY.md; disposition pending MH.
+- P2: QA recommends A/B (preserve voided discount snapshot,
+  ৳557.87 example); awaiting MH policy approval, not
+  implemented. HOLD merge/deployment; no tag/Phase 3.
+
 ## 2026-12-23 — QA corrective: zero-price reissuance + refund locking
 
 - Complimentary zero-price lines on a voided invoice no longer
