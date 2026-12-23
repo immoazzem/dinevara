@@ -1,5 +1,28 @@
 # Changelog
 
+## 2026-12-23 — P2 policy A: historical reissue + separate new-items invoice
+
+- MH delegated the P2 decision ("you know better for
+  realworld usecase"); policy A chosen and implemented:
+  voided-share residual reissues as an exact historical copy
+  and truly new items bill on a separate invoice under normal
+  rules, atomically in one transaction (QA example
+  ৳138.91 + ৳418.95 = ৳557.86; characterization test updated
+  from D ৳573.30).
+- Explicit POS discount/loyalty applies to the new-items
+  invoice only in the mixed case; pure-residual explicit
+  override (incl. "0") unchanged. New complimentary items
+  appear once on the new-items invoice. Leftover residual
+  touching unmatched voided history falls back to ordinary
+  billing. Retry/double-submit cannot duplicate issuance.
+- POS: table-scoped outstanding-invoice list (every unpaid
+  invoice on the selected table, uncapped, exact totals and
+  combined outstanding) next to the branch-wide capped list;
+  pay either invoice in either order; closure gated on both.
+- Security decision: required branch-protection check +
+  wait for upstream Filament/OpenSpout fix; no exception.
+  HOLD merge/deployment/tag/Phase 3 pending review.
+
 ## 2026-12-23 — QA round 3: cancelled-order billing, POS discount, loyalty cache
 
 - BLOCKER A: `issueForOrder()` rejects cancelled orders under

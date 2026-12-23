@@ -1,5 +1,26 @@
 # Current State
 
+Updated: 2026-12-23 (P2 policy A implemented on PR #43 per MH
+delegation "you know better for realworld usecase": mixed
+residual + new items now issue the exact-copy historical
+reissue PLUS a separate new-items invoice atomically in one
+transaction (QA example ৳138.91 + ৳418.95 = ৳557.86; old
+behaviour D ৳573.30 retired). Explicit discount/loyalty input
+applies to the new-items invoice only when new items exist;
+with no new items it still overrides the historical snapshot
+(QA round 3 BLOCKER B preserved). Leftover residual touching
+unmatched voided history falls back to ordinary billing.
+Retry/double-submit cannot duplicate (session/item locks;
+second attempt sees no billable residual). POS shows a
+table-scoped outstanding-invoice list (every unpaid invoice
+on the selected table, uncapped, exact totals) alongside the
+branch-wide capped list; both invoices payable in either
+order, closure only when financially + fulfilment complete.
+Security decision: "Security audit" to be a required
+branch-protection check and wait for the upstream
+Filament/OpenSpout fix — no advisory exception. HOLD
+merge/deploy/tag/Phase 3 pending independent review)
+
 Updated: 2026-12-23 (QA round 3 on PR #43, HOLD merge/deploy:
 BLOCKER A — issueForOrder rejects cancelled orders under the
 order lock (takeaway + dining, chargeable + complimentary);

@@ -58,9 +58,12 @@ authorized by technical acceptance.
   full refund first; POS blank discount reissues historical
   share exactly (explicit 0 overrides); new complimentary line
   preserved on reissue; loyalty cache lock order fixed with PG
-  races (cache = ledger). P2: QA recommends A (৳557.86; B
-  ৳557.87), awaiting MH policy approval, not implemented.
-  Security audit branch-protection required check pending.
+  races (cache = ledger). P2 policy A implemented per MH
+  delegation (exact-copy reissue + separate new-items invoice,
+  ৳557.86 example; explicit discount on new items only;
+  table-scoped POS outstanding list). Security decision:
+  required branch-protection check + wait upstream, no
+  exception (settings action still pending).
   No Phase 3, deployment, tag or merge until review
 
 ## B. Infrastructure decisions (MH approval required)
