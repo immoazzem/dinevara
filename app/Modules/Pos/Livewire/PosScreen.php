@@ -387,11 +387,11 @@ class PosScreen extends Component
         try {
             if ($this->mode === 'takeaway') {
                 $order = Order::query()->findOrFail($this->lastOrderId);
-                $invoice = app(BillingActions::class)->issueForOrder($order, $discountBp, null, null, $loyaltyPoints);
+                $invoices = app(BillingActions::class)->issueForOrderInvoices($order, $discountBp, null, null, $loyaltyPoints);
             } else {
                 $session = TableSession::query()->findOrFail($this->sessionId);
                 $this->ensureBillRequested($session);
-                $invoice = app(BillingActions::class)->issueForSession($session->fresh(), $discountBp, null, null, $loyaltyPoints, $this->loyaltyCustomer());
+                $invoices = app(BillingActions::class)->issueForSessionInvoices($session->fresh(), $discountBp, null, null, $loyaltyPoints, $this->loyaltyCustomer());
             }
         } catch (ValidationException $e) {
             $this->message = collect($e->errors())->flatten()->first() ?? 'Billing failed.';
@@ -401,8 +401,18 @@ class PosScreen extends Component
         // The invoice now pins its loyalty customer; the entered
         // phone/points must not leak into the next bill.
         $this->clearCustomerState();
-        $this->selectInvoice($invoice->id);
-        $this->message = 'Invoice #'.$invoice->invoice_no.' issued: '.$this->money($invoice->total_minor);
+        $this->selectInvoice($invoices[0]->id);
+        if (count($invoices) === 1) {
+            $this->message = 'Invoice #'.$invoices[0]->invoice_no.' issued: '.$this->money($invoices[0]->total_minor);
+        } else {
+            // P2 policy A: historical reissue + new-items invoice.
+            // Name every invoice and the combined total so the
+            // cashier collects both; the table invoice list below
+            // shows each outstanding balance.
+            $parts = array_map(fn (Invoice $i) => '#'.$i->invoice_no.' '.$this->money($i->total_minor), $invoices);
+            $total = array_sum(array_map(fn (Invoice $i) => $i->total_minor, $invoices));
+            $this->message = count($invoices).' invoices issued: '.implode(' + ', $parts).' = '.$this->money($total).'. Pay each below.';
+        }
     }
 
     public function splitEvenly(): void
@@ -721,6 +731,16 @@ class PosScreen extends Component
         $openInvoices = $branch
             ? Invoice::query()->where('branch_id', $branch->id)->whereIn('status', ['issued', 'partially_paid'])->latest('id')->limit(10)->get()
             : collect();
+        // Table-scoped outstanding invoices (P2 policy A): EVERY
+        // unpaid invoice on the selected table/session, oldest
+        // first, never capped — the branch-wide list above is
+        // capped at 10 and must not be the only way to reach a
+        // table's second invoice.
+        $tableInvoices = $session && $this->canViewBilling() && $this->branchPermitted((int) $session->branch_id)
+            ? Invoice::query()->where('table_session_id', $session->id)
+                ->whereIn('status', ['issued', 'partially_paid'])
+                ->orderBy('id')->get()
+            : collect();
         $recentPaid = $branch
             ? Invoice::query()->where('branch_id', $branch->id)->whereIn('status', ['paid', 'partially_refunded', 'refunded'])->latest('id')->limit(5)->get()
             : collect();
@@ -742,6 +762,7 @@ class PosScreen extends Component
             'pickerProduct' => $pickerProduct,
             'pickerGroups' => $pickerGroups,
             'openInvoices' => $openInvoices,
+            'tableInvoices' => $tableInvoices,
             'recentPaid' => $recentPaid,
             'sessionItems' => $sessionItems,
             'canOverride' => in_array($membership?->role, ['owner', 'manager'], true),
