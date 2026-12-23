@@ -30,7 +30,7 @@ function qaComplimentary($tenant, $branch): Product
     ]);
 }
 
-function qaAssertExactReissue(Invoice $voided, Invoice $reissued): void
+function qaAssertExactReissue(Invoice $voided, Invoice $reissued, bool $expectZeroLine = true): void
 {
     expect($reissued->id)->not->toBe($voided->id)
         ->and($reissued->subtotal_minor)->toBe($voided->subtotal_minor)
@@ -42,7 +42,7 @@ function qaAssertExactReissue(Invoice $voided, Invoice $reissued): void
         ->and($reissued->lines->map(fn ($l) => [$l->order_item_id, $l->description_snapshot, $l->qty, $l->unit_price_minor, $l->line_total_minor, $l->discount_minor, $l->vat_minor])->all())
         ->toBe($voided->lines->map(fn ($l) => [$l->order_item_id, $l->description_snapshot, $l->qty, $l->unit_price_minor, $l->line_total_minor, $l->discount_minor, $l->vat_minor])->all())
         // The complimentary zero-price line survives the copy.
-        ->and($reissued->lines->where('line_total_minor', 0))->toHaveCount(1);
+        ->and($reissued->lines->where('line_total_minor', 0))->toHaveCount($expectZeroLine ? 1 : 0);
 }
 
 test('voided even-split share with complimentary line reissues exactly and closes', function () {
@@ -122,46 +122,130 @@ test('voided single-order invoice with complimentary line reissues exactly and c
 });
 
 /**
- * CHARACTERIZATION ONLY — P2 discount policy is pending MH's
- * decision (2026-12-23); this test documents CURRENT behaviour
- * with exact figures and must be updated to the chosen policy.
+ * P2 POLICY A (MH delegation 2026-12-23, "you know better for
+ * realworld usecase"): preserve the historical discount snapshot
+ * on the voided share via exact-copy reissue, bill new items
+ * separately under normal rules.
  *
  * Biryani ৳280.00, 10% discount, 5% service, 5% VAT (exclusive):
  * original total ৳277.83, split 2 → ৳138.92 + ৳138.91.
- * Pay share 1, void share 2, add kebab ৳380.00, reissue:
- * current ordinary residual billing charges residual subtotal
- * ৳140.00 + new ৳380.00 = ৳520.00 with NO discount →
- * service ৳26.00, VAT ৳27.30, total ৳573.30. The voided
- * share's ৳14.00 discount (৳15.43 with service+VAT) is lost
- * versus exact-copy + separate new-item invoice (A ৳557.86;
- * recomputed single mixed bill B ৳557.87 — QA round 3 math).
+ * Pay share 1, void share 2, add kebab ৳380.00, bill:
+ * exact-copy reissue ৳138.91 + new-items invoice
+ * (380.00 + service 19.00 + VAT 19.95) ৳418.95 = ৳557.86.
+ * (Old behaviour D lost the discount: ৳573.30; recomputed
+ * single bill B ৳557.87; discount-everything C ৳515.97.)
  */
-test('characterization: mixed residual and new items currently lose the voided discount', function () {
+function qaMixedWorld(): array
+{
     [$tenant, $branch, $biryani, $kebab, $session] = billingWorld();
     app(TenantSettings::class)->set('billing.vat_rate_bp', 500);
     app(TenantSettings::class)->set('billing.vat_mode', 'exclusive');
     app(TenantSettings::class)->set('billing.service_charge_bp', 500);
     $order = app(PlaceOrder::class)->execute($branch, [['product_id' => $biryani->id, 'qty' => 1]], (string) Str::uuid(), $session);
     serveAllItems($order);
-
     $billing = app(BillingActions::class);
     $invoices = $billing->splitEvenly($session, 2, discountBp: 1000);
-    expect($invoices[0]->total_minor + $invoices[1]->total_minor)->toBe(27783);
     hardeningPay($branch, $invoices[0]);
     $billing->voidInvoice($invoices[1], 'Guest left', hardeningManager($tenant, $branch));
 
+    return [$tenant, $branch, $biryani, $kebab, $session, $invoices[1]];
+}
+
+test('p2 policy a: mixed residual reissues exactly and new items bill separately', function () {
+    [, $branch, , $kebab, $session, $voided] = qaMixedWorld();
     $second = app(PlaceOrder::class)->execute($branch, [['product_id' => $kebab->id, 'qty' => 1]], (string) Str::uuid(), $session->fresh());
     serveAllItems($second);
 
-    $residual = $billing->issueForSession($session->fresh());
-    expect($residual->subtotal_minor)->toBe(52000)
-        ->and($residual->discount_minor)->toBe(0)
-        ->and($residual->service_charge_minor)->toBe(2600)
-        ->and($residual->vat_minor)->toBe(2730)
-        ->and($residual->total_minor)->toBe(57330)
+    $billing = app(BillingActions::class);
+    $issued = $billing->issueForSessionInvoices($session->fresh());
+    expect($issued)->toHaveCount(2);
+    [$reissued, $new] = $issued;
+    qaAssertExactReissue($voided->fresh('lines'), $reissued, expectZeroLine: false);
+    expect($reissued->total_minor)->toBe(13891)
+        ->and($new->subtotal_minor)->toBe(38000)
+        ->and($new->discount_minor)->toBe(0)
+        ->and($new->service_charge_minor)->toBe(1900)
+        ->and($new->vat_minor)->toBe(1995)
+        ->and($new->total_minor)->toBe(41895)
+        ->and($reissued->total_minor + $new->total_minor)->toBe(55786)
+        ->and($session->fresh()->hasCompleteFinancialCoverage())->toBeTrue()
+        ->and($session->fresh()->hasUnpaidInvoices())->toBeTrue();
+
+    // Retry / double-submit cannot duplicate: no billable
+    // residual remains, invoice count is unchanged.
+    $count = Invoice::query()->count();
+    expect(fn () => $billing->issueForSessionInvoices($session->fresh()))
+        ->toThrow(ValidationException::class, 'No billable items')
+        ->and(Invoice::query()->count())->toBe($count);
+
+    // Pay in reverse order; closure only once both are settled.
+    hardeningPay($branch, $new);
+    expect(fn () => app(TableSessionActions::class)->close($session->fresh(), null))
+        ->toThrow(ValidationException::class)
+        ->and($session->fresh()->status)->not->toBe('closed');
+    hardeningPay($branch, $reissued);
+    expect(app(TableSessionActions::class)->close($session->fresh(), null)->status)->toBe('closed');
+});
+
+test('p2 policy a: explicit discount applies to new items only, historical preserved', function () {
+    [, $branch, , $kebab, $session, $voided] = qaMixedWorld();
+    $second = app(PlaceOrder::class)->execute($branch, [['product_id' => $kebab->id, 'qty' => 1]], (string) Str::uuid(), $session->fresh());
+    serveAllItems($second);
+
+    // Cashier enters 10% for the new purchase: it must not
+    // double-discount or erase the historical share.
+    $issued = app(BillingActions::class)->issueForSessionInvoices($session->fresh(), discountBp: 1000);
+    expect($issued)->toHaveCount(2);
+    [$reissued, $new] = $issued;
+    qaAssertExactReissue($voided->fresh('lines'), $reissued, expectZeroLine: false);
+    // New: 380.00 - 38.00 + service 17.10 + VAT 17.96 = 377.06.
+    expect($new->subtotal_minor)->toBe(38000)
+        ->and($new->discount_minor)->toBe(3800)
+        ->and($new->service_charge_minor)->toBe(1710)
+        ->and($new->vat_minor)->toBe(1796)
+        ->and($new->total_minor)->toBe(37706)
         ->and($session->fresh()->hasCompleteFinancialCoverage())->toBeTrue();
 
-    hardeningPay($branch, $residual);
+    hardeningPay($branch, $reissued);
+    hardeningPay($branch, $new);
+    expect(app(TableSessionActions::class)->close($session->fresh(), null)->status)->toBe('closed');
+});
+
+test('p2 policy a: explicit zero discount with new items still preserves historical share', function () {
+    [, $branch, , $kebab, $session, $voided] = qaMixedWorld();
+    $second = app(PlaceOrder::class)->execute($branch, [['product_id' => $kebab->id, 'qty' => 1]], (string) Str::uuid(), $session->fresh());
+    serveAllItems($second);
+
+    $issued = app(BillingActions::class)->issueForSessionInvoices($session->fresh(), discountBp: 0);
+    expect($issued)->toHaveCount(2)
+        ->and($issued[0]->total_minor)->toBe($voided->total_minor)
+        ->and($issued[0]->discount_minor)->toBe($voided->discount_minor)
+        ->and($issued[1]->discount_minor)->toBe(0)
+        ->and($issued[1]->total_minor)->toBe(41895);
+});
+
+test('p2 policy a: new complimentary item appears once on the new-items invoice', function () {
+    [$tenant, $branch, , $kebab, $session, $voided] = qaMixedWorld();
+    $free = qaComplimentary($tenant, $branch);
+    $second = app(PlaceOrder::class)->execute($branch, [
+        ['product_id' => $kebab->id, 'qty' => 1],
+        ['product_id' => $free->id, 'qty' => 1],
+    ], (string) Str::uuid(), $session->fresh());
+    serveAllItems($second);
+    $freeItemId = $second->items->firstWhere('product_id', $free->id)->id;
+
+    $issued = app(BillingActions::class)->issueForSessionInvoices($session->fresh());
+    expect($issued)->toHaveCount(2);
+    [$reissued, $new] = $issued;
+    expect($reissued->total_minor)->toBe(13891)
+        ->and($reissued->lines->where('order_item_id', $freeItemId))->toHaveCount(0)
+        ->and($new->total_minor)->toBe(41895)
+        ->and($new->lines->where('order_item_id', $freeItemId))->toHaveCount(1)
+        ->and($new->lines->firstWhere('order_item_id', $freeItemId)->line_total_minor)->toBe(0)
+        ->and($session->fresh()->hasCompleteFinancialCoverage())->toBeTrue();
+
+    hardeningPay($branch, $reissued);
+    hardeningPay($branch, $new);
     expect(app(TableSessionActions::class)->close($session->fresh(), null)->status)->toBe('closed');
 });
 
@@ -457,4 +541,53 @@ test('new complimentary item survives exact reissue on the receipt', function ()
 
     hardeningPay($branch, $reissued);
     expect(app(TableSessionActions::class)->close($session->fresh(), null)->status)->toBe('closed');
+});
+
+/**
+ * P2 policy A POS journey: voided discounted share + new item —
+ * cashier bills once, sees BOTH invoices with exact totals in
+ * the table-scoped outstanding list, pays either order, and the
+ * table closes only when both are settled.
+ */
+test('pos mixed bill shows both invoices and closes only after both paid', function () {
+    [, $branch, , $kebab, $session, $voided] = qaMixedWorld();
+    app(TenantContext::class)->setBranch($branch);
+    $second = app(PlaceOrder::class)->execute($branch, [['product_id' => $kebab->id, 'qty' => 1]], (string) Str::uuid(), $session->fresh());
+    serveAllItems($second);
+    $table = $session->table()->firstOrFail();
+
+    $component = Livewire::test(PosScreen::class)
+        ->call('selectTable', $table->id)
+        ->set('discountPercent', '')
+        ->call('bill')
+        ->assertSee('2 invoices issued')
+        ->assertSee('৳557.86')
+        ->assertSee('Outstanding on this table')
+        ->assertSee('৳138.91')
+        ->assertSee('৳418.95');
+
+    $outstanding = Invoice::query()->where('table_session_id', $session->id)
+        ->whereIn('status', ['issued', 'partially_paid'])->orderBy('id')->get();
+    expect($outstanding)->toHaveCount(2)
+        ->and($outstanding[0]->total_minor)->toBe(13891)
+        ->and($outstanding[1]->total_minor)->toBe(41895);
+
+    // Double-tap bill: no duplication.
+    $component->call('bill')->assertSee('No billable items');
+    expect(Invoice::query()->where('table_session_id', $session->id)
+        ->whereIn('status', ['issued', 'partially_paid'])->count())->toBe(2);
+
+    // Pay the new-items invoice first: table stays open.
+    $component->call('selectInvoice', $outstanding[1]->id)
+        ->call('pay')
+        ->assertSee('Other invoices on this table are still open')
+        ->assertSee('Outstanding on this table')
+        ->assertSee('৳138.91');
+    expect($session->fresh()->status)->not->toBe('closed');
+
+    // Pay the reissued share: table closes.
+    $component->call('selectInvoice', $outstanding[0]->id)
+        ->call('pay')
+        ->assertSee('Table closed');
+    expect($session->fresh()->status)->toBe('closed');
 });
