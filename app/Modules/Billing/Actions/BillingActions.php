@@ -20,6 +20,7 @@ use App\Support\BusinessDate;
 use App\Support\Money;
 use App\Support\OutboxRecorder;
 use Illuminate\Database\QueryException;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 
@@ -36,10 +37,24 @@ class BillingActions
     ) {}
 
     /**
-     * Issue one invoice for all billable (non-voided, not yet invoiced)
-     * lines of a table session.
+     * Issue invoice(s) for all billable (non-voided, not yet
+     * invoiced) lines of a table session. Normally one invoice;
+     * the mixed historical case (P2 policy A) issues the exact
+     * reissue plus a separate new-items invoice. Returns the
+     * last invoice issued — callers that must show every invoice
+     * (POS) use issueForSessionInvoices().
      */
     public function issueForSession(TableSession $session, ?int $discountBp = null, ?int $discountMinor = null, ?string $customerLabel = null, int $loyaltyPoints = 0, ?Customer $loyaltyCustomer = null): Invoice
+    {
+        $invoices = $this->issueForSessionInvoices($session, $discountBp, $discountMinor, $customerLabel, $loyaltyPoints, $loyaltyCustomer);
+
+        return $invoices[array_key_last($invoices)];
+    }
+
+    /**
+     * @return array<int, Invoice> every invoice issued, in order
+     */
+    public function issueForSessionInvoices(TableSession $session, ?int $discountBp = null, ?int $discountMinor = null, ?string $customerLabel = null, int $loyaltyPoints = 0, ?Customer $loyaltyCustomer = null): array
     {
         return DB::transaction(function () use ($session, $discountBp, $discountMinor, $customerLabel, $loyaltyPoints, $loyaltyCustomer) {
             $items = $this->lockedBillableItemsForSession($session);
@@ -48,21 +63,23 @@ class BillingActions
             }
 
             $loyaltyCustomer = $this->resolveSessionLoyaltyCustomer($session, $loyaltyPoints, $loyaltyCustomer);
+            $branch = $session->branch()->firstOrFail();
 
-            // Exact residual reissuance (v1 hardening): when the
-            // billable residual is precisely the lines of voided
-            // invoice(s) — e.g. one voided even-split share — copy
-            // those invoices' components instead of recomputing, so
-            // discount/service/VAT are never duplicated or shifted
-            // by allocation rounding.
-            if ($discountBp === null && $discountMinor === null && $loyaltyPoints === 0) {
-                $reissued = $this->reissueVoidedResidual($session->branch()->firstOrFail(), $items, $session, null, $customerLabel);
-                if ($reissued !== null) {
-                    return $reissued;
-                }
+            // Historical partition (v1 hardening + P2 policy A):
+            // residual that exactly matches voided invoice(s) is
+            // reissued as an exact copy — discount/service/VAT
+            // never duplicated or shifted by allocation rounding
+            // — and any truly new items are billed on a separate
+            // invoice under normal rules, atomically in this
+            // transaction. Session/item locks held above make a
+            // retry or double-submit see no billable residual, so
+            // issuance cannot duplicate.
+            $historical = $this->issueWithHistoricalPartition($branch, $items, $session, null, $customerLabel, $discountBp, $discountMinor, $loyaltyPoints, $loyaltyCustomer, 0);
+            if ($historical !== null) {
+                return $historical;
             }
 
-            return $this->issueInvoice($session->branch()->firstOrFail(), $items, $discountBp, $discountMinor, $session, null, $customerLabel, 0, $loyaltyPoints, $loyaltyCustomer);
+            return [$this->issueInvoice($branch, $items, $discountBp, $discountMinor, $session, null, $customerLabel, 0, $loyaltyPoints, $loyaltyCustomer)];
         });
     }
 
@@ -98,8 +115,22 @@ class BillingActions
         return null;
     }
 
-    /** Issue an invoice for a single order (takeaway / counter sale). */
+    /**
+     * Issue invoice(s) for a single order (takeaway / counter
+     * sale). Returns the last invoice issued; see
+     * issueForOrderInvoices() for the mixed historical case.
+     */
     public function issueForOrder(Order $order, ?int $discountBp = null, ?int $discountMinor = null, ?string $customerLabel = null, int $loyaltyPoints = 0): Invoice
+    {
+        $invoices = $this->issueForOrderInvoices($order, $discountBp, $discountMinor, $customerLabel, $loyaltyPoints);
+
+        return $invoices[array_key_last($invoices)];
+    }
+
+    /**
+     * @return array<int, Invoice> every invoice issued, in order
+     */
+    public function issueForOrderInvoices(Order $order, ?int $discountBp = null, ?int $discountMinor = null, ?string $customerLabel = null, int $loyaltyPoints = 0): array
     {
         return DB::transaction(function () use ($order, $discountBp, $discountMinor, $customerLabel, $loyaltyPoints) {
             // Lock order (v1 hardening): dining orders lock their
@@ -134,14 +165,13 @@ class BillingActions
                 throw ValidationException::withMessages(['order' => 'No billable items on this order.']);
             }
 
-            if ($discountBp === null && $discountMinor === null && $loyaltyPoints === 0) {
-                $reissued = $this->reissueVoidedResidual($lockedOrder->branch()->firstOrFail(), $items, $session, $lockedOrder, $customerLabel);
-                if ($reissued !== null) {
-                    return $reissued;
-                }
+            $branch = $lockedOrder->branch()->firstOrFail();
+            $historical = $this->issueWithHistoricalPartition($branch, $items, $session, $lockedOrder, $customerLabel, $discountBp, $discountMinor, $loyaltyPoints, $lockedOrder->customer()->first(), (int) $lockedOrder->delivery_fee_minor);
+            if ($historical !== null) {
+                return $historical;
             }
 
-            return $this->issueInvoice($lockedOrder->branch()->firstOrFail(), $items, $discountBp, $discountMinor, $session, $lockedOrder, $customerLabel, (int) $lockedOrder->delivery_fee_minor, $loyaltyPoints, $lockedOrder->customer()->first());
+            return [$this->issueInvoice($branch, $items, $discountBp, $discountMinor, $session, $lockedOrder, $customerLabel, (int) $lockedOrder->delivery_fee_minor, $loyaltyPoints, $lockedOrder->customer()->first())];
         });
     }
 
@@ -678,20 +708,89 @@ class BillingActions
     }
 
     /**
-     * Exact residual reissuance: if voided invoice(s) on this
-     * session/order exactly partition the billable residual
-     * (every residual paisa matched by a voided line, nothing
-     * left over), reissue copies with identical subtotal,
-     * discount, service, VAT, delivery fee, total and lines —
-     * no recomputation, so nothing is duplicated or shifted.
-     * Returns the last reissued invoice, or null when the
-     * residual does not match voided history exactly (caller
-     * falls back to ordinary residual billing). Invoices that
+     * Historical partition issuance (v1 hardening + P2 policy A,
+     * MH delegation 2026-12-23: preserve the historical deal,
+     * charge new purchases normally).
+     *
+     * If voided invoice(s) on this session/order exactly
+     * partition part of the billable residual, reissue copies
+     * with identical subtotal, discount, service, VAT, delivery
+     * fee, total and lines — no recomputation, so nothing is
+     * duplicated or shifted by allocation rounding. Truly new
+     * chargeable items left over are billed on a SEPARATE
+     * invoice under normal rules in the same transaction: the
+     * voided share's discount is neither lost (old behaviour D,
+     * ৳573.30 on the QA example) nor extended to new items
+     * (policy C); policy A totals ৳557.86 there.
+     *
+     * An explicit discount/loyalty input applies to the
+     * new-items invoice only when new items exist. With no new
+     * items it remains an override of the historical snapshot
+     * and ordinary residual billing applies (QA round 3
+     * BLOCKER B: explicit POS "0" overrides, blank does not).
+     *
+     * Returns every invoice issued, or null when no voided
+     * invoice exactly partitions part of the residual, or the
+     * leftover residual touches voided history that did not
+     * match exactly (conservative fallback to ordinary billing
+     * rather than partially preserving history). Invoices that
      * redeemed loyalty points are never copied: their points
      * were restored on void and must be redeemed afresh.
+     *
+     * @return array<int, Invoice>|null
      */
-    private function reissueVoidedResidual(Branch $branch, $items, ?TableSession $session, ?Order $order, ?string $customerLabel): ?Invoice
+    private function issueWithHistoricalPartition(Branch $branch, $items, ?TableSession $session, ?Order $order, ?string $customerLabel, ?int $discountBp, ?int $discountMinor, int $loyaltyPoints, ?Customer $loyaltyCustomer, int $deliveryFeeMinor): ?array
     {
+        $match = $this->matchVoidedPartition($items, $session, $order);
+        if ($match === null) {
+            return null;
+        }
+        [$matched, $remainingItems] = $match;
+
+        $hasNewChargeable = $remainingItems->contains(fn (OrderItem $item) => (int) $item->line_total_minor > 0);
+        $explicitOverride = $discountBp !== null || $discountMinor !== null || $loyaltyPoints > 0;
+        if (! $hasNewChargeable && $explicitOverride) {
+            return null;
+        }
+
+        $invoices = $this->copyVoidedInvoices($branch, $matched, $session, $order, $customerLabel);
+
+        if (! $hasNewChargeable) {
+            // New complimentary items added after the void are
+            // not in the voided snapshot; append each zero-price
+            // line once to the reissued invoice so it survives
+            // on the receipt without changing historical totals
+            // (QA round 3 edge).
+            $last = $invoices[array_key_last($invoices)];
+            $this->appendZeroLines($last, $remainingItems);
+            $invoices[array_key_last($invoices)] = $last->fresh('lines');
+
+            return $invoices;
+        }
+
+        // New items (including any new complimentary lines, so
+        // they appear on the new receipt exactly once) bill
+        // normally; a delivery fee already inside the copied
+        // snapshot is never charged twice.
+        $copiedDelivery = (int) collect($matched)->sum('delivery_fee_minor');
+        $invoices[] = $this->issueInvoice(
+            $branch, $remainingItems, $discountBp, $discountMinor, $session, $order, $customerLabel,
+            max(0, $deliveryFeeMinor - $copiedDelivery), $loyaltyPoints, $loyaltyCustomer,
+        );
+
+        return $invoices;
+    }
+
+    /**
+     * Match voided invoice(s) against the billable residual.
+     * Returns [matched voided invoices, remaining billable
+     * items] or null when nothing matches exactly.
+     *
+     * @return array{0: array<int, Invoice>, 1: Collection<int, OrderItem>}|null
+     */
+    private function matchVoidedPartition($items, ?TableSession $session, ?Order $order): ?array
+    {
+        $items = collect($items)->values();
         $residual = [];
         foreach ($items as $item) {
             if ((int) $item->line_total_minor > 0) {
@@ -754,18 +853,92 @@ class BillingActions
                 // Zero-price complimentary lines have no residual
                 // entry; subtracting them crashed with "Undefined
                 // array key" (QA P1, 2026-12-23). They are still
-                // copied verbatim below, preserving the snapshot.
+                // copied verbatim, preserving the snapshot.
                 if (isset($residual[(int) $line->order_item_id])) {
                     $residual[(int) $line->order_item_id] -= (int) $line->line_total_minor;
                 }
             }
             $matched[] = $invoice;
         }
-        if ($matched === [] || array_filter($residual) !== []) {
+        if ($matched === []) {
             return null;
         }
 
-        $last = null;
+        $copiedItemIds = collect($matched)
+            ->flatMap(fn ($voidedInvoice) => $voidedInvoice->lines()->pluck('order_item_id'))
+            ->map(fn ($id) => (int) $id)
+            ->flip();
+
+        // Leftover chargeable residual must be truly new: if it
+        // touches any voided invoice in scope that did not match
+        // exactly (including a partially consumed matched item),
+        // preserving only part of history could misprice the
+        // rest — fall back to ordinary billing for everything.
+        $remainingChargeableIds = array_keys(array_filter($residual));
+        if ($remainingChargeableIds !== []) {
+            $touchesVoidedHistory = Invoice::query()
+                ->where('status', 'voided')
+                ->when($session !== null, fn ($q) => $q->where('table_session_id', $session->id))
+                ->when($session === null && $order !== null, fn ($q) => $q->where('order_id', $order->id))
+                ->whereHas('lines', fn ($q) => $q->whereIn('order_item_id', $remainingChargeableIds))
+                ->exists();
+            if ($touchesVoidedHistory) {
+                return null;
+            }
+        }
+
+        // Zero-price items already copied, or present on voided
+        // history that did not match, are never billed again;
+        // only genuinely new complimentary lines remain.
+        $zeroItemIds = $items
+            ->filter(fn (OrderItem $item) => (int) $item->line_total_minor === 0 && ! isset($copiedItemIds[(int) $item->id]))
+            ->pluck('id')->map(fn ($id) => (int) $id)->all();
+        $historicalZeroIds = $zeroItemIds === [] ? [] : InvoiceLine::query()
+            ->whereIn('order_item_id', $zeroItemIds)
+            ->whereHas('invoice', fn ($q) => $q->where('status', 'voided')
+                ->when($session !== null, fn ($q2) => $q2->where('table_session_id', $session->id))
+                ->when($session === null && $order !== null, fn ($q2) => $q2->where('order_id', $order->id)))
+            ->pluck('order_item_id')->map(fn ($id) => (int) $id)->flip()->all();
+
+        $remainingItems = $items
+            ->filter(function (OrderItem $item) use ($residual, $historicalZeroIds) {
+                if ((int) $item->line_total_minor > 0) {
+                    return ($residual[(int) $item->id] ?? 0) > 0;
+                }
+
+                return ! isset($historicalZeroIds[(int) $item->id]);
+            })
+            ->map(function (OrderItem $item) use ($residual) {
+                if ((int) $item->line_total_minor > 0) {
+                    $clone = clone $item;
+                    $clone->line_total_minor = $residual[(int) $item->id];
+
+                    return $clone;
+                }
+
+                return $item;
+            })
+            ->values();
+
+        // Copied zero lines are in $items at zero but must not
+        // reappear as remaining; drop any zero item copied above.
+        $remainingItems = $remainingItems
+            ->reject(fn (OrderItem $item) => (int) $item->line_total_minor === 0 && isset($copiedItemIds[(int) $item->id]))
+            ->values();
+
+        return [$matched, $remainingItems];
+    }
+
+    /**
+     * Exact copies of voided invoices: identical components and
+     * lines, no recomputation.
+     *
+     * @param  array<int, Invoice>  $matched
+     * @return array<int, Invoice>
+     */
+    private function copyVoidedInvoices(Branch $branch, array $matched, ?TableSession $session, ?Order $order, ?string $customerLabel): array
+    {
+        $invoices = [];
         foreach ($matched as $voidedInvoice) {
             $totals = [
                 'subtotal' => (int) $voidedInvoice->subtotal_minor,
@@ -798,45 +971,35 @@ class BillingActions
             $this->outbox->record('invoice.reissued', 'invoice', (string) $invoice->id, [
                 'voided_invoice_id' => $voidedInvoice->id,
             ]);
-            $last = $invoice->fresh('lines');
+            $invoices[] = $invoice->fresh('lines');
         }
 
-        // New complimentary items added after the void are not in
-        // the voided snapshot and exact-fit only checks positive
-        // residual amounts, so they would vanish from the receipt
-        // (QA round 3 edge). Append each such zero-price line once
-        // to the reissued invoice; totals are untouched (zero
-        // line) and historical zero lines already copied above are
-        // not duplicated.
-        if ($last !== null) {
-            $copiedItemIds = collect($matched)
-                ->flatMap(fn ($voidedInvoice) => $voidedInvoice->lines()->pluck('order_item_id'))
-                ->map(fn ($id) => (int) $id)
-                ->flip();
-            foreach (collect($items) as $item) {
-                if ((int) $item->line_total_minor !== 0 || isset($copiedItemIds[(int) $item->id])) {
-                    continue;
-                }
-                $last->lines()->create([
-                    'tenant_id' => $last->tenant_id,
-                    'order_item_id' => $item->id,
-                    'description_snapshot' => $item->name_snapshot_en,
-                    'modifiers_snapshot' => $item->modifiers->map(fn ($m) => [
-                        'name_en' => $m->name_snapshot,
-                        'name_bn' => $m->name_snapshot_bn,
-                        'price_delta_minor' => $m->price_delta_minor_snapshot,
-                    ])->values()->all() ?: null,
-                    'qty' => $item->qty,
-                    'unit_price_minor' => $item->unit_price_minor_snapshot,
-                    'line_total_minor' => 0,
-                    'discount_minor' => 0,
-                    'vat_minor' => 0,
-                ]);
+        return $invoices;
+    }
+
+    /** Append new complimentary zero-price lines to an invoice. */
+    private function appendZeroLines(Invoice $invoice, $zeroItems): void
+    {
+        foreach (collect($zeroItems) as $item) {
+            if ((int) $item->line_total_minor !== 0) {
+                continue;
             }
-            $last = $last->fresh('lines');
+            $invoice->lines()->create([
+                'tenant_id' => $invoice->tenant_id,
+                'order_item_id' => $item->id,
+                'description_snapshot' => $item->name_snapshot_en,
+                'modifiers_snapshot' => $item->modifiers->map(fn ($m) => [
+                    'name_en' => $m->name_snapshot,
+                    'name_bn' => $m->name_snapshot_bn,
+                    'price_delta_minor' => $m->price_delta_minor_snapshot,
+                ])->values()->all() ?: null,
+                'qty' => $item->qty,
+                'unit_price_minor' => $item->unit_price_minor_snapshot,
+                'line_total_minor' => 0,
+                'discount_minor' => 0,
+                'vat_minor' => 0,
+            ]);
         }
-
-        return $last;
     }
 
     /**
