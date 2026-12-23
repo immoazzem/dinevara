@@ -640,10 +640,17 @@ class PosScreen extends Component
         return $selection;
     }
 
-    private function discountBp(): int
+    /**
+     * Blank discount means "no override" (null): billing may then
+     * reissue a voided invoice's historical discount exactly.
+     * An explicit "0" is a real override at 0% and bills
+     * ordinarily (QA round 3, BLOCKER B — blank previously passed
+     * integer 0 and silently bypassed historical reissue).
+     */
+    private function discountBp(): ?int
     {
         if (trim($this->discountPercent) === '') {
-            return 0;
+            return null;
         }
         try {
             // Percent with up to 2 decimals maps exactly to basis points.
