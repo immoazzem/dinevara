@@ -1,5 +1,11 @@
 # Current State
 
+Updated: 2026-12-23 (PR #40 merged `358ab53`; main CI #316
+failed both PHP jobs on a time-dependent peak-hours test —
+seeded demo orders land in the asserted empty hour when CI
+runs at 07:00 Dhaka — fixed in this change by isolating the
+test on a past business date, PR number PENDING)
+
 Updated: 2026-12-22 (**Dinevara v1 merged to `main` and
 CI-green**; repository public; main CI run #310
 (`51081964422`) green at `cecef2f`; v1 technical

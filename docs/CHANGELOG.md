@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-23 — PR #40 merged; time-dependent test fixed
+
+- PR #40 merged to main at `358ab53`; main CI #316 failed
+  both PHP jobs on the peak-hours test (seeded demo orders
+  pollute the asserted empty hour when CI runs at 07:00
+  Dhaka). Fixed by isolating the test on a past business
+  date with exact hour-13/hour-7 assertions (PR PENDING).
+
 ## 2026-12-22 — v1 stack merged to main; session-closure financial guard
 
 - Repository made public on 2026-12-22 at MH's instruction.
