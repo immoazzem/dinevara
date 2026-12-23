@@ -1,5 +1,9 @@
 # Current State
 
+Updated: 2026-12-23 (v1.0.0 released on main `ec1496a`; README
+rewritten for the public repository — v1 features, demo accounts,
+testing/CI, Phase 3 roadmap)
+
 Updated: 2026-12-23 (PR #40 merged `358ab53`; main CI #316
 failed both PHP jobs on a time-dependent peak-hours test —
 seeded demo orders land in the asserted empty hour when CI
