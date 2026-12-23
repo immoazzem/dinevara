@@ -1,6 +1,7 @@
 <?php
 
 use App\Modules\Billing\Actions\BillingActions;
+use App\Modules\Billing\Models\Invoice;
 use App\Modules\Billing\Models\Refund;
 use App\Modules\Customers\LoyaltyService;
 use App\Modules\Customers\Models\Customer;
@@ -13,6 +14,7 @@ use App\Modules\Identity\Models\User;
 use App\Modules\Kitchen\Actions\KitchenActions;
 use App\Modules\Menu\Models\Category;
 use App\Modules\Menu\Models\Product;
+use App\Modules\Ordering\Actions\OrderActions;
 use App\Modules\Ordering\Actions\PlaceOrder;
 use App\Modules\Ordering\Models\Order;
 use App\Modules\Ordering\Models\ServiceRequest;
@@ -371,4 +373,217 @@ test('concurrent refund payments keep invoice cache status version and loyalty c
         ->and(-(int) LoyaltyTransaction::query()
             ->where('invoice_id', $invoice->id)->where('reason', 'earn_reversal')->sum('points_delta'))->toBe($earned)
         ->and(app(LoyaltyService::class)->balance($customer->fresh()))->toBe(0);
+});
+
+/** Helper: paid takeaway invoice earning loyalty for $customer. */
+function concurrencyPaidInvoice($tenant, $branch, $product, $customer, string $label): array
+{
+    $order = app(PlaceOrder::class)->execute(
+        $branch, [['product_id' => $product->id, 'qty' => 2]], $label.'-order-'.uniqid(),
+        null, null, 'pos', 'takeaway', $customer->name, $customer->phone, true, $customer,
+    );
+    $billing = app(BillingActions::class);
+    $invoice = $billing->issueForOrder($order);
+    $payment = $billing->recordPayment(
+        $branch, 'card', $invoice->total_minor,
+        [$invoice->id => $invoice->total_minor], $label.'-pay-'.uniqid(),
+    );
+
+    return [$order, $invoice->fresh(), $payment];
+}
+
+function concurrencyManager($tenant, $branch): TenantMembership
+{
+    return TenantMembership::create([
+        'tenant_id' => $tenant->id,
+        'user_id' => User::create([
+            'name' => 'Concurrency Manager', 'email' => 'conc-mgr-'.uniqid().'@test.local', 'password' => 'password',
+        ])->id,
+        'role' => 'manager', 'status' => 'active', 'branch_id' => $branch->id,
+    ]);
+}
+
+/**
+ * QA round 3 loyalty P2: simultaneous refunds on DIFFERENT
+ * invoices of one customer must not leave a stale
+ * loyalty_points_cache. Ledger is authoritative; cache must
+ * equal ledger SUM after both settle.
+ */
+test('simultaneous refunds on separate invoices keep loyalty cache equal to ledger', function () {
+    [$tenant, $table, $kacchi] = concurrencyWorld();
+    $branch = $table->branch;
+    app(TenantSettings::class)->set('billing.vat_rate_bp', 0);
+    app(TenantSettings::class)->set('billing.service_charge_bp', 0);
+    $customer = Customer::create([
+        'tenant_id' => $tenant->id, 'name' => 'Loyalty Race Guest', 'phone' => '+8801712345679',
+    ]);
+    [, $invoiceA, $paymentA] = concurrencyPaidInvoice($tenant, $branch, $kacchi, $customer, 'loyalty-a');
+    [, $invoiceB, $paymentB] = concurrencyPaidInvoice($tenant, $branch, $kacchi, $customer, 'loyalty-b');
+    $earned = (int) LoyaltyTransaction::query()->where('customer_id', $customer->id)->where('reason', 'earn')->sum('points_delta');
+    expect($earned)->toBeGreaterThan(0)
+        ->and($customer->fresh()->loyalty_points_cache)->toBe($earned);
+
+    $billing = app(BillingActions::class);
+    $manager = concurrencyManager($tenant, $branch);
+    $refundIds = [];
+    foreach ([[$paymentA, $invoiceA], [$paymentB, $invoiceB]] as [$payment, $invoice]) {
+        $refund = $billing->requestRefund($payment, $invoice, $invoice->total_minor, 'guest_complaint', (string) Str::uuid());
+        $billing->approveRefund($refund, $manager);
+        $refundIds[] = $refund->id;
+    }
+
+    // Timing amplifier: pause each earn-reversal journal insert
+    // so both refund transactions overlap inside the loyalty
+    // reversal. Without a customer row lock each computes the
+    // cache from a ledger missing the other's reversal.
+    DB::statement('CREATE OR REPLACE FUNCTION dinevara_loyalty_race_sleep() RETURNS trigger AS $$ BEGIN PERFORM pg_sleep(0.3); RETURN NEW; END; $$ LANGUAGE plpgsql');
+    DB::statement('DROP TRIGGER IF EXISTS dinevara_loyalty_race_sleep ON loyalty_transactions');
+    DB::statement("CREATE TRIGGER dinevara_loyalty_race_sleep BEFORE INSERT ON loyalty_transactions FOR EACH ROW WHEN (NEW.reason = 'earn_reversal') EXECUTE FUNCTION dinevara_loyalty_race_sleep()");
+
+    try {
+        $results = runConcurrently(2, function (int $i) use ($refundIds, $tenant) {
+            app(TenantContext::class)->set($tenant->fresh());
+            app(BillingActions::class)->payRefund(Refund::query()->findOrFail($refundIds[$i]));
+
+            return 'paid';
+        });
+    } finally {
+        DB::statement('DROP TRIGGER IF EXISTS dinevara_loyalty_race_sleep ON loyalty_transactions');
+        DB::statement('DROP FUNCTION IF EXISTS dinevara_loyalty_race_sleep()');
+    }
+
+    expect($results)->toBe(['paid', 'paid'])
+        ->and($invoiceA->fresh()->status)->toBe('refunded')
+        ->and($invoiceB->fresh()->status)->toBe('refunded')
+        ->and(app(LoyaltyService::class)->balance($customer->fresh()))->toBe(0)
+        ->and($customer->fresh()->loyalty_points_cache)->toBe(0);
+});
+
+/**
+ * Earn, refund-reversal and redeem overlapping on one customer:
+ * final cache must equal the ledger, with no deadlock.
+ */
+test('overlapping earn refund and redeem keep loyalty cache equal to ledger', function () {
+    [$tenant, $table, $kacchi] = concurrencyWorld();
+    $branch = $table->branch;
+    app(TenantSettings::class)->set('billing.vat_rate_bp', 0);
+    app(TenantSettings::class)->set('billing.service_charge_bp', 0);
+    $customer = Customer::create([
+        'tenant_id' => $tenant->id, 'name' => 'Overlap Guest', 'phone' => '+8801712345680',
+        'loyalty_points_cache' => 200,
+    ]);
+    LoyaltyTransaction::create([
+        'tenant_id' => $tenant->id, 'customer_id' => $customer->id,
+        'points_delta' => 200, 'reason' => 'earn',
+    ]);
+
+    // A: paid (earns 10), full refund approved. B: issued, unpaid
+    // (payment will earn 10). C: order to bill redeeming 100.
+    [, $invoiceA, $paymentA] = concurrencyPaidInvoice($tenant, $branch, $kacchi, $customer, 'overlap-a');
+    $orderB = app(PlaceOrder::class)->execute(
+        $branch, [['product_id' => $kacchi->id, 'qty' => 2]], 'overlap-b-order-'.uniqid(),
+        null, null, 'pos', 'takeaway', $customer->name, $customer->phone, true, $customer,
+    );
+    $orderC = app(PlaceOrder::class)->execute(
+        $branch, [['product_id' => $kacchi->id, 'qty' => 2]], 'overlap-c-order-'.uniqid(),
+        null, null, 'pos', 'takeaway', $customer->name, $customer->phone, true, $customer,
+    );
+    $billing = app(BillingActions::class);
+    $invoiceB = $billing->issueForOrder($orderB);
+    $manager = concurrencyManager($tenant, $branch);
+    $refund = $billing->requestRefund($paymentA, $invoiceA, $invoiceA->total_minor, 'guest_complaint', (string) Str::uuid());
+    $billing->approveRefund($refund, $manager);
+    expect(app(LoyaltyService::class)->balance($customer->fresh()))->toBe(210);
+
+    DB::statement('CREATE OR REPLACE FUNCTION dinevara_loyalty_race_sleep() RETURNS trigger AS $$ BEGIN PERFORM pg_sleep(0.3); RETURN NEW; END; $$ LANGUAGE plpgsql');
+    DB::statement('DROP TRIGGER IF EXISTS dinevara_loyalty_race_sleep ON loyalty_transactions');
+    DB::statement('CREATE TRIGGER dinevara_loyalty_race_sleep BEFORE INSERT ON loyalty_transactions FOR EACH ROW EXECUTE FUNCTION dinevara_loyalty_race_sleep()');
+
+    try {
+        $results = runConcurrently(3, function (int $i) use ($tenant, $branch, $refund, $invoiceB, $orderC) {
+            app(TenantContext::class)->set($tenant->fresh());
+            $billing = app(BillingActions::class);
+            if ($i === 0) {
+                $billing->payRefund(Refund::query()->findOrFail($refund->id));
+
+                return 'refunded';
+            }
+            if ($i === 1) {
+                $invoice = Invoice::query()->findOrFail($invoiceB->id);
+                $billing->recordPayment($branch, 'card', $invoice->total_minor, [$invoice->id => $invoice->total_minor], 'overlap-b-pay-'.uniqid());
+
+                return 'earned';
+            }
+            $billing->issueForOrder(Order::query()->findOrFail($orderC->id), null, null, null, 100);
+
+            return 'redeemed';
+        });
+    } finally {
+        DB::statement('DROP TRIGGER IF EXISTS dinevara_loyalty_race_sleep ON loyalty_transactions');
+        DB::statement('DROP FUNCTION IF EXISTS dinevara_loyalty_race_sleep()');
+    }
+
+    sort($results);
+    // 200 seed + 10 earn A - 10 reversal + 10 earn B - 100 redeem.
+    expect($results)->toBe(['earned', 'redeemed', 'refunded'])
+        ->and(app(LoyaltyService::class)->balance($customer->fresh()))->toBe(110)
+        ->and($customer->fresh()->loyalty_points_cache)->toBe(110);
+});
+
+/**
+ * QA round 3 BLOCKER A race: cancellation vs session issuance —
+ * exactly one wins; never a cancelled order on a live invoice,
+ * never an invoice for a cancelled order.
+ */
+test('cancellation racing session issuance yields exactly one winner', function () {
+    [$tenant, $table, $kacchi] = concurrencyWorld();
+    $branch = $table->branch;
+    $session = app(TableSessionActions::class)->open($table, 2, null, 'staff');
+    $order = app(PlaceOrder::class)->execute($branch, [['product_id' => $kacchi->id, 'qty' => 1]], 'cancel-race-seed-'.uniqid(), $session);
+    foreach ($order->kitchenTickets as $ticket) {
+        foreach ($ticket->items as $ticketItem) {
+            app(KitchenActions::class)->startItem($ticketItem);
+            app(KitchenActions::class)->readyItem($ticketItem->fresh());
+            app(KitchenActions::class)->serveItem($ticketItem->fresh());
+        }
+    }
+    $version = $order->fresh()->version;
+
+    DB::statement('CREATE OR REPLACE FUNCTION dinevara_cancel_race_sleep() RETURNS trigger AS $$ BEGIN PERFORM pg_sleep(0.3); RETURN NEW; END; $$ LANGUAGE plpgsql');
+    DB::statement('DROP TRIGGER IF EXISTS dinevara_cancel_race_sleep ON orders');
+    DB::statement("CREATE TRIGGER dinevara_cancel_race_sleep BEFORE UPDATE OF order_status ON orders FOR EACH ROW WHEN (NEW.order_status = 'cancelled') EXECUTE FUNCTION dinevara_cancel_race_sleep()");
+
+    try {
+        $results = runConcurrently(2, function (int $i) use ($tenant, $order, $session, $version) {
+            app(TenantContext::class)->set($tenant->fresh());
+            try {
+                if ($i === 0) {
+                    app(OrderActions::class)->cancel(Order::query()->findOrFail($order->id), $version, 'Race cancel');
+
+                    return 'cancelled';
+                }
+                app(BillingActions::class)->issueForSession(TableSession::query()->findOrFail($session->id));
+
+                return 'invoiced';
+            } catch (ValidationException) {
+                return 'rejected';
+            }
+        });
+    } finally {
+        DB::statement('DROP TRIGGER IF EXISTS dinevara_cancel_race_sleep ON orders');
+        DB::statement('DROP FUNCTION IF EXISTS dinevara_cancel_race_sleep()');
+    }
+
+    sort($results);
+    expect(in_array($results, [['cancelled', 'rejected'], ['invoiced', 'rejected']], true))->toBeTrue();
+    $freshOrder = $order->fresh();
+    $liveInvoices = Invoice::query()
+        ->where('table_session_id', $session->id)->where('status', '!=', 'voided')->count();
+    if ($freshOrder->order_status === 'cancelled') {
+        expect($liveInvoices)->toBe(0)
+            ->and($session->fresh()->hasCompleteFinancialCoverage())->toBeTrue();
+    } else {
+        expect($liveInvoices)->toBe(1)
+            ->and($session->fresh()->hasCompleteFinancialCoverage())->toBeTrue();
+    }
 });
