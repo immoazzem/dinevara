@@ -483,7 +483,9 @@ class BillingActions
 
         return $this->residualBillableItems(
             OrderItem::query()
-                ->whereIn('order_id', $session->orders()->select('id'))
+                // Cancelled orders are never billable — same
+                // definition TableSession coverage uses.
+                ->whereIn('order_id', $session->orders()->where('order_status', '!=', 'cancelled')->select('id'))
                 ->whereNull('voided_at')
                 ->orderBy('id')
                 ->lockForUpdate()
@@ -680,11 +682,22 @@ class BillingActions
         // Every line of a copied invoice — including complimentary
         // zero-price lines, which never appear in the residual map
         // (residualBillableItems excludes covered zero lines) —
-        // must belong to this session/order scope; otherwise a
-        // foreign zero line could be silently duplicated.
+        // must belong to the billing scope; otherwise a foreign
+        // zero line could be silently duplicated. When an order is
+        // supplied (issueForOrder on a dining order passes both
+        // session and order) the ORDER is the scope: a voided
+        // session invoice mixing this order's chargeable item with
+        // a sibling order's complimentary item is not an exact
+        // partition of this order's residual and must not be
+        // copied into this order's invoice (QA round 2). Session
+        // scope applies only when no order is supplied. Voided
+        // items and items on cancelled orders are never in scope:
+        // their snapshot lines must not be resurrected.
         $scopeItemIds = OrderItem::query()
-            ->when($session !== null, fn ($q) => $q->whereIn('order_id', $session->orders()->select('id')))
-            ->when($session === null && $order !== null, fn ($q) => $q->where('order_id', $order->id))
+            ->when($order !== null, fn ($q) => $q->where('order_id', $order->id))
+            ->when($order === null && $session !== null, fn ($q) => $q->whereIn('order_id', $session->orders()->select('id')))
+            ->whereNull('voided_at')
+            ->whereHas('order', fn ($q) => $q->where('order_status', '!=', 'cancelled'))
             ->pluck('id')
             ->map(fn ($id) => (int) $id)
             ->flip();
