@@ -158,3 +158,112 @@ test('characterization: mixed residual and new items currently lose the voided d
     hardeningPay($branch, $residual);
     expect(app(TableSessionActions::class)->close($session->fresh(), null)->status)->toBe('closed');
 });
+
+/**
+ * QA round 2 (2026-12-23, PR #43 review): issueForOrder() passes
+ * both session and order; reissuance scope must prioritize the
+ * ORDER when supplied. A voided session invoice mixing chargeable
+ * item A (order A) with a complimentary item B (sibling order B)
+ * must not be copied into order A's invoice.
+ */
+test('sibling complimentary line is not copied into a single-order reissue', function () {
+    [$tenant, $branch, $biryani, , $session] = billingWorld();
+    app(TenantSettings::class)->set('billing.vat_rate_bp', 500);
+    app(TenantSettings::class)->set('billing.vat_mode', 'exclusive');
+    app(TenantSettings::class)->set('billing.service_charge_bp', 500);
+    $free = qaComplimentary($tenant, $branch);
+
+    $orderA = app(PlaceOrder::class)->execute($branch, [['product_id' => $biryani->id, 'qty' => 1]], (string) Str::uuid(), $session);
+    $orderB = app(PlaceOrder::class)->execute($branch, [['product_id' => $free->id, 'qty' => 1]], (string) Str::uuid(), $session->fresh());
+    serveAllItems($orderA);
+    serveAllItems($orderB);
+    $freeItemId = $orderB->items->first()->id;
+
+    // Session invoice mixes order A's chargeable item with order
+    // B's complimentary item; void it, then bill order A alone.
+    $billing = app(BillingActions::class);
+    $sessionInvoice = $billing->issueForSession($session->fresh(), discountBp: 1000);
+    expect($sessionInvoice->lines->pluck('order_item_id'))->toContain($freeItemId);
+    $billing->voidInvoice($sessionInvoice, 'Rebill per order', hardeningManager($tenant, $branch));
+
+    $invoice = $billing->issueForOrder($orderA->fresh());
+    // The voided session invoice is not an exact partition of
+    // order A's residual, so ordinary residual billing applies:
+    // biryani only, no discount, service 5%, VAT 5% exclusive.
+    expect($invoice->order_id)->toBe($orderA->id)
+        ->and($invoice->lines->pluck('order_item_id')->all())->toBe([$orderA->items->first()->id])
+        ->and($invoice->lines->pluck('order_item_id'))->not->toContain($freeItemId)
+        ->and($invoice->subtotal_minor)->toBe(28000)
+        ->and($invoice->discount_minor)->toBe(0)
+        ->and($invoice->service_charge_minor)->toBe(1400)
+        ->and($invoice->vat_minor)->toBe(1470)
+        ->and($invoice->total_minor)->toBe(30870)
+        ->and($session->fresh()->hasCompleteFinancialCoverage())->toBeTrue();
+
+    hardeningPay($branch, $invoice);
+    expect(app(TableSessionActions::class)->close($session->fresh(), null)->status)->toBe('closed');
+});
+
+test('voided complimentary item is not resurrected by reissuance', function () {
+    [$tenant, $branch, $biryani, , $session] = billingWorld();
+    app(TenantSettings::class)->set('billing.vat_rate_bp', 500);
+    app(TenantSettings::class)->set('billing.vat_mode', 'exclusive');
+    app(TenantSettings::class)->set('billing.service_charge_bp', 500);
+    $free = qaComplimentary($tenant, $branch);
+    $order = app(PlaceOrder::class)->execute($branch, [
+        ['product_id' => $biryani->id, 'qty' => 1],
+        ['product_id' => $free->id, 'qty' => 1],
+    ], (string) Str::uuid(), $session);
+    serveAllItems($order);
+    $freeItem = $order->items->firstWhere('product_id', $free->id);
+
+    $billing = app(BillingActions::class);
+    $invoice = $billing->issueForOrder($order, discountBp: 1000);
+    $billing->voidInvoice($invoice, 'Wrong bill', hardeningManager($tenant, $branch));
+
+    // The complimentary item itself is voided after the invoice
+    // void: its snapshot line must not come back on the reissue.
+    $freeItem->forceFill(['voided_at' => now()])->save();
+
+    $reissued = $billing->issueForOrder($order->fresh());
+    expect($reissued->lines->pluck('order_item_id')->all())->toBe([$order->items->firstWhere('product_id', $biryani->id)->id])
+        ->and($reissued->subtotal_minor)->toBe(28000)
+        ->and($reissued->discount_minor)->toBe(0)
+        ->and($reissued->total_minor)->toBe(30870)
+        ->and($session->fresh()->hasCompleteFinancialCoverage())->toBeTrue();
+
+    hardeningPay($branch, $reissued);
+    expect(app(TableSessionActions::class)->close($session->fresh(), null)->status)->toBe('closed');
+});
+
+test('complimentary line from a cancelled sibling order is not copied on session reissue', function () {
+    [$tenant, $branch, $biryani, , $session] = billingWorld();
+    app(TenantSettings::class)->set('billing.vat_rate_bp', 500);
+    app(TenantSettings::class)->set('billing.vat_mode', 'exclusive');
+    app(TenantSettings::class)->set('billing.service_charge_bp', 500);
+    $free = qaComplimentary($tenant, $branch);
+
+    $orderA = app(PlaceOrder::class)->execute($branch, [['product_id' => $biryani->id, 'qty' => 1]], (string) Str::uuid(), $session);
+    $orderB = app(PlaceOrder::class)->execute($branch, [['product_id' => $free->id, 'qty' => 1]], (string) Str::uuid(), $session->fresh());
+    serveAllItems($orderA);
+    serveAllItems($orderB);
+    $freeItemId = $orderB->items->first()->id;
+
+    $billing = app(BillingActions::class);
+    $sessionInvoice = $billing->issueForSession($session->fresh(), discountBp: 1000);
+    $billing->voidInvoice($sessionInvoice, 'Rebill', hardeningManager($tenant, $branch));
+
+    // Sibling order cancelled after the void: its complimentary
+    // line is out of scope and must not be copied.
+    $orderB->forceFill(['order_status' => 'cancelled'])->save();
+
+    $invoice = $billing->issueForSession($session->fresh());
+    expect($invoice->lines->pluck('order_item_id'))->not->toContain($freeItemId)
+        ->and($invoice->subtotal_minor)->toBe(28000)
+        ->and($invoice->discount_minor)->toBe(0)
+        ->and($invoice->total_minor)->toBe(30870)
+        ->and($session->fresh()->hasCompleteFinancialCoverage())->toBeTrue();
+
+    hardeningPay($branch, $invoice);
+    expect(app(TableSessionActions::class)->close($session->fresh(), null)->status)->toBe('closed');
+});
