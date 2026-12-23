@@ -238,6 +238,25 @@
                 </div>
             @endif
 
+            @if ($session && $canViewBilling && $tableInvoices->isNotEmpty())
+                <div class="pos-section" data-testid="table-invoices">
+                    <h3 class="pos-h3">Outstanding on this table</h3>
+                    @foreach ($tableInvoices as $tableInvoice)
+                        <div class="pos-row">
+                            <span style="font-size:14px;">Invoice #{{ $tableInvoice->invoice_no }} · {{ $this->money($tableInvoice->total_minor) }} · {{ $this->money($tableInvoice->balance_minor_cache) }} due</span>
+                            @if ($invoice && $invoice->id === $tableInvoice->id)
+                                <span style="font-size:13px; color:#6e6e73;">Selected</span>
+                            @else
+                                <button wire:click="selectInvoice({{ $tableInvoice->id }})" class="pos-btn small" style="border-color:#0071e3; color:#0071e3;">Open &amp; pay</button>
+                            @endif
+                        </div>
+                    @endforeach
+                    <div style="display:flex; justify-content:space-between; font-weight:600; font-size:14px; margin-top:8px;">
+                        <span>Total outstanding</span><span>{{ $this->money($tableInvoices->sum('balance_minor_cache')) }}</span>
+                    </div>
+                </div>
+            @endif
+
             @if ($session)
                 <div class="pos-section">
                     <button wire:click="closeTable" class="pos-btn" style="width:100%;">Close table</button>
