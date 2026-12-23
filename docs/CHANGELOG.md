@@ -6,7 +6,7 @@
   both PHP jobs on the peak-hours test (seeded demo orders
   pollute the asserted empty hour when CI runs at 07:00
   Dhaka). Fixed by isolating the test on a past business
-  date with exact hour-13/hour-7 assertions (PR PENDING).
+  date with exact hour-13/hour-7 assertions (PR #41, CI run #317 green).
 
 ## 2026-12-22 — v1 stack merged to main; session-closure financial guard
 
