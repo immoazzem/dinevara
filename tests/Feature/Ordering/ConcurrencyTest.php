@@ -1,9 +1,15 @@
 <?php
 
 use App\Modules\Billing\Actions\BillingActions;
+use App\Modules\Billing\Models\Refund;
+use App\Modules\Customers\LoyaltyService;
+use App\Modules\Customers\Models\Customer;
+use App\Modules\Customers\Models\LoyaltyTransaction;
 use App\Modules\Floor\Actions\TableSessionActions;
 use App\Modules\Floor\Models\DiningTable;
 use App\Modules\Floor\Models\TableSession;
+use App\Modules\Identity\Models\TenantMembership;
+use App\Modules\Identity\Models\User;
 use App\Modules\Kitchen\Actions\KitchenActions;
 use App\Modules\Menu\Models\Category;
 use App\Modules\Menu\Models\Product;
@@ -12,8 +18,10 @@ use App\Modules\Ordering\Models\Order;
 use App\Modules\Ordering\Models\ServiceRequest;
 use App\Modules\Platform\Models\Tenant;
 use App\Modules\Tenancy\TenantContext;
+use App\Modules\Tenancy\TenantSettings;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 
 /**
@@ -277,4 +285,90 @@ test('concurrent session closure and single-order invoicing serialize without de
     if ($fresh->status === 'closed') {
         expect($results)->toContain('closed');
     }
+});
+
+test('concurrent refund payments keep invoice cache status version and loyalty consistent', function () {
+    [$tenant, $table, $kacchi] = concurrencyWorld();
+    $branch = $table->branch;
+    app(TenantSettings::class)->set('billing.vat_rate_bp', 0);
+    app(TenantSettings::class)->set('billing.service_charge_bp', 0);
+    $session = app(TableSessionActions::class)->open($table, 2, null, 'staff');
+    $customer = Customer::create([
+        'tenant_id' => $tenant->id, 'name' => 'Refund Race Guest', 'phone' => '+8801712345678',
+    ]);
+    $order = app(PlaceOrder::class)->execute(
+        $branch, [['product_id' => $kacchi->id, 'qty' => 2]], 'refund-race-seed-'.uniqid(),
+        $session, null, 'pos', 'dine_in', 'Refund Race Guest', '+8801712345678', true, $customer,
+    );
+    foreach ($order->kitchenTickets as $ticket) {
+        foreach ($ticket->items as $ticketItem) {
+            app(KitchenActions::class)->startItem($ticketItem);
+            app(KitchenActions::class)->readyItem($ticketItem->fresh());
+            app(KitchenActions::class)->serveItem($ticketItem->fresh());
+        }
+    }
+
+    $billing = app(BillingActions::class);
+    $invoice = $billing->issueForSession($session);
+    $payment = $billing->recordPayment(
+        $branch, 'card', $invoice->total_minor,
+        [$invoice->id => $invoice->total_minor], 'refund-race-pay-'.uniqid(),
+    );
+    $earned = (int) LoyaltyTransaction::query()
+        ->where('invoice_id', $invoice->id)->where('reason', 'earn')->sum('points_delta');
+    expect($earned)->toBeGreaterThan(0);
+    $versionAfterPayment = $invoice->fresh()->version;
+
+    $manager = TenantMembership::create([
+        'tenant_id' => $tenant->id,
+        'user_id' => User::create([
+            'name' => 'Refund Race Manager', 'email' => 'refund-race-'.uniqid().'@test.local', 'password' => 'password',
+        ])->id,
+        'role' => 'manager', 'status' => 'active', 'branch_id' => $branch->id,
+    ]);
+    $half = intdiv($invoice->total_minor, 2);
+    $refunds = [];
+    foreach ([$half, $invoice->total_minor - $half] as $amount) {
+        $refund = $billing->requestRefund($payment, $invoice, $amount, 'guest_complaint', (string) Str::uuid());
+        $billing->approveRefund($refund, $manager);
+        $refunds[] = $refund->id;
+    }
+
+    // Timing amplifier (genuine connections, real locking): a
+    // trigger pauses each refund-row update briefly so both
+    // transactions are inside payRefund() at once. Without an
+    // invoice row lock both refreshPaymentCache() calls read
+    // only their own refund and the last writer leaves a stale
+    // paid cache/status; with the lock they serialize and the
+    // final refresh sees both refunds.
+    DB::statement('CREATE OR REPLACE FUNCTION dinevara_refund_race_sleep() RETURNS trigger AS $$ BEGIN PERFORM pg_sleep(0.3); RETURN NEW; END; $$ LANGUAGE plpgsql');
+    DB::statement('DROP TRIGGER IF EXISTS dinevara_refund_race_sleep ON refunds');
+    DB::statement("CREATE TRIGGER dinevara_refund_race_sleep BEFORE UPDATE OF status ON refunds FOR EACH ROW WHEN (NEW.status = 'paid') EXECUTE FUNCTION dinevara_refund_race_sleep()");
+
+    try {
+        $results = runConcurrently(2, function (int $i) use ($refunds, $tenant) {
+            app(TenantContext::class)->set($tenant->fresh());
+            $refund = Refund::query()->findOrFail($refunds[$i]);
+            app(BillingActions::class)->payRefund($refund);
+
+            return 'paid:'.$refund->id;
+        });
+    } finally {
+        DB::statement('DROP TRIGGER IF EXISTS dinevara_refund_race_sleep ON refunds');
+        DB::statement('DROP FUNCTION IF EXISTS dinevara_refund_race_sleep()');
+    }
+
+    sort($results);
+    expect($results)->toBe(['paid:'.$refunds[0], 'paid:'.$refunds[1]]);
+
+    $fresh = $invoice->fresh();
+    expect($fresh->status)->toBe('refunded')
+        ->and($fresh->paid_minor_cache)->toBe(0)
+        ->and($fresh->balance_minor_cache)->toBe(0)
+        ->and($fresh->version)->toBe($versionAfterPayment + 2)
+        ->and((int) $fresh->refunds()->where('status', 'paid')->sum('amount_minor'))->toBe($invoice->total_minor)
+        // Loyalty fully reversed exactly once across both refunds.
+        ->and(-(int) LoyaltyTransaction::query()
+            ->where('invoice_id', $invoice->id)->where('reason', 'earn_reversal')->sum('points_delta'))->toBe($earned)
+        ->and(app(LoyaltyService::class)->balance($customer->fresh()))->toBe(0);
 });
