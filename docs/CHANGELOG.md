@@ -1,5 +1,22 @@
 # Changelog
 
+## 2026-12-23 — QA corrective: zero-price reissuance + refund locking
+
+- Complimentary zero-price lines on a voided invoice no longer
+  crash exact residual reissuance ("Undefined array key");
+  the voided snapshot is copied verbatim including zero lines
+  (even-split, item-split and single-order regression tests
+  through settlement and closure).
+- `payRefund()` locks the invoice row (refund → invoice lock
+  order) before refreshing payment cache/loyalty; concurrent
+  refund payments proven consistent by a genuine PostgreSQL
+  forked race test (stale `partially_refunded` reproduced
+  before the fix).
+- P2 mixed residual + new-item discount loss reproduced with
+  exact figures (voided share discount ৳14.00 / ৳15.43 with
+  service+VAT); characterization test only — discount policy
+  unchanged pending MH's decision. PR/CI PENDING.
+
 ## 2026-12-23 — PR #40 merged; time-dependent test fixed
 
 - PR #40 merged to main at `358ab53`; main CI #316 failed

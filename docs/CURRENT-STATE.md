@@ -1,5 +1,18 @@
 # Current State
 
+Updated: 2026-12-23 (QA corrective, PR/CI PENDING: complimentary
+zero-price lines no longer crash exact residual reissuance on
+even-split/item-split/single-order paths; payRefund locks the
+invoice row so concurrent refund payments keep cache/status/
+version/loyalty consistent — genuine PG race test; mixed
+residual+new-item discount loss reproduced with exact figures,
+policy decision pending MH; production release hold until
+independent review; no Phase 3/tag/merge; note: new
+openspout advisory PKSA-fzw3-cjhk-3239 (2026-12-23, transitive
+via filament/actions, no fixed 4.x yet, app has no ODS/XLSX
+reader usage) will fail CI `composer audit` until upstream
+fix or an MH-approved advisory ignore)
+
 Updated: 2026-12-23 (v1.0.0 released on main `ec1496a`; README
 rewritten for the public repository — v1 features, demo accounts,
 testing/CI, Phase 3 roadmap)

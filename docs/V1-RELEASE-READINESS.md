@@ -31,16 +31,26 @@ authorized by technical acceptance.
   (CI runs #311/#312 green); defect found by independent
   review of `cecef2f`: served uninvoiced items could close
   normally; restored T1 QR payment journey accepted
-- [ ] V1 release-hardening PR merged and CI-green —
-  PR #40, CI run #314 (`51115072320`) green, awaiting owner approval to merge; covers voided
+- [x] V1 release-hardening PR merged and CI-green —
+  PR #40 merged `358ab53` (CI #314/#315 green; peak-hours
+  time-dependent test fixed in PR #41, main CI #319 green);
+  covers voided
   even-split recovery by exact residual reissuance,
   refunded-invoice immutability (no void with payment/
   refund history), session-first lock order in
   `issueForOrder()`, FloorMergeTest stabilization, and a QR
   order_item_id → invoice-line integration assertion.
-  Do not merge without MH approval; v1.0.0 not tagged yet
-- [ ] Tag the merged v1 release (e.g. `v1.0.0`) after the
-  final merge; keep PRs, audits and evidence preserved
+- [x] Tag the merged v1 release — `v1.0.0` published
+  2026-12-23 on main `ec1496a`; professional README merged
+  in PR #42 (`78fe2cb`), main CI #321 green
+- [ ] QA corrective (2026-12-23) merged and CI-green —
+  PR/CI PENDING; complimentary zero-price reissuance crash
+  fixed on even-split/item-split/single-order paths,
+  payRefund invoice locking with genuine PG race test;
+  production release hold until independent review.
+  P2 mixed residual+new-item discount policy decision
+  pending MH (figures reproduced, policy unchanged).
+  No Phase 3, deployment, tag or merge until review
 
 ## B. Infrastructure decisions (MH approval required)
 
