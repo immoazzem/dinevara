@@ -439,6 +439,19 @@ class BillingActions
                 throw ValidationException::withMessages(['refund' => 'Only an approved refund can be paid.']);
             }
 
+            // Lock the invoice row before mutating anything
+            // (QA P1, 2026-12-23): refreshPaymentCache() and the
+            // loyalty reversal read refund/allocation sums, so
+            // two concurrent refund payments on one invoice must
+            // serialize here — otherwise each sees only its own
+            // refund and the last writer leaves a stale paid
+            // cache/status/version. Lock order refund → invoice
+            // cannot deadlock against voidInvoice (session →
+            // invoice, never locks refunds), requestRefund
+            // (invoice only) or recordPayment (invoice locks,
+            // never refunds).
+            $invoice = Invoice::query()->lockForUpdate()->findOrFail($locked->invoice_id);
+
             $payment = $locked->payment()->firstOrFail();
             $cashSessionId = null;
             if ($payment->method === 'cash') {
@@ -446,7 +459,6 @@ class BillingActions
             }
 
             $locked->forceFill(['status' => 'paid', 'paid_at' => now(), 'cash_register_session_id' => $cashSessionId])->save();
-            $invoice = $locked->invoice()->firstOrFail();
             $invoice->refreshPaymentCache();
             // Refunds reverse loyalty: claw back earned points and
             // restore redeemed ones for the refunded share.
@@ -665,12 +677,25 @@ class BillingActions
             ->lockForUpdate()
             ->get();
 
+        // Every line of a copied invoice — including complimentary
+        // zero-price lines, which never appear in the residual map
+        // (residualBillableItems excludes covered zero lines) —
+        // must belong to this session/order scope; otherwise a
+        // foreign zero line could be silently duplicated.
+        $scopeItemIds = OrderItem::query()
+            ->when($session !== null, fn ($q) => $q->whereIn('order_id', $session->orders()->select('id')))
+            ->when($session === null && $order !== null, fn ($q) => $q->where('order_id', $order->id))
+            ->pluck('id')
+            ->map(fn ($id) => (int) $id)
+            ->flip();
+
         $matched = [];
         foreach ($voided as $invoice) {
             $lines = $invoice->lines()->get();
             $fits = $lines->isNotEmpty();
             foreach ($lines as $line) {
-                if (($residual[(int) $line->order_item_id] ?? 0) < (int) $line->line_total_minor) {
+                if (! isset($scopeItemIds[(int) $line->order_item_id])
+                    || ($residual[(int) $line->order_item_id] ?? 0) < (int) $line->line_total_minor) {
                     $fits = false;
                     break;
                 }
@@ -679,7 +704,13 @@ class BillingActions
                 continue;
             }
             foreach ($lines as $line) {
-                $residual[(int) $line->order_item_id] -= (int) $line->line_total_minor;
+                // Zero-price complimentary lines have no residual
+                // entry; subtracting them crashed with "Undefined
+                // array key" (QA P1, 2026-12-23). They are still
+                // copied verbatim below, preserving the snapshot.
+                if (isset($residual[(int) $line->order_item_id])) {
+                    $residual[(int) $line->order_item_id] -= (int) $line->line_total_minor;
+                }
             }
             $matched[] = $invoice;
         }
