@@ -564,17 +564,29 @@ test('item revenue reconciles with financial records and excludes voided and can
 test('peak hours use branch-local time and separate placed from sales', function () {
     [$tenant, $branch, $kacchi] = correctiveWorld();
     $service = app(ReportsService::class);
-    $today = Carbon::parse(BusinessDate::forBranch($branch));
+    // Isolated past business date: seeded demo orders are created "today"
+    // at the current local hour, so asserting on today makes this test
+    // fail whenever CI runs at the asserted empty hour (e.g. 07:00 Dhaka).
+    $day = Carbon::parse(BusinessDate::forBranch($branch))->subDays(30);
 
     $order = app(PlaceOrder::class)->execute($branch, [['product_id' => $kacchi->id, 'qty' => 1]], (string) Str::uuid(), null, null, 'pos');
-    $order->forceFill(['placed_at' => Carbon::now('Asia/Dhaka')->setTime(13, 15)->utc()])->save();
+    $order->forceFill([
+        'business_date' => $day->toDateString(),
+        'placed_at' => $day->copy()->setTimezone('Asia/Dhaka')->setTime(13, 15)->utc(),
+    ])->save();
     $invoice = app(BillingActions::class)->issueForOrder($order);
-    $invoice->forceFill(['issued_at' => Carbon::now('Asia/Dhaka')->setTime(13, 20)->utc()])->save();
+    $invoice->forceFill([
+        'business_date' => $day->toDateString(),
+        'issued_at' => $day->copy()->setTimezone('Asia/Dhaka')->setTime(13, 20)->utc(),
+    ])->save();
 
-    $peak = $service->peakHours($branch, $today, $today);
-    expect($peak->firstWhere('hour', 13)->orders)->toBeGreaterThanOrEqual(1)
-        ->and($peak->firstWhere('hour', 13)->revenue)->toBeGreaterThanOrEqual($invoice->total_minor)
-        ->and($peak->firstWhere('hour', 7)->orders)->toBe(0);
+    $peak = $service->peakHours($branch, $day, $day);
+    // 13:00 Asia/Dhaka is 07:00 UTC: branch-local bucketing must put the
+    // order/invoice in hour 13, never in the UTC hour 7.
+    expect($peak->firstWhere('hour', 13)->orders)->toBe(1)
+        ->and($peak->firstWhere('hour', 13)->revenue)->toBe($invoice->total_minor)
+        ->and($peak->firstWhere('hour', 7)->orders)->toBe(0)
+        ->and($peak->firstWhere('hour', 7)->revenue)->toBe(0);
 });
 
 // ---- 8. Financial transparency ----
