@@ -118,6 +118,15 @@ class BillingActions
             if ((int) ($lockedOrder->table_session_id ?? 0) !== (int) ($sessionId ?? 0)) {
                 throw ValidationException::withMessages(['order' => 'Order moved to another table session; please retry.']);
             }
+            // A cancelled order is never billable (QA round 3,
+            // BLOCKER A): cancellation leaves item rows intact, so
+            // without this guard a genuinely cancelled takeaway or
+            // dining order reached ordinary residual issuance.
+            // Checked under the order lock so a concurrent
+            // cancellation serializes against issuance.
+            if ($lockedOrder->order_status === 'cancelled') {
+                throw ValidationException::withMessages(['order' => 'A cancelled order cannot be billed.']);
+            }
             $items = $this->residualBillableItems(
                 $lockedOrder->items()->whereNull('voided_at')->orderBy('id')->lockForUpdate()->get()
             );
@@ -303,6 +312,18 @@ class BillingActions
                     'idempotency_key' => $idempotencyKey,
                 ]);
 
+                // Deterministic lock order (QA round 3 loyalty
+                // P2): ALL involved invoice rows in ID order
+                // first, then loyalty customer rows in ID order,
+                // then journal/cache mutations. Locking a customer
+                // inside the per-allocation loop could deadlock
+                // two multi-invoice payments touching the same
+                // customers in opposite orders, and unlocked cache
+                // writes left loyalty_points_cache stale when
+                // different invoices of one customer settled
+                // concurrently.
+                ksort($allocations);
+                $invoices = [];
                 foreach ($allocations as $invoiceId => $allocAmount) {
                     $invoice = Invoice::query()->lockForUpdate()->findOrFail($invoiceId);
                     if ((int) $invoice->branch_id !== (int) $branch->id) {
@@ -314,7 +335,11 @@ class BillingActions
                     if ($allocAmount > $invoice->balance_minor_cache) {
                         throw ValidationException::withMessages(['allocations' => "Allocation exceeds balance of invoice #{$invoice->invoice_no}."]);
                     }
+                    $invoices[$invoice->id] = $invoice;
+                }
 
+                foreach ($allocations as $invoiceId => $allocAmount) {
+                    $invoice = $invoices[(int) $invoiceId];
                     $payment->allocations()->create([
                         'tenant_id' => $branch->tenant_id,
                         'invoice_id' => $invoice->id,
@@ -323,6 +348,15 @@ class BillingActions
                         'idempotency_key' => $idempotencyKey.':'.$invoice->id,
                     ]);
                     $invoice->refreshPaymentCache();
+                }
+
+                $customerIds = collect($invoices)
+                    ->map(fn (Invoice $invoice) => $invoice->loyaltyCustomer()?->id)
+                    ->filter()->unique()->sort()->values();
+                foreach ($customerIds as $customerId) {
+                    Customer::query()->lockForUpdate()->findOrFail($customerId);
+                }
+                foreach ($invoices as $invoice) {
                     app(LoyaltyService::class)->earnForPaidInvoice($invoice->fresh());
                 }
 
@@ -765,6 +799,41 @@ class BillingActions
                 'voided_invoice_id' => $voidedInvoice->id,
             ]);
             $last = $invoice->fresh('lines');
+        }
+
+        // New complimentary items added after the void are not in
+        // the voided snapshot and exact-fit only checks positive
+        // residual amounts, so they would vanish from the receipt
+        // (QA round 3 edge). Append each such zero-price line once
+        // to the reissued invoice; totals are untouched (zero
+        // line) and historical zero lines already copied above are
+        // not duplicated.
+        if ($last !== null) {
+            $copiedItemIds = collect($matched)
+                ->flatMap(fn ($voidedInvoice) => $voidedInvoice->lines()->pluck('order_item_id'))
+                ->map(fn ($id) => (int) $id)
+                ->flip();
+            foreach (collect($items) as $item) {
+                if ((int) $item->line_total_minor !== 0 || isset($copiedItemIds[(int) $item->id])) {
+                    continue;
+                }
+                $last->lines()->create([
+                    'tenant_id' => $last->tenant_id,
+                    'order_item_id' => $item->id,
+                    'description_snapshot' => $item->name_snapshot_en,
+                    'modifiers_snapshot' => $item->modifiers->map(fn ($m) => [
+                        'name_en' => $m->name_snapshot,
+                        'name_bn' => $m->name_snapshot_bn,
+                        'price_delta_minor' => $m->price_delta_minor_snapshot,
+                    ])->values()->all() ?: null,
+                    'qty' => $item->qty,
+                    'unit_price_minor' => $item->unit_price_minor_snapshot,
+                    'line_total_minor' => 0,
+                    'discount_minor' => 0,
+                    'vat_minor' => 0,
+                ]);
+            }
+            $last = $last->fresh('lines');
         }
 
         return $last;
