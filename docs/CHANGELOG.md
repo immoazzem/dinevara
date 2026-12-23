@@ -1,5 +1,30 @@
 # Changelog
 
+## 2026-12-23 — QA round 3: cancelled-order billing, POS discount, loyalty cache
+
+- BLOCKER A: `issueForOrder()` rejects cancelled orders under
+  the order lock (takeaway + dining). Cancellation is not
+  financial settlement — an order on a live invoice needs void
+  (unpaid) or full refund (paid) before cancellation; dining
+  transitions lock session → order so cancellation vs session
+  issuance serializes (genuine PG race, exactly one winner).
+- BLOCKER B: POS blank discount = no override (null), so
+  void/reissue through POS restores the discounted share
+  exactly; explicit "0" is an override billing ordinarily.
+  Other callers swept (OnlineCheckout already passes null).
+- New complimentary item added after a void now appears once
+  on the reissued receipt; historical totals unchanged.
+- Loyalty cache P2: deterministic lock order (invoices in ID
+  order → customers in ID order → journal/cache) across
+  payment earn, refund reversal and void refund; separate-
+  invoice refund race and earn/refund/redeem overlap keep
+  cache = ledger (pre-fix stale cache reproduced: 10 vs 0).
+- P2 math corrected: A = ৳557.86, B = ৳557.87, C = ৳515.97,
+  D (current) = ৳573.30. QA recommends A; MH approval pending,
+  not implemented. Security audit required-check enforcement
+  (branch protection) pending; exception terms documented in
+  docs/SECURITY.md, not applied. HOLD merge/deployment.
+
 ## 2026-12-23 — QA round 2: sibling scope, CI audit separation, advisory analysis
 
 - Reissuance scope prioritizes the order when supplied
@@ -18,7 +43,7 @@
   upgrade, reader path unreachable) — exposure analysis and
   options in docs/SECURITY.md; disposition pending MH.
 - P2: QA recommends A/B (preserve voided discount snapshot,
-  ৳557.87 example); awaiting MH policy approval, not
+  A ৳557.86 / B ৳557.87 example); awaiting MH policy approval, not
   implemented. HOLD merge/deployment; no tag/Phase 3.
 
 ## 2026-12-23 — QA corrective: zero-price reissuance + refund locking

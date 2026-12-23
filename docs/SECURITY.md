@@ -104,3 +104,20 @@ OpenSpout 5.x against Filament's constraint — not recommended
 `composer audit --locked` as a separate required "Security audit"
 job that still fails on this advisory; functional Pest jobs run
 independently. Disposition pending MH.
+
+QA round 3 gate (2026-12-23): the "Security audit" job must be
+made a *required* check in GitHub branch protection now — the
+workflow comment and these docs do not enforce it. That is a
+repository-settings action for the owner/parent; until it is
+done the gate is advisory only and merge remains on HOLD.
+Default disposition: wait for a compatible upstream fix
+(Filament allowing OpenSpout ^5.16.1+). A time-limited
+exception would require separate explicit MH approval and
+must be exact: advisory PKSA-fzw3-cjhk-3239 /
+GHSA-84qc-g7hh-cwgg only, locked version 4.33.0 only, 14-day
+expiry enforced in CI, no untrusted ODS/XLSX reader path,
+reasonable process memory limit, raw audit evidence retained,
+all other findings still blocking. Recheck on every
+dependency update; remove immediately when a compatible fix
+arrives. No forced unsupported 5.x, no global audit bypass.
+Exception NOT applied.

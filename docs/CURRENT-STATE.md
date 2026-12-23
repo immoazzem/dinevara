@@ -1,5 +1,33 @@
 # Current State
 
+Updated: 2026-12-23 (QA round 3 on PR #43, HOLD merge/deploy:
+BLOCKER A — issueForOrder rejects cancelled orders under the
+order lock (takeaway + dining, chargeable + complimentary);
+cancellation is not financial settlement: cancelling an order
+on a live invoice requires void (unpaid) or full refund (paid)
+first; dining order transitions lock the session before the
+order so cancellation vs session issuance serializes (genuine
+PG race, exactly one winner). BLOCKER B — POS blank discount
+is no-override (null) so cashier void/reissue restores the
+voided discounted share exactly; explicit "0" overrides and
+bills ordinarily (Livewire POS regression). New complimentary
+items added after a void are appended once to the reissued
+receipt without changing historical totals. Loyalty P2 fixed:
+deterministic lock order (invoice rows ID order, then customer
+rows ID order, then journal/cache) in recordPayment/earn/
+reverse/void-refund; simultaneous refunds on separate invoices
+and earn/refund/redeem overlap keep loyalty_points_cache equal
+to the ledger (genuine PG races; pre-fix cache was stale at 10
+vs ledger 0). P2 math corrected by QA: A exact-copy + separate
+new invoice = ৳557.86, B recomputed single bill = ৳557.87;
+QA recommends A, MH approval pending, not implemented.
+Security: "Security audit" must be made a required check in
+branch protection (workflow comment does not enforce it) —
+pending parent/MH GitHub-settings action; default wait for
+upstream Filament/OpenSpout fix; any exception needs separate
+explicit MH approval on the exact terms in docs/SECURITY.md,
+not applied. No merge/tag/deploy/Phase 3)
+
 Updated: 2026-12-23 (QA round 2 on PR #43, HOLD merge/deploy:
 reissuance scope now prioritizes the order when supplied — a
 sibling order's complimentary line is no longer copied into a
@@ -11,7 +39,7 @@ advisory so Pest jobs finish independently — no suppression;
 advisory verified: reader DoS fixed only in openspout 5.16.1+,
 4.x unpatched, filament/actions ^4.23 blocks upgrade, reader
 path unreachable in app/vendor — disposition pending MH, see
-docs/SECURITY.md; P2 recommendation A/B (৳557.87) awaiting MH
+docs/SECURITY.md; P2 recommendation A (৳557.86; B ৳557.87) awaiting MH
 policy approval, not implemented; no merge/tag/deploy/Phase 3)
 
 Updated: 2026-12-23 (QA corrective, PR/CI PENDING: complimentary

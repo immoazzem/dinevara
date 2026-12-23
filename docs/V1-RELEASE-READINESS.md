@@ -44,7 +44,7 @@ authorized by technical acceptance.
   2026-12-23 on main `ec1496a`; professional README merged
   in PR #42 (`78fe2cb`), main CI #321 green
 - [ ] QA corrective (2026-12-23) merged and CI-green —
-  PR #43, HOLD merge/deployment per QA round 2;
+  PR #43, HOLD merge/deployment per QA round 3;
   complimentary zero-price reissuance crash fixed on
   even-split/item-split/single-order paths, payRefund invoice
   locking with genuine PG race test; round 2: sibling-order
@@ -53,8 +53,14 @@ authorized by technical acceptance.
   zero lines out of scope; CI audit separated into required
   "Security audit" job (still failing on openspout advisory,
   no suppression) so Pest finishes independently; advisory
-  disposition pending MH (docs/SECURITY.md). P2: QA recommends
-  A/B (৳557.87), awaiting MH policy approval, not implemented.
+  disposition pending MH (docs/SECURITY.md). Round 3: cancelled
+  orders rejected by issueForOrder; cancellation requires void/
+  full refund first; POS blank discount reissues historical
+  share exactly (explicit 0 overrides); new complimentary line
+  preserved on reissue; loyalty cache lock order fixed with PG
+  races (cache = ledger). P2: QA recommends A (৳557.86; B
+  ৳557.87), awaiting MH policy approval, not implemented.
+  Security audit branch-protection required check pending.
   No Phase 3, deployment, tag or merge until review
 
 ## B. Infrastructure decisions (MH approval required)
