@@ -62,13 +62,24 @@ class OrderActions
             // under the bill — void the invoice (unpaid) or refund
             // it (paid) first, otherwise the guest is charged for
             // voided food (QA round 4 P1-2).
-            $liveInvoice = DB::table('invoice_lines')
+            $covering = DB::table('invoice_lines')
                 ->join('invoices', 'invoices.id', '=', 'invoice_lines.invoice_id')
                 ->where('invoice_lines.order_item_id', $locked->id)
                 ->where('invoices.status', '!=', 'voided')
-                ->exists();
-            if ($liveInvoice) {
-                throw ValidationException::withMessages(['item' => 'This item is on a live invoice; void the invoice or refund it before voiding the item.']);
+                ->distinct()
+                ->get(['invoices.id', 'invoices.balance_minor_cache', 'invoices.paid_minor_cache']);
+            // Zero-net settled history does not block (QA round
+            // 5 P2): a fully refunded invoice (balance zero, net
+            // paid zero) has already made the guest whole, and
+            // voiding the invoice itself is impossible because
+            // payment/refund history is immutable. Any invoice
+            // still holding money or a collectible balance does
+            // block, with an accurate next step.
+            $blocking = $covering->first(fn ($invoice) => (int) $invoice->balance_minor_cache > 0 || (int) $invoice->paid_minor_cache > 0);
+            if ($blocking !== null) {
+                throw ValidationException::withMessages(['item' => (int) $blocking->paid_minor_cache > 0
+                    ? 'This item is on a paid invoice; refund it in full before voiding the item.'
+                    : 'This item is on a live invoice; void the invoice before voiding the item.']);
             }
 
             $locked->forceFill(['voided_at' => now(), 'fulfilment_status' => 'voided'])->save();
