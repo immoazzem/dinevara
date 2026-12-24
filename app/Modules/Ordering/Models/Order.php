@@ -9,6 +9,7 @@ use App\Modules\Floor\Models\TableSession;
 use App\Modules\Identity\Models\TenantMembership;
 use App\Modules\Kitchen\Models\KitchenTicket;
 use App\Modules\Tenancy\BelongsToTenant;
+use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
@@ -92,13 +93,15 @@ class Order extends Model
     }
 
     /**
-     * Aggregate settlement across every live invoice covering
-     * this order — direct order invoices plus session/split
-     * invoices linked through their lines (QA round 4 P1-5).
+     * Every live (non-voided) invoice covering this order —
+     * direct order invoices plus session/split invoices linked
+     * through their lines, oldest first. Online collection,
+     * handover and tracking must aggregate these, never pick
+     * the first invoice (QA round 5 P1-1).
      *
-     * @return array{invoices: int, balance_minor: int, net_paid_minor: int, refunded_minor: int, uncovered_minor: int, status: string}
+     * @return Collection<int, Invoice>
      */
-    public function settlement(): array
+    public function liveInvoices(): Collection
     {
         $invoiceIds = Invoice::query()
             ->where('status', '!=', 'voided')
@@ -107,7 +110,21 @@ class Order extends Model
                     ->orWhereHas('lines', fn ($l) => $l->whereIn('order_item_id', $this->items()->select('id')));
             })
             ->pluck('id');
-        $invoices = Invoice::query()->whereIn('id', $invoiceIds)->get();
+
+        return Invoice::query()->whereIn('id', $invoiceIds)->orderBy('id')->get();
+    }
+
+    /**
+     * Aggregate settlement across every live invoice covering
+     * this order — direct order invoices plus session/split
+     * invoices linked through their lines (QA round 4 P1-5).
+     *
+     * @return array{invoices: int, balance_minor: int, net_paid_minor: int, refunded_minor: int, uncovered_minor: int, status: string}
+     */
+    public function settlement(): array
+    {
+        $invoices = $this->liveInvoices();
+        $invoiceIds = $invoices->pluck('id');
         $balance = (int) $invoices->sum('balance_minor_cache');
         $netPaid = (int) $invoices->sum('paid_minor_cache');
         $refunded = (int) DB::table('refunds')->whereIn('invoice_id', $invoiceIds)->where('status', 'paid')->sum('amount_minor');
