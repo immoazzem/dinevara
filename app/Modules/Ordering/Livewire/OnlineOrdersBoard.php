@@ -46,36 +46,20 @@ class OnlineOrdersBoard extends Component
         }
         $order = Order::query()->where('branch_id', $branch->id)->where('channel', 'online')->findOrFail($orderId);
 
-        // Balance-based selection across EVERY live invoice
-        // (QA round 5 P1-1): status='issued' missed a
-        // partially_refunded bill with money still outstanding,
-        // and first-invoice selection missed unpaid siblings.
-        // Lock invoices (ID order) then the order — the same
-        // hierarchy recordPayment uses — so two collectors
-        // serialize and the second sees the settled balance.
-        $collected = DB::transaction(function () use ($branch, $order) {
-            $invoiceIds = $order->liveInvoices()->pluck('id')->all();
-            $invoices = Invoice::query()->whereIn('id', $invoiceIds)->orderBy('id')->lockForUpdate()->get();
-            Order::query()->lockForUpdate()->findOrFail($order->id);
-
-            $outstanding = $invoices->filter(fn (Invoice $invoice) => $invoice->balance_minor_cache > 0);
-            if ($outstanding->isEmpty()) {
-                return 0;
-            }
-            $allocations = $outstanding->mapWithKeys(fn (Invoice $invoice) => [$invoice->id => $invoice->balance_minor_cache])->all();
-            $total = (int) array_sum($allocations);
-            app(BillingActions::class)->recordPayment(
-                $branch,
-                'cash',
-                $total,
-                $allocations,
-                'online-cash:'.$order->id.':'.Str::uuid(),
-                app(TenantContext::class)->membership(),
-                $total,
-            );
-
-            return $total;
-        });
+        // One cash-first aggregate collection in BillingActions
+        // (QA round 6 P1): the board used to lock invoice/order
+        // here and only then reach recordPayment's cash lock,
+        // inverting the POS cash-first hierarchy and deadlocking
+        // against POS collection / cash refunds on the same
+        // invoice. Balance-based selection across EVERY live
+        // invoice (round 5) now happens inside that action,
+        // revalidated under the cash lock.
+        $collected = app(BillingActions::class)->collectCashForOrder(
+            $branch,
+            $order,
+            app(TenantContext::class)->membership(),
+            'online-cash:'.$order->id.':'.Str::uuid(),
+        );
 
         $this->notice = $collected > 0
             ? 'Cash collected for order #'.$order->id.'.'
