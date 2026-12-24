@@ -1,5 +1,30 @@
 # Changelog
 
+## 2026-12-24 — QA round 6: online collection lock, loyalty net-spend, mixed VAT (PR #43)
+
+- P1: online cash collection moved into one cash-first
+  aggregate action (`collectCashForOrder`): cash session ->
+  invoice IDs -> order -> branch -> customers, balances
+  reselected/revalidated under lock, idempotent per key.
+  Board wrapper invoice/order-first locking removed. PG races
+  board-vs-POS collection and board-vs-cash-refund pass 3x:
+  no deadlock, no double collection, register expected exact.
+- P2: loyalty earn reconciles to net-spend target on every
+  later refund at the award rate snapshotted on the earn row
+  (additive migration `2026_12_24_000024`); both refund
+  sequences retain 5 points at net 500, net 99 keeps none.
+  Redemption restoration remains proportional/independent.
+- P2: online tracking sums VAT per snapshotted mode —
+  separate exclusive (+ prefix) and inclusive (included)
+  rows; snapshot totals unchanged.
+- Fixture: mixed-order partially-covered even split — blank
+  split blocks, normal billing exact-copies the voided share,
+  live total reconciles to the paisa.
+- Verification: PG 339/1682, SQLite 316/23 skipped/1599,
+  Pint (285 files), Larastan, Playwright 56. Security:
+  OpenSpout only, wait upstream, no exception. HOLD
+  merge/tag/deploy/Phase 3.
+
 ## 2026-12-24 — QA round 5: online paths, partial lineage, lock inversions (PR #43)
 
 - P1-1: online collect/handover/board/tracking aggregate every

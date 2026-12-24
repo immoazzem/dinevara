@@ -1,5 +1,30 @@
 # Current State
 
+Updated: 2026-12-24 (QA round 6 bounded on PR #43, HOLD
+merge/deploy: P1 online cash collection is now ONE cash-first
+aggregate action (BillingActions::collectCashForOrder: cash
+session -> invoice IDs -> order -> branch -> customers,
+balances reselected/revalidated under lock, idempotent per
+key, bill-changed instruction instead of under-collecting);
+board wrapper no longer locks invoice/order before the cash
+lock. Genuine PG races board-vs-POS collection and
+board-vs-cash-refund 3x each: exactly one collector, no
+deadlock/double collection, register expected exact. P2
+loyalty earn reconciles to net-spend target on every later
+refund (whole 100s of net collected at award rate snapshotted
+on earn row, additive migration 000024; pay400/refund400/
+collect600/refund100 and pay1000/refund500 both retain 5;
+net 99 keeps no point; redemption restore stays proportional
+and independent). P2 mixed VAT tracking: inclusive/exclusive
+VAT summed and rendered as separate rows, snapshot totals
+unchanged. Mixed-order partially-covered even-split fixture:
+blank split blocks, normal billing exact-copies, live total
+reconciles. Local: PG 339 passed/1682 assertions, SQLite 316
+passed/23 skipped/1599, Pint pass (285 files), Larastan
+clean, Playwright 56 Visual CI passed. Security unchanged:
+OpenSpout only, wait upstream, no exception, required-check
+pending MH sudo. No merge/tag/deploy/Phase 3)
+
 Updated: 2026-12-24 (QA round 5 on PR #43, HOLD merge/deploy:
 P1-1 online collection/handover/tracking aggregate every live
 invoice by balance + residual coverage (100/40/40 collectable

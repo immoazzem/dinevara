@@ -44,7 +44,7 @@ authorized by technical acceptance.
   2026-12-23 on main `ec1496a`; professional README merged
   in PR #42 (`78fe2cb`), main CI #321 green
 - [ ] QA corrective (2026-12-23) merged and CI-green —
-  PR #43, HOLD merge/deployment per QA round 5;
+  PR #43, HOLD merge/deployment per QA round 6;
   complimentary zero-price reissuance crash fixed on
   even-split/item-split/single-order paths, payRefund invoice
   locking with genuine PG race test; round 2: sibling-order
@@ -75,7 +75,12 @@ authorized by technical acceptance.
   collection/handover/tracking, partial-supersession block,
   kitchen + payment/branch lock hierarchy with PG races,
   net-spend loyalty, cache refresh on issuance/void, footer
-  null + complimentary retention (PG 332/1638 local). No
+  null + complimentary retention. Round 6: online collection
+  single cash-first aggregate action (board-vs-POS and
+  board-vs-refund PG races 3x, no deadlock/double collect),
+  loyalty net-spend reconciliation at snapshotted award rate,
+  mixed VAT-mode tracking rows, mixed-order partially-covered
+  even-split fixture (PG 339/1682 local). No
   Phase 3, deployment, tag or merge until independent review
   of the new head
 
