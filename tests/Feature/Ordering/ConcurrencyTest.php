@@ -20,6 +20,7 @@ use App\Modules\Menu\Models\Category;
 use App\Modules\Menu\Models\Product;
 use App\Modules\Ordering\Actions\OrderActions;
 use App\Modules\Ordering\Actions\PlaceOrder;
+use App\Modules\Ordering\Livewire\OnlineOrdersBoard;
 use App\Modules\Ordering\Models\Order;
 use App\Modules\Ordering\Models\OrderItem;
 use App\Modules\Ordering\Models\ServiceRequest;
@@ -951,4 +952,116 @@ test('payment racing residual issuance does not deadlock on branch lock', functi
     expect($results)->toBe(['invoiced', 'paid'])
         ->and($shares[0]->fresh()->balance_minor_cache)->toBe(0)
         ->and($session->fresh()->hasCompleteFinancialCoverage())->toBeTrue();
+});
+
+/**
+ * QA round 6 P1 race: online-board cash collection vs POS cash
+ * collection of the SAME invoice. Both now take the cash
+ * session first, so they serialize: exactly one collects, the
+ * other revalidates a settled balance — no deadlock, no double
+ * collection, register expected cash exact.
+ */
+test('online board collection racing pos cash collection does not deadlock or double collect', function () {
+    [$tenant, $table, $kacchi] = concurrencyWorld();
+    $branch = $table->branch;
+    $manager = concurrencyManager($tenant, $branch);
+    $register = CashRegister::create(['tenant_id' => $tenant->id, 'branch_id' => $branch->id, 'name' => 'Counter']);
+    $cashSession = app(CashActions::class)->openRegister($register, 100000, $manager);
+    $order = app(PlaceOrder::class)->execute($branch, [['product_id' => $kacchi->id, 'qty' => 1]], 'board-pos-race-'.uniqid(), null, null, 'online', 'takeaway', 'Guest', '+8801712345678', true);
+    $invoice = app(BillingActions::class)->issueForOrder($order);
+
+    DB::statement('CREATE OR REPLACE FUNCTION dinevara_board_pos_sleep() RETURNS trigger AS $$ BEGIN PERFORM pg_sleep(0.3); RETURN NEW; END; $$ LANGUAGE plpgsql');
+    DB::statement('DROP TRIGGER IF EXISTS dinevara_board_pos_sleep ON payments');
+    DB::statement('CREATE TRIGGER dinevara_board_pos_sleep BEFORE INSERT ON payments FOR EACH ROW EXECUTE FUNCTION dinevara_board_pos_sleep()');
+
+    try {
+        $results = runConcurrently(2, function (int $i) use ($tenant, $branch, $order, $invoice, $manager) {
+            app(TenantContext::class)->set($tenant->fresh());
+            app(TenantContext::class)->setMembership($manager->fresh());
+            app(TenantContext::class)->setBranch($branch->fresh());
+            if ($i === 0) {
+                $board = new OnlineOrdersBoard;
+                $board->collectCash($order->id);
+
+                return str_contains($board->notice, 'Cash collected') ? 'collected' : 'nothing';
+            }
+            try {
+                $inv = Invoice::query()->findOrFail($invoice->id);
+                app(BillingActions::class)->recordPayment($branch, 'cash', $inv->total_minor, [$inv->id => $inv->total_minor], 'board-pos-race-pay-'.uniqid(), null, $inv->total_minor);
+
+                return 'collected';
+            } catch (ValidationException) {
+                // Balance revalidated under lock after the board
+                // won: allocation exceeds the settled balance.
+                return 'nothing';
+            }
+        });
+    } finally {
+        DB::statement('DROP TRIGGER IF EXISTS dinevara_board_pos_sleep ON payments');
+        DB::statement('DROP FUNCTION IF EXISTS dinevara_board_pos_sleep()');
+    }
+
+    sort($results);
+    expect($results)->toBe(['collected', 'nothing'])
+        ->and($invoice->fresh()->balance_minor_cache)->toBe(0);
+    $captured = (int) DB::table('payments')->where('cash_register_session_id', $cashSession->id)->where('status', 'captured')->sum('amount_minor');
+    expect($captured)->toBe($invoice->total_minor)
+        ->and($cashSession->fresh()->expectedCashMinor())->toBe(100000 + $invoice->total_minor);
+});
+
+/**
+ * QA round 6 P1 race: online-board collection vs cash refund
+ * on the same partially-paid invoice — cash-first on both
+ * paths serializes them; outstanding and register totals stay
+ * exact whichever lands first.
+ */
+test('online board collection racing cash refund does not deadlock', function () {
+    [$tenant, $table, $kacchi] = concurrencyWorld();
+    $branch = $table->branch;
+    $manager = concurrencyManager($tenant, $branch);
+    $register = CashRegister::create(['tenant_id' => $tenant->id, 'branch_id' => $branch->id, 'name' => 'Counter']);
+    $cashSession = app(CashActions::class)->openRegister($register, 100000, $manager);
+    $order = app(PlaceOrder::class)->execute($branch, [['product_id' => $kacchi->id, 'qty' => 1]], 'board-refund-race-'.uniqid(), null, null, 'online', 'takeaway', 'Guest', '+8801712345678', true);
+    $billing = app(BillingActions::class);
+    $invoice = $billing->issueForOrder($order);
+    $half = intdiv($invoice->total_minor, 2);
+    $payment = $billing->recordPayment($branch, 'cash', $half, [$invoice->id => $half], 'board-refund-race-pay-'.uniqid(), null, $half);
+    $refund = $billing->requestRefund($payment, $invoice, $half, 'guest_complaint', (string) Str::uuid());
+    $billing->approveRefund($refund, $manager);
+    $outstanding = $invoice->total_minor - $half;
+
+    DB::statement('CREATE OR REPLACE FUNCTION dinevara_board_refund_sleep() RETURNS trigger AS $$ BEGIN PERFORM pg_sleep(0.3); RETURN NEW; END; $$ LANGUAGE plpgsql');
+    DB::statement('DROP TRIGGER IF EXISTS dinevara_board_refund_sleep ON payments');
+    DB::statement('CREATE TRIGGER dinevara_board_refund_sleep BEFORE INSERT ON payments FOR EACH ROW EXECUTE FUNCTION dinevara_board_refund_sleep()');
+    DB::statement('DROP TRIGGER IF EXISTS dinevara_board_refund_sleep_r ON refunds');
+    DB::statement("CREATE TRIGGER dinevara_board_refund_sleep_r BEFORE UPDATE OF status ON refunds FOR EACH ROW WHEN (NEW.status = 'paid') EXECUTE FUNCTION dinevara_board_refund_sleep()");
+
+    try {
+        $results = runConcurrently(2, function (int $i) use ($tenant, $branch, $order, $refund, $manager) {
+            app(TenantContext::class)->set($tenant->fresh());
+            app(TenantContext::class)->setMembership($manager->fresh());
+            app(TenantContext::class)->setBranch($branch->fresh());
+            if ($i === 0) {
+                $board = new OnlineOrdersBoard;
+                $board->collectCash($order->id);
+
+                return str_contains($board->notice, 'Cash collected') ? 'collected' : 'nothing';
+            }
+            app(BillingActions::class)->payRefund(Refund::query()->findOrFail($refund->id));
+
+            return 'refunded';
+        });
+    } finally {
+        DB::statement('DROP TRIGGER IF EXISTS dinevara_board_refund_sleep ON payments');
+        DB::statement('DROP TRIGGER IF EXISTS dinevara_board_refund_sleep_r ON refunds');
+        DB::statement('DROP FUNCTION IF EXISTS dinevara_board_refund_sleep()');
+    }
+
+    sort($results);
+    expect($results)->toBe(['collected', 'refunded'])
+        ->and($invoice->fresh()->balance_minor_cache)->toBe(0)
+        ->and($invoice->fresh()->paid_minor_cache)->toBe($outstanding);
+    // Register: opening + half collected − half refunded +
+    // outstanding collected = opening + outstanding.
+    expect($cashSession->fresh()->expectedCashMinor())->toBe(100000 + $outstanding);
 });
