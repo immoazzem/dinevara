@@ -23,14 +23,17 @@ use Illuminate\Validation\ValidationException;
  * - Earn is once per invoice, enforced by a partial unique index.
  * - Points attach to the invoice's explicit loyalty customer
  *   (shared tables never attribute points arbitrarily).
- * - Paid refunds reverse earn and restore redeemed points
- *   proportionally to the refunded share; a full refund reverses
+ * - Paid refunds reconcile earn to a net-spend target and
+ *   restore redeemed points proportionally to the refunded
+ *   share (independent mechanisms); a full refund reverses
  *   everything. Earn reversal may take a balance negative when
  *   points were already spent — the customer re-earns before
  *   redeeming again.
  * - Earn base is net collected money (allocations minus paid
  *   refunds) once the invoice is settled, floored to whole
- *   ৳100s — sequence-independent net-spend policy (QA round 5).
+ *   ৳100s — sequence-independent net-spend policy (QA round 5,
+ *   reconciled on every later refund in round 6 at the award
+ *   rate snapshotted on the earn row; net ৳99 keeps no point).
  * - Lock order everywhere: invoice rows in ID order, then
  *   customer rows in ID order, then journal/cache mutations —
  *   so loyalty_points_cache always equals the ledger SUM even
@@ -178,6 +181,11 @@ class LoyaltyService
                     'order_id' => $lockedInvoice->order_id,
                     'invoice_id' => $lockedInvoice->id,
                     'points_delta' => $points,
+                    // Snapshot the award rate so later refund
+                    // reconciliation recomputes the net-spend
+                    // target under the rate actually granted,
+                    // even if settings change in between.
+                    'award_rate_snapshot' => $this->pointsPer100(),
                     'reason' => 'earn',
                 ]);
                 $lockedCustomer->forceFill(['loyalty_points_cache' => $this->balance($lockedCustomer)])->save();
@@ -190,10 +198,12 @@ class LoyaltyService
 
     /**
      * Reverse loyalty effects of paid refunds on an invoice:
-     * earned points are clawed back and redeemed points restored,
-     * each proportional to the cumulative refunded share of the
-     * invoice total. Idempotent across partial refunds because
-     * targets are recomputed from cumulative totals.
+     * earned points are reconciled down to the net-spend target
+     * (whole ৳100s of net collected money at the snapshotted
+     * award rate) and redeemed points are restored proportional
+     * to the cumulative refunded share. Idempotent across
+     * partial refunds because targets are recomputed from
+     * cumulative totals.
      */
     public function reverseForRefund(Invoice $invoice, Refund $refund): void
     {
@@ -228,12 +238,24 @@ class LoyaltyService
                 return;
             }
 
-            $earned = (int) LoyaltyTransaction::query()
-                ->where('invoice_id', $lockedInvoice->id)->where('reason', 'earn')->sum('points_delta');
+            $earnRow = LoyaltyTransaction::query()
+                ->where('invoice_id', $lockedInvoice->id)->where('reason', 'earn')->first();
+            $earned = $earnRow === null ? 0 : (int) $earnRow->points_delta;
             $redeemed = -(int) LoyaltyTransaction::query()
                 ->where('invoice_id', $lockedInvoice->id)->where('reason', 'redeem')->sum('points_delta');
 
-            $targetEarnReversal = intdiv($earned * $refundedTotal, $lockedInvoice->total_minor);
+            // Net-spend target (QA round 6 P2): points retained
+            // must equal whole ৳100s of money the house actually
+            // keeps (paid cache = allocations − paid refunds),
+            // at the award rate snapshotted on the earn row.
+            // The old cumulative-refunds/invoice-total share
+            // double-counted refunds that happened before the
+            // earn: pay 400, refund 400, collect 600 (earn 6),
+            // refund 100 left 3 instead of 5 for net 500.
+            // Threshold policy: net ৳99 keeps no point.
+            $rate = $earnRow === null || $earnRow->award_rate_snapshot === null ? $this->pointsPer100() : (int) $earnRow->award_rate_snapshot;
+            $targetRetained = min($earned, intdiv($lockedInvoice->paid_minor_cache, 10000) * $rate);
+            $targetEarnReversal = max(0, $earned - $targetRetained);
             $alreadyReversed = -(int) LoyaltyTransaction::query()
                 ->where('invoice_id', $lockedInvoice->id)->where('reason', 'earn_reversal')->sum('points_delta');
 
