@@ -50,7 +50,13 @@
         @if ($invoice)
             @php
                 $otherDiscount = max(0, $agg('discount_minor') - $agg('loyalty_discount_minor'));
-                $vatInclusive = $invoice->vat_mode_snapshot === 'inclusive';
+                // Mixed VAT modes (QA round 6 P2): policy-A
+                // historical + new invoices can carry different
+                // snapshotted modes after a settings change, so
+                // VAT is summed per mode — never labelled by the
+                // first invoice alone.
+                $vatExclusive = (int) $liveInvoices->where('vat_mode_snapshot', '!=', 'inclusive')->sum('vat_minor');
+                $vatInclusive = (int) $liveInvoices->where('vat_mode_snapshot', 'inclusive')->sum('vat_minor');
             @endphp
             <div class="mt-3 space-y-1 border-t border-[var(--line)] pt-3 text-sm" data-testid="tracking-breakdown">
                 <div class="flex justify-between gap-3" data-kind="subtotal" data-amount="{{ $agg('subtotal_minor') }}"><span>{{ $bn ? 'সাবটোটাল' : 'Subtotal' }}</span><span class="tabular-nums">{{ $money($agg('subtotal_minor')) }}</span></div>
@@ -63,8 +69,11 @@
                 @if ($agg('service_charge_minor') > 0)
                     <div class="flex justify-between gap-3" data-kind="service" data-amount="{{ $agg('service_charge_minor') }}"><span>{{ $bn ? 'সার্ভিস চার্জ' : 'Service charge' }}</span><span class="tabular-nums">{{ $money($agg('service_charge_minor')) }}</span></div>
                 @endif
-                @if ($agg('vat_minor') > 0)
-                    <div class="flex justify-between gap-3" data-kind="vat" data-amount="{{ $agg('vat_minor') }}" data-inclusive="{{ $vatInclusive ? 1 : 0 }}"><span>{{ $bn ? 'ভ্যাট' : 'VAT' }}{{ $vatInclusive ? ($bn ? ' (অন্তর্ভুক্ত)' : ' (included)') : '' }}</span><span class="tabular-nums">{{ $vatInclusive ? '' : '+' }}{{ $money($agg('vat_minor')) }}</span></div>
+                @if ($vatExclusive > 0)
+                    <div class="flex justify-between gap-3" data-kind="vat-exclusive" data-amount="{{ $vatExclusive }}"><span>{{ $bn ? 'ভ্যাট' : 'VAT' }}</span><span class="tabular-nums">+{{ $money($vatExclusive) }}</span></div>
+                @endif
+                @if ($vatInclusive > 0)
+                    <div class="flex justify-between gap-3" data-kind="vat-inclusive" data-amount="{{ $vatInclusive }}"><span>{{ $bn ? 'ভ্যাট (অন্তর্ভুক্ত)' : 'VAT (included)' }}</span><span class="tabular-nums">{{ $money($vatInclusive) }}</span></div>
                 @endif
                 @if ($agg('delivery_fee_minor') > 0)
                     <div class="flex justify-between gap-3" data-kind="delivery" data-amount="{{ $agg('delivery_fee_minor') }}"><span>{{ $bn ? 'ডেলিভারি চার্জ' : 'Delivery fee' }}</span><span class="tabular-nums">{{ $money($agg('delivery_fee_minor')) }}</span></div>
