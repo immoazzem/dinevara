@@ -172,6 +172,7 @@
                 <h3 class="pos-h3">Billing</h3>
                 <label class="pos-label">Discount %</label>
                 <input wire:model="discountPercent" inputmode="decimal" placeholder="0" class="pos-input">
+                <div style="font-size:12px; color:#6e6e73; margin-top:4px;">Blank keeps any historical discount. An entered % (including 0) reprices deliberately — on mixed bills it applies to new items only.</div>
                 <label class="pos-label" style="margin-top:10px;">Customer mobile (for loyalty)</label>
                 <input wire:model="customerPhone" inputmode="tel" placeholder="01XXXXXXXXX" class="pos-input">
                 <label class="pos-label" style="margin-top:10px;">Loyalty points to redeem (100 = ৳50)</label>
