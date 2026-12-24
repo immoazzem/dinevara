@@ -276,7 +276,12 @@ test('sibling complimentary line is not copied into a single-order reissue', fun
     expect($sessionInvoice->lines->pluck('order_item_id'))->toContain($freeItemId);
     $billing->voidInvoice($sessionInvoice, 'Rebill per order', hardeningManager($tenant, $branch));
 
-    $invoice = $billing->issueForOrder($orderA->fresh());
+    // QA round 4: unmatched historical discount is never
+    // discarded silently — blank billing stops, explicit zero
+    // is the deliberate repricing.
+    expect(fn () => $billing->issueForOrder($orderA->fresh()))
+        ->toThrow(ValidationException::class, 'discount');
+    $invoice = $billing->issueForOrder($orderA->fresh(), discountBp: 0);
     // The voided session invoice is not an exact partition of
     // order A's residual, so ordinary residual billing applies:
     // biryani only, no discount, service 5%, VAT 5% exclusive.
@@ -315,7 +320,9 @@ test('voided complimentary item is not resurrected by reissuance', function () {
     // void: its snapshot line must not come back on the reissue.
     $freeItem->forceFill(['voided_at' => now()])->save();
 
-    $reissued = $billing->issueForOrder($order->fresh());
+    expect(fn () => $billing->issueForOrder($order->fresh()))
+        ->toThrow(ValidationException::class, 'discount');
+    $reissued = $billing->issueForOrder($order->fresh(), discountBp: 0);
     expect($reissued->lines->pluck('order_item_id')->all())->toBe([$order->items->firstWhere('product_id', $biryani->id)->id])
         ->and($reissued->subtotal_minor)->toBe(28000)
         ->and($reissued->discount_minor)->toBe(0)
@@ -347,7 +354,9 @@ test('complimentary line from a cancelled sibling order is not copied on session
     // line is out of scope and must not be copied.
     $orderB->forceFill(['order_status' => 'cancelled'])->save();
 
-    $invoice = $billing->issueForSession($session->fresh());
+    expect(fn () => $billing->issueForSession($session->fresh()))
+        ->toThrow(ValidationException::class, 'discount');
+    $invoice = $billing->issueForSession($session->fresh(), discountBp: 0);
     expect($invoice->lines->pluck('order_item_id'))->not->toContain($freeItemId)
         ->and($invoice->subtotal_minor)->toBe(28000)
         ->and($invoice->discount_minor)->toBe(0)
