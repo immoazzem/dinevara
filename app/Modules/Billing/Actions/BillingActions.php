@@ -78,8 +78,11 @@ class BillingActions
             if ($historical !== null) {
                 return $historical;
             }
+            $this->guardUnmatchedHistoricalDiscount($items, $session, null, $discountBp, $discountMinor, $loyaltyPoints);
+            $invoice = $this->issueInvoice($branch, $items, $discountBp, $discountMinor, $session, null, $customerLabel, 0, $loyaltyPoints, $loyaltyCustomer);
+            $this->supersedeVoidedHistory($items, $session, null, $invoice);
 
-            return [$this->issueInvoice($branch, $items, $discountBp, $discountMinor, $session, null, $customerLabel, 0, $loyaltyPoints, $loyaltyCustomer)];
+            return [$invoice];
         });
     }
 
@@ -170,8 +173,11 @@ class BillingActions
             if ($historical !== null) {
                 return $historical;
             }
+            $this->guardUnmatchedHistoricalDiscount($items, $session, $lockedOrder, $discountBp, $discountMinor, $loyaltyPoints);
+            $invoice = $this->issueInvoice($branch, $items, $discountBp, $discountMinor, $session, $lockedOrder, $customerLabel, (int) $lockedOrder->delivery_fee_minor, $loyaltyPoints, $lockedOrder->customer()->first());
+            $this->supersedeVoidedHistory($items, $session, $lockedOrder, $invoice);
 
-            return [$this->issueInvoice($branch, $items, $discountBp, $discountMinor, $session, $lockedOrder, $customerLabel, (int) $lockedOrder->delivery_fee_minor, $loyaltyPoints, $lockedOrder->customer()->first())];
+            return [$invoice];
         });
     }
 
@@ -194,8 +200,10 @@ class BillingActions
                 throw ValidationException::withMessages(['session' => 'No billable items on this session.']);
             }
 
+            $this->guardSplitHistorical($items, $session, $discountBp, $discountMinor);
             $branch = $session->branch()->firstOrFail();
             $totals = $this->computeTotals($items, $discountBp, $discountMinor);
+            $totals['loyalty_customer_id'] = $this->resolveSessionLoyaltyCustomer($session, 0, null)?->id;
 
             // Balanced line allocation: part subtotal targets come
             // from allocating the whole subtotal once (spread at most
@@ -224,9 +232,14 @@ class BillingActions
 
             $invoices = [];
             foreach ($partTotals as $p => $partTotal) {
+                $partTotal['loyalty_customer_id'] = $totals['loyalty_customer_id'] ?? null;
                 $invoice = $this->createInvoiceRow($branch, $partTotal, $partTotal['total'], $session, null, 'Split '.($p + 1).' of '.$parts);
                 $this->writeSplitLines($invoice, $items, $lineShares, $p, $partTotal);
                 $invoices[] = $invoice;
+            }
+
+            if ($discountBp !== null || $discountMinor !== null) {
+                $this->supersedeVoidedHistory($items, $session, null, $invoices[0]);
             }
 
             return $invoices;
@@ -258,7 +271,9 @@ class BillingActions
                 throw ValidationException::withMessages(['groups' => 'Split groups must cover every billable item exactly once.']);
             }
 
+            $this->guardSplitHistorical($items->values(), $session, $discountBp, $discountMinor);
             $branch = $session->branch()->firstOrFail();
+            $loyaltyCustomerId = $this->resolveSessionLoyaltyCustomer($session, 0, null)?->id;
 
             // The discount (fixed or percentage) is computed once on
             // the whole bill, then allocated across groups; service
@@ -271,7 +286,12 @@ class BillingActions
 
             $invoices = [];
             foreach ($groupItems as $g => $gItems) {
+                $groupTotals[$g]['loyalty_customer_id'] = $loyaltyCustomerId;
                 $invoices[] = $this->issueInvoiceWithTotals($branch, $gItems, $groupTotals[$g], $session, null, null);
+            }
+
+            if ($discountBp !== null || $discountMinor !== null) {
+                $this->supersedeVoidedHistory($items->values(), $session, null, $invoices[0]);
             }
 
             return $invoices;
@@ -366,6 +386,20 @@ class BillingActions
                         throw ValidationException::withMessages(['allocations' => "Allocation exceeds balance of invoice #{$invoice->invoice_no}."]);
                     }
                     $invoices[$invoice->id] = $invoice;
+                }
+
+                // Lock parent order rows in ID order before any
+                // refresh writes them implicitly (QA round 4
+                // locking): disjoint multi-invoice payments
+                // spanning the same orders then serialize on the
+                // same deterministic hierarchy instead of
+                // deadlocking on implicit parent writes.
+                $orderIds = collect($invoices)
+                    ->flatMap(fn (Invoice $invoice) => collect([$invoice->order_id])
+                        ->merge($invoice->lines()->join('order_items', 'order_items.id', '=', 'invoice_lines.order_item_id')->pluck('order_items.order_id')))
+                    ->filter()->unique()->sort()->values();
+                foreach ($orderIds as $orderId) {
+                    Order::query()->lockForUpdate()->find($orderId);
                 }
 
                 foreach ($allocations as $invoiceId => $allocAmount) {
@@ -498,6 +532,18 @@ class BillingActions
     public function payRefund(Refund $refund): Refund
     {
         return DB::transaction(function () use ($refund) {
+            // Cash-register hierarchy (QA round 4): a cash refund
+            // locks the open cash session BEFORE refund/invoice
+            // rows — the same first lock cash payments take and
+            // closeRegister holds while computing expected cash —
+            // so a refund can never land in a session whose
+            // close-out total was already computed.
+            $preRefund = Refund::query()->findOrFail($refund->id);
+            $prePayment = $preRefund->payment()->firstOrFail();
+            $cashSessionId = null;
+            if ($prePayment->method === 'cash') {
+                $cashSessionId = $this->openCashSessionFor($prePayment->branch()->firstOrFail())->id;
+            }
             $locked = Refund::query()->lockForUpdate()->findOrFail($refund->id);
             if ($locked->status !== 'approved') {
                 throw ValidationException::withMessages(['refund' => 'Only an approved refund can be paid.']);
@@ -516,12 +562,12 @@ class BillingActions
             // never refunds).
             $invoice = Invoice::query()->lockForUpdate()->findOrFail($locked->invoice_id);
 
-            $payment = $locked->payment()->firstOrFail();
-            $cashSessionId = null;
-            if ($payment->method === 'cash') {
-                $cashSessionId = $this->openCashSessionFor($payment->branch()->firstOrFail())->id;
+            $orderIds = collect([$invoice->order_id])
+                ->merge($invoice->lines()->join('order_items', 'order_items.id', '=', 'invoice_lines.order_item_id')->pluck('order_items.order_id'))
+                ->filter()->unique()->sort()->values();
+            foreach ($orderIds as $orderId) {
+                Order::query()->lockForUpdate()->find($orderId);
             }
-
             $locked->forceFill(['status' => 'paid', 'paid_at' => now(), 'cash_register_session_id' => $cashSessionId])->save();
             $invoice->refreshPaymentCache();
             // Refunds reverse loyalty: claw back earned points and
@@ -797,17 +843,17 @@ class BillingActions
                 $residual[(int) $item->id] = (int) $item->line_total_minor;
             }
         }
-        if ($residual === []) {
-            return null;
-        }
+        // Complimentary-only residual can still match a voided
+        // complimentary-only invoice below (QA round 4).
 
         $voided = Invoice::query()
             ->where('status', 'voided')
+            ->whereNull('superseded_by_invoice_id')
             ->where('loyalty_points_redeemed', 0)
             ->where('loyalty_discount_minor', 0)
             ->when($session !== null, fn ($q) => $q->where('table_session_id', $session->id))
             ->when($session === null && $order !== null, fn ($q) => $q->where('order_id', $order->id))
-            ->whereHas('lines', fn ($q) => $q->whereIn('order_item_id', array_keys($residual)))
+            ->whereHas('lines', fn ($q) => $q->whereIn('order_item_id', $items->pluck('id')->all()))
             ->orderBy('id')
             ->lockForUpdate()
             ->get();
@@ -860,6 +906,31 @@ class BillingActions
             }
             $matched[] = $invoice;
         }
+        // Complimentary-only voided invoices (every line zero)
+        // whose lines are all in scope and still billable at
+        // zero are copied too, so the historical zero-price
+        // receipt line is never omitted beside a positive
+        // invoice (QA round 4). Positive matching above only
+        // sees residual IDs, which zero lines never enter.
+        $zeroBillableIds = $items
+            ->filter(fn (OrderItem $item) => (int) $item->line_total_minor === 0)
+            ->pluck('id')->map(fn ($id) => (int) $id)->flip();
+        if ($zeroBillableIds->isNotEmpty()) {
+            $alreadyMatched = collect($matched)->pluck('id')->flip();
+            foreach ($voided as $invoice) {
+                if (isset($alreadyMatched[$invoice->id])) {
+                    continue;
+                }
+                $lines = $invoice->lines()->get();
+                if ($lines->isEmpty() || $lines->contains(fn ($l) => (int) $l->line_total_minor > 0)) {
+                    continue;
+                }
+                $fits = $lines->every(fn ($l) => isset($scopeItemIds[(int) $l->order_item_id]) && isset($zeroBillableIds[(int) $l->order_item_id]));
+                if ($fits) {
+                    $matched[] = $invoice;
+                }
+            }
+        }
         if ($matched === []) {
             return null;
         }
@@ -878,6 +949,7 @@ class BillingActions
         if ($remainingChargeableIds !== []) {
             $touchesVoidedHistory = Invoice::query()
                 ->where('status', 'voided')
+                ->whereNull('superseded_by_invoice_id')
                 ->when($session !== null, fn ($q) => $q->where('table_session_id', $session->id))
                 ->when($session === null && $order !== null, fn ($q) => $q->where('order_id', $order->id))
                 ->whereHas('lines', fn ($q) => $q->whereIn('order_item_id', $remainingChargeableIds))
@@ -895,7 +967,7 @@ class BillingActions
             ->pluck('id')->map(fn ($id) => (int) $id)->all();
         $historicalZeroIds = $zeroItemIds === [] ? [] : InvoiceLine::query()
             ->whereIn('order_item_id', $zeroItemIds)
-            ->whereHas('invoice', fn ($q) => $q->where('status', 'voided')
+            ->whereHas('invoice', fn ($q) => $q->where('status', 'voided')->whereNull('superseded_by_invoice_id')
                 ->when($session !== null, fn ($q2) => $q2->where('table_session_id', $session->id))
                 ->when($session === null && $order !== null, fn ($q2) => $q2->where('order_id', $order->id)))
             ->pluck('order_item_id')->map(fn ($id) => (int) $id)->flip()->all();
@@ -949,7 +1021,20 @@ class BillingActions
                 'total' => (int) $voidedInvoice->total_minor,
                 'loyalty_points' => 0,
                 'loyalty_discount' => 0,
-                'loyalty_customer_id' => null,
+                // Attribution is part of the snapshot (QA round 4
+                // P1-4): the reissue earns/reverses for the same
+                // customer as the voided original.
+                'loyalty_customer_id' => $voidedInvoice->loyalty_customer_id,
+                // Tax/service metadata is historical too: a
+                // settings change between void and reissue must
+                // not rewrite the receipt's stated rates.
+                'vat_rate_snapshot' => $voidedInvoice->vat_rate_snapshot,
+                'vat_mode_snapshot' => $voidedInvoice->vat_mode_snapshot,
+                'service_charge_rate_snapshot' => $voidedInvoice->service_charge_rate_snapshot,
+                'tenant_name_snapshot' => $voidedInvoice->tenant_name_snapshot,
+                'branch_name_snapshot' => $voidedInvoice->branch_name_snapshot,
+                'currency_snapshot' => $voidedInvoice->currency_snapshot,
+                'receipt_footer_snapshot' => $voidedInvoice->receipt_footer_snapshot,
             ];
             $invoice = $this->createInvoiceRow(
                 $branch, $totals, $totals['total'], $session, $order,
@@ -968,6 +1053,7 @@ class BillingActions
                     'vat_minor' => $line->vat_minor,
                 ]);
             }
+            $voidedInvoice->forceFill(['superseded_by_invoice_id' => $invoice->id])->save();
             $this->outbox->record('invoice.reissued', 'invoice', (string) $invoice->id, [
                 'voided_invoice_id' => $voidedInvoice->id,
             ]);
@@ -1151,14 +1237,14 @@ class BillingActions
             'paid_minor_cache' => 0,
             'balance_minor_cache' => $totalMinor,
             'issued_at' => now(),
-            'tenant_name_snapshot' => $tenant->name,
-            'branch_name_snapshot' => $branch->name,
-            'currency_snapshot' => 'BDT',
-            'vat_rate_snapshot' => $this->settings->vatRateBp(),
-            'vat_mode_snapshot' => $this->settings->vatMode(),
-            'service_charge_rate_snapshot' => $this->settings->serviceChargeBp(),
+            'tenant_name_snapshot' => $totals['tenant_name_snapshot'] ?? $tenant->name,
+            'branch_name_snapshot' => $totals['branch_name_snapshot'] ?? $branch->name,
+            'currency_snapshot' => $totals['currency_snapshot'] ?? 'BDT',
+            'vat_rate_snapshot' => $totals['vat_rate_snapshot'] ?? $this->settings->vatRateBp(),
+            'vat_mode_snapshot' => $totals['vat_mode_snapshot'] ?? $this->settings->vatMode(),
+            'service_charge_rate_snapshot' => $totals['service_charge_rate_snapshot'] ?? $this->settings->serviceChargeBp(),
             'customer_label_snapshot' => $customerLabel,
-            'receipt_footer_snapshot' => $this->settings->receiptFooter(),
+            'receipt_footer_snapshot' => $totals['receipt_footer_snapshot'] ?? $this->settings->receiptFooter(),
         ]);
     }
 
@@ -1186,12 +1272,88 @@ class BillingActions
         }
     }
 
+    /**
+     * Splits must not bypass policy A (QA round 4 P1-3): when
+     * part of the residual is an unresolved historical (voided,
+     * non-superseded) partition, splitting would reprice it and
+     * could revert the approved ৳557.86 example to ৳573.30.
+     * Block with a clear cashier instruction instead.
+     */
+    private function guardSplitHistorical($items, TableSession $session, ?int $discountBp = null, ?int $discountMinor = null): void
+    {
+        if ($discountBp === null && $discountMinor === null && $this->matchVoidedPartition($items, $session, null) !== null) {
+            throw ValidationException::withMessages(['split' => 'This bill contains a historical reissue share that must keep its original discount. Issue the normal bill first (historical share + new items), then collect each invoice; splitting is not available for historical residuals.']);
+        }
+        $this->guardUnmatchedHistoricalDiscount($items, $session, null, $discountBp, $discountMinor, 0, splitting: true);
+    }
+
+    /**
+     * Unmatched historical fallback must not silently discard a
+     * prior discount (QA round 4): when voided, non-superseded
+     * history with a discount touches the residual but cannot be
+     * copied exactly, blank billing stops and the cashier must
+     * deliberately reprice with an explicit discount input
+     * (explicit 0 included).
+     */
+    private function guardUnmatchedHistoricalDiscount($items, ?TableSession $session, ?Order $order, ?int $discountBp, ?int $discountMinor, int $loyaltyPoints, bool $splitting = false): void
+    {
+        if ($discountBp !== null || $discountMinor !== null || $loyaltyPoints > 0) {
+            return;
+        }
+        $itemIds = collect($items)->pluck('id')->all();
+        if ($itemIds === []) {
+            return;
+        }
+        $discountedHistory = Invoice::query()
+            ->where('status', 'voided')
+            ->whereNull('superseded_by_invoice_id')
+            ->where('discount_minor', '>', 0)
+            ->when($session !== null, fn ($q) => $q->where('table_session_id', $session->id))
+            ->when($session === null && $order !== null, fn ($q) => $q->where('order_id', $order->id))
+            ->whereHas('lines', fn ($q) => $q->whereIn('order_item_id', $itemIds))
+            ->exists();
+        if ($discountedHistory) {
+            throw ValidationException::withMessages(['discount' => $splitting
+                ? 'This bill has a historical discount that splitting cannot preserve. Issue the normal bill first, or enter an explicit discount to reprice deliberately.'
+                : 'A previous voided bill for these items had a discount that cannot be reissued exactly. Enter an explicit discount percentage (0 to reprice without discount) to continue.']);
+        }
+    }
+
+    /**
+     * Lineage (QA round 4 P1-3): ordinary issuance that reprices
+     * residual touching voided history supersedes that history,
+     * so a later blank reissue copies the latest applicable
+     * snapshot and never resurrects an obsolete discount.
+     */
+    private function supersedeVoidedHistory($items, ?TableSession $session, ?Order $order, Invoice $replacement): void
+    {
+        $itemIds = collect($items)->pluck('id')->all();
+        if ($itemIds === []) {
+            return;
+        }
+        Invoice::query()
+            ->where('status', 'voided')
+            ->whereNull('superseded_by_invoice_id')
+            ->when($session !== null, fn ($q) => $q->where('table_session_id', $session->id))
+            ->when($session === null && $order !== null, fn ($q) => $q->where('order_id', $order->id))
+            ->whereHas('lines', fn ($q) => $q->whereIn('order_item_id', $itemIds))
+            ->lockForUpdate()
+            ->get()
+            ->each(fn (Invoice $voided) => $voided->forceFill(['superseded_by_invoice_id' => $replacement->id])->save());
+    }
+
     private function openCashSessionFor(Branch $branch)
     {
+        // Lock the open session row (QA round 4): closeRegister
+        // holds this lock while computing expected cash, so a
+        // cash payment/refund either lands before the close-out
+        // total or sees the session closed and is rejected —
+        // never in between.
         $session = CashRegisterSession::query()
             ->where('branch_id', $branch->id)
             ->where('status', 'open')
             ->latest('id')
+            ->lockForUpdate()
             ->first();
 
         if (! $session) {
