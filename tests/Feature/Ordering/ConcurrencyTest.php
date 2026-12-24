@@ -1065,3 +1065,51 @@ test('online board collection racing cash refund does not deadlock', function ()
     // outstanding collected = opening + outstanding.
     expect($cashSession->fresh()->expectedCashMinor())->toBe(100000 + $outstanding);
 });
+
+/**
+ * QA round 7 race: two concurrent collectCashForOrder retries
+ * with the SAME idempotency key. Both pass the pre-transaction
+ * existence check; the loser blocks on the cash-session lock
+ * and must return the winner's collected amount — not 0 from
+ * the settled balance — with exactly one payment and the
+ * register total exact.
+ */
+test('concurrent same-key collect cash retries return original amount exactly once', function () {
+    [$tenant, $table, $kacchi] = concurrencyWorld();
+    $branch = $table->branch;
+    $manager = concurrencyManager($tenant, $branch);
+    $register = CashRegister::create(['tenant_id' => $tenant->id, 'branch_id' => $branch->id, 'name' => 'Counter']);
+    $cashSession = app(CashActions::class)->openRegister($register, 100000, $manager);
+    $order = app(PlaceOrder::class)->execute($branch, [['product_id' => $kacchi->id, 'qty' => 1]], 'collect-retry-race-'.uniqid(), null, null, 'online', 'takeaway', 'Guest', '+8801712345678', true);
+    $invoice = app(BillingActions::class)->issueForOrder($order);
+    $key = 'online-cash:'.$order->id.':'.Str::uuid();
+
+    DB::statement('CREATE OR REPLACE FUNCTION dinevara_collect_retry_sleep() RETURNS trigger AS $$ BEGIN PERFORM pg_sleep(0.3); RETURN NEW; END; $$ LANGUAGE plpgsql');
+    DB::statement('DROP TRIGGER IF EXISTS dinevara_collect_retry_sleep ON payments');
+    DB::statement('CREATE TRIGGER dinevara_collect_retry_sleep BEFORE INSERT ON payments FOR EACH ROW EXECUTE FUNCTION dinevara_collect_retry_sleep()');
+
+    try {
+        $results = runConcurrently(2, function () use ($tenant, $branch, $order, $manager, $key) {
+            app(TenantContext::class)->set($tenant->fresh());
+            app(TenantContext::class)->setMembership($manager->fresh());
+            app(TenantContext::class)->setBranch($branch->fresh());
+            $collected = app(BillingActions::class)->collectCashForOrder(
+                $branch->fresh(),
+                Order::query()->findOrFail($order->id),
+                $manager->fresh(),
+                $key,
+            );
+
+            return 'collected:'.$collected;
+        });
+    } finally {
+        DB::statement('DROP TRIGGER IF EXISTS dinevara_collect_retry_sleep ON payments');
+        DB::statement('DROP FUNCTION IF EXISTS dinevara_collect_retry_sleep()');
+    }
+
+    sort($results);
+    expect($results)->toBe(['collected:'.$invoice->total_minor, 'collected:'.$invoice->total_minor])
+        ->and(DB::table('payments')->where('idempotency_key', $key)->count())->toBe(1)
+        ->and($invoice->fresh()->balance_minor_cache)->toBe(0)
+        ->and($cashSession->fresh()->expectedCashMinor())->toBe(100000 + $invoice->total_minor);
+});
