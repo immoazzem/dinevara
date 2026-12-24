@@ -188,7 +188,7 @@
                             <div style="font-size:13px; color:#6e6e73;">Split by items — assign each item to Guest 1 or 2:</div>
                             @foreach ($sessionItems as $item)
                                 <div class="pos-row">
-                                    <span style="font-size:14px;">{{ $item->name_snapshot_bn }} × {{ $item->qty }}</span>
+                                    <span style="font-size:14px;">{{ $item->name_snapshot_bn }} × {{ $item->qty }} · {{ $this->money($item->residual_minor ?? $item->line_total_minor) }}@if (($item->covered_minor ?? 0) > 0) <span style="color:#6e6e73;">(residual of {{ $this->money($item->line_total_minor) }})</span>@endif</span>
                                     <span style="display:flex; gap:6px;">
                                         <button wire:click="$set('itemGuests.{{ $item->id }}', 1)" class="pos-btn small {{ ($itemGuests[$item->id] ?? 1) === 1 ? 'active' : '' }}">Guest 1</button>
                                         <button wire:click="$set('itemGuests.{{ $item->id }}', 2)" class="pos-btn small {{ ($itemGuests[$item->id] ?? 1) === 2 ? 'active' : '' }}">Guest 2</button>
