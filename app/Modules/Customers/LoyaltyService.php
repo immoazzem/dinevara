@@ -28,8 +28,9 @@ use Illuminate\Validation\ValidationException;
  *   everything. Earn reversal may take a balance negative when
  *   points were already spent — the customer re-earns before
  *   redeeming again.
- * - Earn base is the invoice total actually paid (post-discount,
- *   including service/VAT/delivery), floored to whole ৳100s.
+ * - Earn base is net collected money (allocations minus paid
+ *   refunds) once the invoice is settled, floored to whole
+ *   ৳100s — sequence-independent net-spend policy (QA round 5).
  * - Lock order everywhere: invoice rows in ID order, then
  *   customer rows in ID order, then journal/cache mutations —
  *   so loyalty_points_cache always equals the ledger SUM even
@@ -137,7 +138,15 @@ class LoyaltyService
             DB::transaction(function () use ($invoice) {
                 $lockedInvoice = Invoice::query()->lockForUpdate()->findOrFail($invoice->id);
                 $customer = $lockedInvoice->loyaltyCustomer();
-                if ($customer === null || $lockedInvoice->balance_minor_cache > 0 || ! in_array($lockedInvoice->status, ['issued', 'paid'], true)) {
+                // Net-spend policy (QA round 5 P2): earn is on
+                // net collected money (allocations minus paid
+                // refunds = paid_minor_cache) once nothing is
+                // collectible, whatever the status label. Pay
+                // 400, refund 400, collect 600 and pay 1000,
+                // refund 400 both net 600 and earn identically;
+                // the old status gate earned only in the second
+                // sequence.
+                if ($customer === null || $lockedInvoice->balance_minor_cache > 0 || $lockedInvoice->status === 'voided') {
                     return;
                 }
                 // Pin attribution at earn time (QA round 4 P1-4)
@@ -146,7 +155,7 @@ class LoyaltyService
                 if ($lockedInvoice->loyalty_customer_id === null) {
                     $lockedInvoice->forceFill(['loyalty_customer_id' => $customer->id])->save();
                 }
-                $points = intdiv($lockedInvoice->total_minor, 10000) * $this->pointsPer100();
+                $points = intdiv($lockedInvoice->paid_minor_cache, 10000) * $this->pointsPer100();
                 if ($points < 1) {
                     return;
                 }
