@@ -15,6 +15,7 @@ use App\Modules\Floor\Models\TableSession;
 use App\Modules\Identity\Models\TenantMembership;
 use App\Modules\Identity\Models\User;
 use App\Modules\Kitchen\Actions\KitchenActions;
+use App\Modules\Kitchen\Models\KitchenTicketItem;
 use App\Modules\Menu\Models\Category;
 use App\Modules\Menu\Models\Product;
 use App\Modules\Ordering\Actions\OrderActions;
@@ -809,4 +810,145 @@ test('cash register close racing cash refund keeps expected cash consistent', fu
     $closed = $cashSession->fresh();
     $paidRefunds = (int) DB::table('refunds')->where('cash_register_session_id', $closed->id)->where('status', 'paid')->sum('amount_minor');
     expect($closed->expected_cash_minor)->toBe(100000 + $invoice->total_minor - $paidRefunds);
+});
+
+/**
+ * QA round 5 P1-3(a) race: KDS start vs item void — session ->
+ * order -> item -> ticket-item hierarchy serializes them; a
+ * voided item never advances, never a deadlock.
+ */
+test('kitchen start racing item void serializes without deadlock', function () {
+    [$tenant, $table, $kacchi] = concurrencyWorld();
+    $branch = $table->branch;
+    $session = app(TableSessionActions::class)->open($table, 2, null, 'staff');
+    $order = app(PlaceOrder::class)->execute($branch, [['product_id' => $kacchi->id, 'qty' => 1]], 'kds-void-race-'.uniqid(), $session);
+    $item = $order->items->first();
+    $ticketItem = $order->kitchenTickets->first()->items->first();
+
+    DB::statement('CREATE OR REPLACE FUNCTION dinevara_kds_void_sleep() RETURNS trigger AS $$ BEGIN PERFORM pg_sleep(0.3); RETURN NEW; END; $$ LANGUAGE plpgsql');
+    DB::statement('DROP TRIGGER IF EXISTS dinevara_kds_void_sleep ON kitchen_ticket_items');
+    DB::statement("CREATE TRIGGER dinevara_kds_void_sleep BEFORE UPDATE OF status ON kitchen_ticket_items FOR EACH ROW WHEN (NEW.status = 'preparing') EXECUTE FUNCTION dinevara_kds_void_sleep()");
+    DB::statement('DROP TRIGGER IF EXISTS dinevara_kds_void_sleep_oi ON order_items');
+    DB::statement('CREATE TRIGGER dinevara_kds_void_sleep_oi BEFORE UPDATE OF voided_at ON order_items FOR EACH ROW WHEN (NEW.voided_at IS NOT NULL) EXECUTE FUNCTION dinevara_kds_void_sleep()');
+
+    try {
+        $results = runConcurrently(2, function (int $i) use ($tenant, $item, $ticketItem) {
+            app(TenantContext::class)->set($tenant->fresh());
+            try {
+                if ($i === 0) {
+                    app(KitchenActions::class)->startItem(KitchenTicketItem::query()->findOrFail($ticketItem->id));
+
+                    return 'started';
+                }
+                app(OrderActions::class)->voidItem(OrderItem::query()->findOrFail($item->id), 'Race void');
+
+                return 'voided';
+            } catch (ValidationException) {
+                return 'rejected';
+            }
+        });
+    } finally {
+        DB::statement('DROP TRIGGER IF EXISTS dinevara_kds_void_sleep ON kitchen_ticket_items');
+        DB::statement('DROP TRIGGER IF EXISTS dinevara_kds_void_sleep_oi ON order_items');
+        DB::statement('DROP FUNCTION IF EXISTS dinevara_kds_void_sleep()');
+    }
+
+    sort($results);
+    expect(in_array($results, [['rejected', 'voided'], ['started', 'voided']], true))->toBeTrue()
+        ->and($item->fresh()->voided_at)->not->toBeNull();
+    if ($results === ['rejected', 'voided']) {
+        expect($ticketItem->fresh()->status)->toBe('queued');
+    }
+});
+
+/**
+ * QA round 5 P1-3(a) race: KDS serve vs session issuance —
+ * both complete, coverage intact, no deadlock.
+ */
+test('kitchen serve racing session issuance completes without deadlock', function () {
+    [$tenant, $table, $kacchi] = concurrencyWorld();
+    $branch = $table->branch;
+    $session = app(TableSessionActions::class)->open($table, 2, null, 'staff');
+    $order = app(PlaceOrder::class)->execute($branch, [['product_id' => $kacchi->id, 'qty' => 1]], 'kds-issue-race-'.uniqid(), $session);
+    $ticketItem = $order->kitchenTickets->first()->items->first();
+    app(KitchenActions::class)->startItem($ticketItem);
+    app(KitchenActions::class)->readyItem($ticketItem->fresh());
+
+    DB::statement('CREATE OR REPLACE FUNCTION dinevara_kds_issue_sleep() RETURNS trigger AS $$ BEGIN PERFORM pg_sleep(0.3); RETURN NEW; END; $$ LANGUAGE plpgsql');
+    DB::statement('DROP TRIGGER IF EXISTS dinevara_kds_issue_sleep ON kitchen_ticket_items');
+    DB::statement("CREATE TRIGGER dinevara_kds_issue_sleep BEFORE UPDATE OF status ON kitchen_ticket_items FOR EACH ROW WHEN (NEW.status = 'served') EXECUTE FUNCTION dinevara_kds_issue_sleep()");
+    DB::statement('DROP TRIGGER IF EXISTS dinevara_kds_issue_sleep_inv ON invoices');
+    DB::statement('CREATE TRIGGER dinevara_kds_issue_sleep_inv BEFORE INSERT ON invoices FOR EACH ROW EXECUTE FUNCTION dinevara_kds_issue_sleep()');
+
+    try {
+        $results = runConcurrently(2, function (int $i) use ($tenant, $ticketItem, $session) {
+            app(TenantContext::class)->set($tenant->fresh());
+            if ($i === 0) {
+                app(KitchenActions::class)->serveItem(KitchenTicketItem::query()->findOrFail($ticketItem->id));
+
+                return 'served';
+            }
+            app(BillingActions::class)->issueForSession(TableSession::query()->findOrFail($session->id));
+
+            return 'invoiced';
+        });
+    } finally {
+        DB::statement('DROP TRIGGER IF EXISTS dinevara_kds_issue_sleep ON kitchen_ticket_items');
+        DB::statement('DROP TRIGGER IF EXISTS dinevara_kds_issue_sleep_inv ON invoices');
+        DB::statement('DROP FUNCTION IF EXISTS dinevara_kds_issue_sleep()');
+    }
+
+    sort($results);
+    expect($results)->toBe(['invoiced', 'served'])
+        ->and($ticketItem->fresh()->status)->toBe('served')
+        ->and($session->fresh()->hasCompleteFinancialCoverage())->toBeTrue();
+});
+
+/**
+ * QA round 5 P1-3(b) race: payment on a live split share vs
+ * residual issuance on the same session/order — hierarchy
+ * invoices -> orders -> branch (payment) and session -> orders
+ * -> items -> branch (issuance) share the order-before-branch
+ * edge, so the implicit branch FK KEY SHARE can no longer
+ * deadlock against invoice numbering.
+ */
+test('payment racing residual issuance does not deadlock on branch lock', function () {
+    [$tenant, $table, $kacchi] = concurrencyWorld();
+    $branch = $table->branch;
+    $session = app(TableSessionActions::class)->open($table, 2, null, 'staff');
+    $order = app(PlaceOrder::class)->execute($branch, [['product_id' => $kacchi->id, 'qty' => 1]], 'pay-issue-race-'.uniqid(), $session);
+    $billing = app(BillingActions::class);
+    $shares = $billing->splitEvenly($session->fresh(), 2);
+    $manager = concurrencyManager($tenant, $branch);
+    $billing->voidInvoice($shares[1], 'Guest left', $manager);
+
+    DB::statement('CREATE OR REPLACE FUNCTION dinevara_pay_issue_sleep() RETURNS trigger AS $$ BEGIN PERFORM pg_sleep(0.3); RETURN NEW; END; $$ LANGUAGE plpgsql');
+    DB::statement('DROP TRIGGER IF EXISTS dinevara_pay_issue_sleep ON payments');
+    DB::statement('CREATE TRIGGER dinevara_pay_issue_sleep BEFORE INSERT ON payments FOR EACH ROW EXECUTE FUNCTION dinevara_pay_issue_sleep()');
+    DB::statement('DROP TRIGGER IF EXISTS dinevara_pay_issue_sleep_inv ON invoices');
+    DB::statement('CREATE TRIGGER dinevara_pay_issue_sleep_inv BEFORE INSERT ON invoices FOR EACH ROW EXECUTE FUNCTION dinevara_pay_issue_sleep()');
+
+    try {
+        $results = runConcurrently(2, function (int $i) use ($tenant, $branch, $shares, $session) {
+            app(TenantContext::class)->set($tenant->fresh());
+            if ($i === 0) {
+                $inv = Invoice::query()->findOrFail($shares[0]->id);
+                app(BillingActions::class)->recordPayment($branch, 'card', $inv->total_minor, [$inv->id => $inv->total_minor], 'pay-issue-race-pay-'.uniqid());
+
+                return 'paid';
+            }
+            app(BillingActions::class)->issueForSession(TableSession::query()->findOrFail($session->id));
+
+            return 'invoiced';
+        });
+    } finally {
+        DB::statement('DROP TRIGGER IF EXISTS dinevara_pay_issue_sleep ON payments');
+        DB::statement('DROP TRIGGER IF EXISTS dinevara_pay_issue_sleep_inv ON invoices');
+        DB::statement('DROP FUNCTION IF EXISTS dinevara_pay_issue_sleep()');
+    }
+
+    sort($results);
+    expect($results)->toBe(['invoiced', 'paid'])
+        ->and($shares[0]->fresh()->balance_minor_cache)->toBe(0)
+        ->and($session->fresh()->hasCompleteFinancialCoverage())->toBeTrue();
 });
