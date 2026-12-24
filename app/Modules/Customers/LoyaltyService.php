@@ -140,6 +140,12 @@ class LoyaltyService
                 if ($customer === null || $lockedInvoice->balance_minor_cache > 0 || ! in_array($lockedInvoice->status, ['issued', 'paid'], true)) {
                     return;
                 }
+                // Pin attribution at earn time (QA round 4 P1-4)
+                // so a later session-membership change can never
+                // re-resolve this invoice to another/no customer.
+                if ($lockedInvoice->loyalty_customer_id === null) {
+                    $lockedInvoice->forceFill(['loyalty_customer_id' => $customer->id])->save();
+                }
                 $points = intdiv($lockedInvoice->total_minor, 10000) * $this->pointsPer100();
                 if ($points < 1) {
                     return;
@@ -193,6 +199,16 @@ class LoyaltyService
                 return;
             }
             $customer = $lockedInvoice->loyaltyCustomer();
+            if ($customer === null) {
+                // Reverse against the actual journal owner: earn/
+                // redeem rows name who holds the points even if
+                // session membership changed since payment.
+                $ownerId = LoyaltyTransaction::query()
+                    ->where('invoice_id', $lockedInvoice->id)
+                    ->whereIn('reason', ['earn', 'redeem'])
+                    ->orderBy('id')->value('customer_id');
+                $customer = $ownerId ? Customer::query()->find($ownerId) : null;
+            }
             if ($customer === null) {
                 return;
             }

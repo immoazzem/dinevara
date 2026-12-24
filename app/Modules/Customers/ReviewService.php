@@ -22,12 +22,16 @@ class ReviewService
         if ($order->order_status !== 'completed') {
             throw ValidationException::withMessages(['order_id' => 'Reviews open after the order is completed.']);
         }
-        // Verified means paid: a non-voided invoice settled in
-        // full (a zero-total invoice counts as settled).
-        $paid = $order->invoices()
-            ->where('status', '!=', 'voided')
-            ->where('balance_minor_cache', 0)
-            ->exists();
+        // Verified means paid in aggregate across every live
+        // invoice covering the order (QA round 4 P1-5): one
+        // settled split share never unlocks a review while a
+        // sibling invoice is outstanding or items are uncovered,
+        // and a fully refunded order is not verified-paid.
+        $settlement = $order->settlement();
+        $paid = $settlement['invoices'] > 0
+            && $settlement['balance_minor'] === 0
+            && $settlement['uncovered_minor'] === 0
+            && ($settlement['net_paid_minor'] > 0 || $settlement['status'] === 'paid');
         if (! $paid) {
             throw ValidationException::withMessages(['order_id' => 'Reviews open after the order is paid.']);
         }
