@@ -1,5 +1,35 @@
 # Current State
 
+Updated: 2026-12-24 (QA round 5 on PR #43, HOLD merge/deploy:
+P1-1 online collection/handover/tracking aggregate every live
+invoice by balance + residual coverage (100/40/40 collectable
+online, paid+unpaid siblings both orders, void/reissue totals
+current). P1-2 partial historical supersession BLOCKED when an
+untouched remnant carries discount value — deliberate
+whole-partition repricing or blank preservation only, no silent
+sibling discount loss (complimentary-only remnants do not
+block); policy A 557.86 intact. P1-3 lock hierarchy unified:
+kitchen session -> order -> item -> ticket item with
+voided/cancelled guards; payment cash session -> invoices ->
+orders -> branch -> customers (payment insert after branch
+lock, implicit FK KEY SHARE inversion removed; idempotency
+recheck under invoice locks); issuance session -> orders ->
+items -> branch. PG races KDS-vs-void, KDS-serve-vs-issuance,
+payment-vs-residual-issuance 3x each, no deadlock. P2: item
+void allowed after full refund (zero-net settled history,
+immutable rows); order payment cache refreshes on
+issuance/void/reissue/split and customer review UI reads
+dynamic settlement; loyalty earn is net-spend based
+(allocations minus refunds at settlement, both refund
+sequences earn equally); unmatched historical complimentary
+line retained exactly once; receipt footer null snapshot
+preserved; explicit-discount semantics documented in POS copy.
+Local: PG 332 passed/1638 assertions, SQLite 311 passed/21
+skipped/1563, Pint pass (283 files), Larastan clean,
+Playwright 56 Visual CI passed. Security unchanged: OpenSpout
+only, wait upstream, no exception, required-check pending MH
+sudo. No merge/tag/deploy/Phase 3)
+
 Updated: 2026-12-24 (QA round 4 on PR #43, HOLD merge/deploy:
 P1-1 partial collection refunded in full keeps its collectible
 balance visible — status partially_refunded (refunded only when

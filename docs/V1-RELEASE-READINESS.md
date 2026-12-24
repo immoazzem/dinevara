@@ -44,7 +44,7 @@ authorized by technical acceptance.
   2026-12-23 on main `ec1496a`; professional README merged
   in PR #42 (`78fe2cb`), main CI #321 green
 - [ ] QA corrective (2026-12-23) merged and CI-green —
-  PR #43, HOLD merge/deployment per QA round 4;
+  PR #43, HOLD merge/deployment per QA round 5;
   complimentary zero-price reissuance crash fixed on
   even-split/item-split/single-order paths, payRefund invoice
   locking with genuine PG race test; round 2: sibling-order
@@ -71,8 +71,13 @@ authorized by technical acceptance.
   + review eligibility, cash close races, complimentary-only
   historic copy, snapshot metadata, zero-total void direction,
   discount reset, takeaway sibling context — all red-first
-  with PG race evidence. No Phase 3, deployment, tag or merge
-  until independent review of the new head
+  with PG race evidence. Round 5: online aggregate
+  collection/handover/tracking, partial-supersession block,
+  kitchen + payment/branch lock hierarchy with PG races,
+  net-spend loyalty, cache refresh on issuance/void, footer
+  null + complimentary retention (PG 332/1638 local). No
+  Phase 3, deployment, tag or merge until independent review
+  of the new head
 
 ## B. Infrastructure decisions (MH approval required)
 

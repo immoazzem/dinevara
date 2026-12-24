@@ -1,5 +1,34 @@
 # Changelog
 
+## 2026-12-24 — QA round 5: online paths, partial lineage, lock inversions (PR #43)
+
+- P1-1: online collect/handover/board/tracking aggregate every
+  live invoice by outstanding balance + residual coverage —
+  partially refunded 100/40/40 collectable online, paid+unpaid
+  siblings block handover in both orders, void/reissue shows
+  current totals only.
+- P1-2: partial historical supersession blocked when the
+  untouched remnant carries discount value; cashier reprices
+  the whole affected partition deliberately or bills blank to
+  preserve it. No silent sibling discount loss/resurrection;
+  policy A 557.86 preserved.
+- P1-3: kitchen locks session -> order -> item -> ticket item
+  and rejects voided/cancelled work; payment inserts only
+  after invoice -> order -> branch locks (implicit branch FK
+  inversion removed, idempotency recheck under lock);
+  issuance pre-locks session orders before items/branch.
+  Genuine PG races (KDS vs void, KDS serve vs issuance,
+  payment vs residual issuance) pass 3x.
+- P2: item void after full refund (zero-net history immutable);
+  order payment cache refresh on issuance/void/reissue/split,
+  customer review UI dynamic; loyalty earn net-spend based,
+  sequence-independent; unmatched historical complimentary
+  retained once; footer null snapshot preserved; POS discount
+  semantics copy.
+- Verification: PG 332/1638, SQLite 311/21 skipped/1563, Pint,
+  Larastan, Playwright 56. Security: OpenSpout only, wait
+  upstream, no exception. HOLD merge/tag/deploy/Phase 3.
+
 ## 2026-12-24 — QA round 4: financial-correctness blockers (PR #43)
 
 - P1-1: partial collection refunded in full (100/40/40) keeps

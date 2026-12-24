@@ -130,3 +130,11 @@ FOR UPSTREAM: no ignore-ID, no bypass, no forced incompatible
 upgrade. Security audit stays red as the release gate; make it
 a required branch-protection check when MH completes GitHub
 sudo verification.
+
+QA round 5 gate (2026-12-24): raw audit still confirms exactly
+one advisory (OpenSpout GHSA-84qc-g7hh-cwgg /
+PKSA-fzw3-cjhk-3239); Symfony YAML is not installed. MH
+decision remains WAIT FOR UPSTREAM, no exception, no
+ignore-ID, no forced incompatible upgrade. Security audit
+stays red as the release gate; make it a required
+branch-protection check after MH sudo verification.
