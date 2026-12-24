@@ -1,5 +1,25 @@
 # Changelog
 
+## 2026-12-24 — QA round 7 bounded: collect retry idempotency, loyalty rate read-once (PR #43)
+
+- collectCashForOrder rechecks the idempotency key after the
+  cash-session lock: concurrent same-key retries return the
+  original collected amount, exactly one payment, register
+  total exact. Genuine PG race red (loser collected 0) then
+  green 3x. Sibling: requestRefund rechecks under the
+  invoice lock; recordPayment/PlaceOrder already covered.
+- Loyalty earn reads the award rate once for both points and
+  award_rate_snapshot; concurrent settings change cannot
+  split them, later refunds reconcile at the original rate.
+  Redeem/discount settings read once too. Legacy null-rate
+  earn rows (pre-000024) fall back to the current rate —
+  documented limitation; zero such rows in local demo/test
+  data or seeders.
+- Verification: PG 342/1693, SQLite 318/24 skipped/1606,
+  Pint (286 files), Larastan, Playwright 56. Security:
+  OpenSpout only, wait upstream, no exception. HOLD
+  merge/tag/deploy/Phase 3.
+
 ## 2026-12-24 — QA round 6: online collection lock, loyalty net-spend, mixed VAT (PR #43)
 
 - P1: online cash collection moved into one cash-first

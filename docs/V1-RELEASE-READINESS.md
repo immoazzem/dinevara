@@ -44,7 +44,7 @@ authorized by technical acceptance.
   2026-12-23 on main `ec1496a`; professional README merged
   in PR #42 (`78fe2cb`), main CI #321 green
 - [ ] QA corrective (2026-12-23) merged and CI-green —
-  PR #43, HOLD merge/deployment per QA round 6;
+  PR #43, HOLD merge/deployment per QA round 7;
   complimentary zero-price reissuance crash fixed on
   even-split/item-split/single-order paths, payRefund invoice
   locking with genuine PG race test; round 2: sibling-order
@@ -80,7 +80,14 @@ authorized by technical acceptance.
   board-vs-refund PG races 3x, no deadlock/double collect),
   loyalty net-spend reconciliation at snapshotted award rate,
   mixed VAT-mode tracking rows, mixed-order partially-covered
-  even-split fixture (PG 339/1682 local). No
+  even-split fixture (PG 339/1682 local). Round 7 bounded:
+  collectCashForOrder same-key concurrent retry returns the
+  original amount (recheck after cash lock, PG race 3x),
+  requestRefund recheck under invoice lock; loyalty earn
+  award rate read once (points = snapshot under settings
+  change, refund at original rate), legacy null-rate
+  fallback documented with zero legacy rows locally
+  (PG 342/1693 local). No
   Phase 3, deployment, tag or merge until independent review
   of the new head
 

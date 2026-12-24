@@ -1,5 +1,28 @@
 # Current State
 
+Updated: 2026-12-24 (QA round 7 bounded on PR #43, HOLD
+merge/deploy: collectCashForOrder rechecks the idempotency
+key after the cash-session lock — concurrent same-key
+retries return the winner's collected amount, exactly one
+payment, register expected exact (genuine PG race red
+loser=0, green 3x). Sibling sweep: requestRefund rechecks
+under the invoice lock; recordPayment/PlaceOrder already
+recheck/catch unique. Loyalty earn reads the award rate
+ONCE — points and award_rate_snapshot always agree under a
+concurrent settings change; later refund reconciles at the
+original rate (settings-stub regression red snapshot=5 vs
+points rate 2). Redeem/discount settings also read once.
+Legacy limitation documented: pre-000024 earn rows have null
+snapshot, original rate unknowable, refund falls back to
+current rate; local demo+test DBs and seeders hold ZERO
+legacy earn rows (checked 2026-12-24). Local: PG 342
+passed/1693 assertions (first run 23 Vite-manifest failures,
+build + rerun green), SQLite 318 passed/24 skipped/1606,
+Pint pass (286 files), Larastan clean, Playwright 56 Visual
+CI passed. Security unchanged: OpenSpout only, wait
+upstream, no exception, required-check pending MH sudo. No
+merge/tag/deploy/Phase 3)
+
 Updated: 2026-12-24 (QA round 6 bounded on PR #43, HOLD
 merge/deploy: P1 online cash collection is now ONE cash-first
 aggregate action (BillingActions::collectCashForOrder: cash

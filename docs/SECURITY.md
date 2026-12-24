@@ -144,3 +144,9 @@ OpenSpout advisory, WAIT FOR UPSTREAM, no exception, no
 ignore-ID, no forced incompatible upgrade. Security audit
 stays red as the release gate; required branch-protection
 check still pending MH sudo verification.
+
+QA round 7 gate (2026-12-24): disposition unchanged — single
+OpenSpout advisory, WAIT FOR UPSTREAM, no exception, no
+ignore-ID, no forced incompatible upgrade. Security audit
+stays red as the release gate; required branch-protection
+check still pending MH sudo verification.
