@@ -338,6 +338,16 @@ class BillingActions
             // Cash session FIRST — before any invoice/order lock.
             $this->openCashSessionFor($branch);
 
+            // Idempotency recheck under the cash-session lock
+            // (QA round 7): a concurrent same-key retry passed
+            // the pre-transaction check, blocked here until the
+            // winner committed, and must return the winner's
+            // collected amount — not 0 from the settled balance.
+            $winner = Payment::query()->where('idempotency_key', $idempotencyKey)->first();
+            if ($winner) {
+                return (int) $winner->amount_minor;
+            }
+
             $invoiceIds = $order->liveInvoices()->pluck('id')->all();
             $invoices = Invoice::query()
                 ->whereIn('id', $invoiceIds)
@@ -590,6 +600,15 @@ class BillingActions
 
         return DB::transaction(function () use ($payment, $invoice, $amountMinor, $reasonCode, $idempotencyKey) {
             $lockedInvoice = Invoice::query()->lockForUpdate()->findOrFail($invoice->id);
+            // Idempotency recheck under the invoice lock (QA
+            // round 7 sibling sweep): a concurrent same-key
+            // request blocked here until the winner committed
+            // and must return that refund, not fail the
+            // refundable-amount validation below.
+            $winner = Refund::query()->where('idempotency_key', $idempotencyKey)->first();
+            if ($winner) {
+                return $winner;
+            }
             $allocated = (int) $lockedInvoice->allocations()->where('payment_id', $payment->id)->sum('amount_minor');
             $alreadyRefunded = (int) $lockedInvoice->refunds()->where('payment_id', $payment->id)->whereIn('status', ['requested', 'approved', 'paid'])->sum('amount_minor');
 
