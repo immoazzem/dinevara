@@ -307,6 +307,79 @@ class BillingActions
     }
 
     /**
+     * Collect every outstanding live invoice of one order in
+     * cash as a single aggregate payment (QA round 6 P1).
+     *
+     * Lock hierarchy is cash-first, exactly like a POS cash
+     * payment: cash session -> invoice rows in ID order ->
+     * order -> branch -> customers (the nested recordPayment
+     * re-locks the same rows inside this transaction). The
+     * online board wrapper used to lock invoice/order first and
+     * only then reach recordPayment's cash lock, inverting the
+     * hierarchy against POS collection and cash refunds and
+     * deadlocking on the same invoice.
+     *
+     * Balances are reselected and revalidated under lock, so a
+     * concurrent collector that won the cash lock leaves this
+     * attempt seeing the settled balance (collects 0, never
+     * double-collects). Idempotent per key: a retry returns the
+     * original collected amount.
+     */
+    public function collectCashForOrder(Branch $branch, Order $order, ?TenantMembership $actor = null, ?string $idempotencyKey = null): int
+    {
+        $idempotencyKey ??= 'online-cash:'.$order->id.':'.bin2hex(random_bytes(16));
+
+        $existing = Payment::query()->where('idempotency_key', $idempotencyKey)->first();
+        if ($existing) {
+            return (int) $existing->amount_minor;
+        }
+
+        return DB::transaction(function () use ($branch, $order, $actor, $idempotencyKey) {
+            // Cash session FIRST — before any invoice/order lock.
+            $this->openCashSessionFor($branch);
+
+            $invoiceIds = $order->liveInvoices()->pluck('id')->all();
+            $invoices = Invoice::query()
+                ->whereIn('id', $invoiceIds)
+                ->orderBy('id')
+                ->lockForUpdate()
+                ->get();
+            $lockedOrder = Order::query()->lockForUpdate()->findOrFail($order->id);
+
+            // A bill issued after the ID snapshot but before the
+            // order lock would be missed silently; stop with a
+            // clear instruction instead of under-collecting.
+            $currentIds = $lockedOrder->liveInvoices()->pluck('id')->all();
+            if (array_diff($currentIds, $invoiceIds) !== []) {
+                throw ValidationException::withMessages(['collect' => 'This bill changed while collecting. Review the outstanding invoices and collect again.']);
+            }
+
+            $outstanding = $invoices->filter(
+                fn (Invoice $invoice) => $invoice->status !== 'voided' && $invoice->balance_minor_cache > 0
+            );
+            if ($outstanding->isEmpty()) {
+                return 0;
+            }
+            $allocations = $outstanding->mapWithKeys(
+                fn (Invoice $invoice) => [$invoice->id => $invoice->balance_minor_cache]
+            )->all();
+            $total = (int) array_sum($allocations);
+
+            $payment = $this->recordPayment(
+                $branch,
+                'cash',
+                $total,
+                $allocations,
+                $idempotencyKey,
+                $actor,
+                $total,
+            );
+
+            return (int) $payment->amount_minor;
+        });
+    }
+
+    /**
      * Record a payment and allocate it across invoices. Validates inside
      * one transaction with row locks: allocation sum <= payment amount,
      * each allocation <= invoice balance. Idempotent per tenant key.
