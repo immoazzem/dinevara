@@ -14,12 +14,12 @@ class LoyaltyTransaction extends Model
 
     protected $fillable = [
         'tenant_id', 'customer_id', 'order_id', 'invoice_id', 'refund_id',
-        'points_delta', 'reason',
+        'points_delta', 'award_rate_snapshot', 'reason',
     ];
 
     protected function casts(): array
     {
-        return ['points_delta' => 'integer'];
+        return ['points_delta' => 'integer', 'award_rate_snapshot' => 'integer'];
     }
 
     public function customer(): BelongsTo
