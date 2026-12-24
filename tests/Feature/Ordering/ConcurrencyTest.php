@@ -1,6 +1,9 @@
 <?php
 
 use App\Modules\Billing\Actions\BillingActions;
+use App\Modules\Billing\Actions\CashActions;
+use App\Modules\Billing\Models\CashRegister;
+use App\Modules\Billing\Models\CashRegisterSession;
 use App\Modules\Billing\Models\Invoice;
 use App\Modules\Billing\Models\Refund;
 use App\Modules\Customers\LoyaltyService;
@@ -17,6 +20,7 @@ use App\Modules\Menu\Models\Product;
 use App\Modules\Ordering\Actions\OrderActions;
 use App\Modules\Ordering\Actions\PlaceOrder;
 use App\Modules\Ordering\Models\Order;
+use App\Modules\Ordering\Models\OrderItem;
 use App\Modules\Ordering\Models\ServiceRequest;
 use App\Modules\Platform\Models\Tenant;
 use App\Modules\Tenancy\TenantContext;
@@ -586,4 +590,223 @@ test('cancellation racing session issuance yields exactly one winner', function 
         expect($liveInvoices)->toBe(1)
             ->and($session->fresh()->hasCompleteFinancialCoverage())->toBeTrue();
     }
+});
+
+/**
+ * QA round 4 P1-2 race: item void vs session issuance —
+ * session -> order -> item hierarchy serializes them; never a
+ * live invoice charging for a voided item, never a deadlock.
+ */
+test('item void racing session issuance never bills voided food', function () {
+    [$tenant, $table, $kacchi] = concurrencyWorld();
+    $branch = $table->branch;
+    $session = app(TableSessionActions::class)->open($table, 2, null, 'staff');
+    $order = app(PlaceOrder::class)->execute($branch, [['product_id' => $kacchi->id, 'qty' => 2]], 'void-race-seed-'.uniqid(), $session);
+    $item = $order->items->first();
+
+    DB::statement('CREATE OR REPLACE FUNCTION dinevara_void_race_sleep() RETURNS trigger AS $$ BEGIN PERFORM pg_sleep(0.3); RETURN NEW; END; $$ LANGUAGE plpgsql');
+    DB::statement('DROP TRIGGER IF EXISTS dinevara_void_race_sleep ON order_items');
+    DB::statement('CREATE TRIGGER dinevara_void_race_sleep BEFORE UPDATE OF voided_at ON order_items FOR EACH ROW WHEN (NEW.voided_at IS NOT NULL) EXECUTE FUNCTION dinevara_void_race_sleep()');
+    DB::statement('DROP TRIGGER IF EXISTS dinevara_void_race_sleep_inv ON invoices');
+    DB::statement('CREATE TRIGGER dinevara_void_race_sleep_inv BEFORE INSERT ON invoices FOR EACH ROW EXECUTE FUNCTION dinevara_void_race_sleep()');
+
+    try {
+        $results = runConcurrently(2, function (int $i) use ($tenant, $item, $session) {
+            app(TenantContext::class)->set($tenant->fresh());
+            try {
+                if ($i === 0) {
+                    app(OrderActions::class)->voidItem(OrderItem::query()->findOrFail($item->id), 'Race void');
+
+                    return 'voided';
+                }
+                app(BillingActions::class)->issueForSession(TableSession::query()->findOrFail($session->id));
+
+                return 'invoiced';
+            } catch (ValidationException) {
+                return 'rejected';
+            }
+        });
+    } finally {
+        DB::statement('DROP TRIGGER IF EXISTS dinevara_void_race_sleep ON order_items');
+        DB::statement('DROP TRIGGER IF EXISTS dinevara_void_race_sleep_inv ON invoices');
+        DB::statement('DROP FUNCTION IF EXISTS dinevara_void_race_sleep()');
+    }
+
+    sort($results);
+    expect(in_array($results, [['invoiced', 'rejected'], ['invoiced', 'voided'], ['rejected', 'voided']], true))->toBeTrue();
+    $liveLines = DB::table('invoice_lines')
+        ->join('invoices', 'invoices.id', '=', 'invoice_lines.invoice_id')
+        ->where('invoice_lines.order_item_id', $item->id)
+        ->where('invoices.status', '!=', 'voided')->count();
+    if ($item->fresh()->voided_at !== null) {
+        expect($liveLines)->toBe(0);
+    } else {
+        expect($liveLines)->toBe(1);
+    }
+});
+
+/**
+ * QA round 4 cash race: register close vs simultaneous cash
+ * payment — the open-session row lock serializes them; a
+ * captured cash payment is always inside the close-out
+ * expected total, or rejected after close. Never in between.
+ */
+test('cash register close racing cash payment keeps expected cash consistent', function () {
+    [$tenant, $table, $kacchi] = concurrencyWorld();
+    $branch = $table->branch;
+    $cashier = concurrencyManager($tenant, $branch);
+    $register = CashRegister::create(['tenant_id' => $tenant->id, 'branch_id' => $branch->id, 'name' => 'Counter']);
+    $cashSession = app(CashActions::class)->openRegister($register, 100000, $cashier);
+    $order = app(PlaceOrder::class)->execute($branch, [['product_id' => $kacchi->id, 'qty' => 1]], 'cash-race-order-'.uniqid(), null, null, 'pos', 'takeaway');
+    $invoice = app(BillingActions::class)->issueForOrder($order);
+
+    DB::statement('CREATE OR REPLACE FUNCTION dinevara_cash_race_sleep() RETURNS trigger AS $$ BEGIN PERFORM pg_sleep(0.3); RETURN NEW; END; $$ LANGUAGE plpgsql');
+    DB::statement('DROP TRIGGER IF EXISTS dinevara_cash_race_sleep ON cash_register_sessions');
+    DB::statement("CREATE TRIGGER dinevara_cash_race_sleep BEFORE UPDATE OF status ON cash_register_sessions FOR EACH ROW WHEN (NEW.status = 'closed') EXECUTE FUNCTION dinevara_cash_race_sleep()");
+    DB::statement('DROP TRIGGER IF EXISTS dinevara_cash_race_sleep_pay ON payments');
+    DB::statement('CREATE TRIGGER dinevara_cash_race_sleep_pay BEFORE INSERT ON payments FOR EACH ROW EXECUTE FUNCTION dinevara_cash_race_sleep()');
+
+    try {
+        $results = runConcurrently(2, function (int $i) use ($tenant, $branch, $invoice, $cashSession, $cashier) {
+            app(TenantContext::class)->set($tenant->fresh());
+            try {
+                if ($i === 0) {
+                    app(CashActions::class)->closeRegister(
+                        CashRegisterSession::query()->findOrFail($cashSession->id),
+                        100000, $cashier->fresh(),
+                    );
+
+                    return 'closed';
+                }
+                $inv = Invoice::query()->findOrFail($invoice->id);
+                app(BillingActions::class)->recordPayment($branch, 'cash', $inv->total_minor, [$inv->id => $inv->total_minor], 'cash-race-pay-'.uniqid(), null, $inv->total_minor);
+
+                return 'paid';
+            } catch (ValidationException) {
+                return 'rejected';
+            }
+        });
+    } finally {
+        DB::statement('DROP TRIGGER IF EXISTS dinevara_cash_race_sleep ON cash_register_sessions');
+        DB::statement('DROP TRIGGER IF EXISTS dinevara_cash_race_sleep_pay ON payments');
+        DB::statement('DROP FUNCTION IF EXISTS dinevara_cash_race_sleep()');
+    }
+
+    sort($results);
+    expect(in_array($results, [['closed', 'paid'], ['closed', 'rejected']], true))->toBeTrue();
+    $closed = $cashSession->fresh();
+    expect($closed->status)->toBe('closed');
+    $captured = (int) DB::table('payments')->where('cash_register_session_id', $closed->id)->where('status', 'captured')->sum('amount_minor');
+    // Expected cash always reconciles with captured payments
+    // attached to the closed session.
+    expect($closed->expected_cash_minor)->toBe(100000 + $captured);
+    if (in_array('paid', $results, true)) {
+        expect($captured)->toBe($invoice->total_minor)
+            ->and($invoice->fresh()->balance_minor_cache)->toBe(0);
+    } else {
+        expect($captured)->toBe(0)
+            ->and($invoice->fresh()->balance_minor_cache)->toBe($invoice->total_minor);
+    }
+});
+
+/**
+ * QA round 4 locking: disjoint multi-invoice payments spanning
+ * the same orders, allocations presented in opposite orders —
+ * deterministic invoice -> order -> customer hierarchy, no
+ * deadlock, aggregate order status correct.
+ */
+test('disjoint multi-invoice payments spanning same orders do not deadlock', function () {
+    [$tenant, $table, $kacchi] = concurrencyWorld();
+    $branch = $table->branch;
+    $session = app(TableSessionActions::class)->open($table, 2, null, 'staff');
+    $orderA = app(PlaceOrder::class)->execute($branch, [['product_id' => $kacchi->id, 'qty' => 1]], 'disjoint-a-'.uniqid(), $session);
+    $orderB = app(PlaceOrder::class)->execute($branch, [['product_id' => $kacchi->id, 'qty' => 1]], 'disjoint-b-'.uniqid(), $session->fresh());
+    $invoices = app(BillingActions::class)->splitEvenly($session->fresh(), 4);
+    $ids = array_map(fn ($i) => $i->id, $invoices);
+    $totals = [];
+    foreach ($invoices as $invoice) {
+        $totals[$invoice->id] = $invoice->total_minor;
+    }
+
+    DB::statement('CREATE OR REPLACE FUNCTION dinevara_disjoint_sleep() RETURNS trigger AS $$ BEGIN PERFORM pg_sleep(0.2); RETURN NEW; END; $$ LANGUAGE plpgsql');
+    DB::statement('DROP TRIGGER IF EXISTS dinevara_disjoint_sleep ON payment_allocations');
+    DB::statement('CREATE TRIGGER dinevara_disjoint_sleep BEFORE INSERT ON payment_allocations FOR EACH ROW EXECUTE FUNCTION dinevara_disjoint_sleep()');
+
+    try {
+        $results = runConcurrently(2, function (int $i) use ($tenant, $branch, $ids, $totals) {
+            app(TenantContext::class)->set($tenant->fresh());
+            // Opposite presentation order, disjoint invoice sets
+            // whose lines span both orders.
+            $mine = $i === 0 ? [$ids[2], $ids[0]] : [$ids[3], $ids[1]];
+            $allocations = [];
+            foreach ($mine as $id) {
+                $allocations[$id] = $totals[$id];
+            }
+            app(BillingActions::class)->recordPayment($branch, 'card', array_sum($allocations), $allocations, 'disjoint-pay-'.$i.'-'.uniqid());
+
+            return 'paid';
+        });
+    } finally {
+        DB::statement('DROP TRIGGER IF EXISTS dinevara_disjoint_sleep ON payment_allocations');
+        DB::statement('DROP FUNCTION IF EXISTS dinevara_disjoint_sleep()');
+    }
+
+    expect($results)->toBe(['paid', 'paid']);
+    foreach ($invoices as $invoice) {
+        expect($invoice->fresh()->balance_minor_cache)->toBe(0);
+    }
+    expect($orderA->fresh()->payment_status_cache)->toBe('paid')
+        ->and($orderB->fresh()->payment_status_cache)->toBe('paid');
+});
+
+/** Cash refund vs register close: same session-lock hierarchy. */
+test('cash register close racing cash refund keeps expected cash consistent', function () {
+    [$tenant, $table, $kacchi] = concurrencyWorld();
+    $branch = $table->branch;
+    $manager = concurrencyManager($tenant, $branch);
+    $register = CashRegister::create(['tenant_id' => $tenant->id, 'branch_id' => $branch->id, 'name' => 'Counter']);
+    $cashSession = app(CashActions::class)->openRegister($register, 100000, $manager);
+    $order = app(PlaceOrder::class)->execute($branch, [['product_id' => $kacchi->id, 'qty' => 1]], 'cash-refund-race-order-'.uniqid(), null, null, 'pos', 'takeaway');
+    $billing = app(BillingActions::class);
+    $invoice = $billing->issueForOrder($order);
+    $payment = $billing->recordPayment($branch, 'cash', $invoice->total_minor, [$invoice->id => $invoice->total_minor], 'cash-refund-race-pay-'.uniqid(), null, $invoice->total_minor);
+    $refund = $billing->requestRefund($payment, $invoice, $invoice->total_minor, 'guest_complaint', (string) Str::uuid());
+    $billing->approveRefund($refund, $manager);
+
+    DB::statement('CREATE OR REPLACE FUNCTION dinevara_cash_refund_sleep() RETURNS trigger AS $$ BEGIN PERFORM pg_sleep(0.3); RETURN NEW; END; $$ LANGUAGE plpgsql');
+    DB::statement('DROP TRIGGER IF EXISTS dinevara_cash_refund_sleep ON cash_register_sessions');
+    DB::statement("CREATE TRIGGER dinevara_cash_refund_sleep BEFORE UPDATE OF status ON cash_register_sessions FOR EACH ROW WHEN (NEW.status = 'closed') EXECUTE FUNCTION dinevara_cash_refund_sleep()");
+    DB::statement('DROP TRIGGER IF EXISTS dinevara_cash_refund_sleep_r ON refunds');
+    DB::statement("CREATE TRIGGER dinevara_cash_refund_sleep_r BEFORE UPDATE OF status ON refunds FOR EACH ROW WHEN (NEW.status = 'paid') EXECUTE FUNCTION dinevara_cash_refund_sleep()");
+
+    try {
+        $results = runConcurrently(2, function (int $i) use ($tenant, $cashSession, $manager, $refund) {
+            app(TenantContext::class)->set($tenant->fresh());
+            try {
+                if ($i === 0) {
+                    app(CashActions::class)->closeRegister(
+                        CashRegisterSession::query()->findOrFail($cashSession->id),
+                        100000, $manager->fresh(),
+                    );
+
+                    return 'closed';
+                }
+                app(BillingActions::class)->payRefund(Refund::query()->findOrFail($refund->id));
+
+                return 'refunded';
+            } catch (ValidationException) {
+                return 'rejected';
+            }
+        });
+    } finally {
+        DB::statement('DROP TRIGGER IF EXISTS dinevara_cash_refund_sleep ON cash_register_sessions');
+        DB::statement('DROP TRIGGER IF EXISTS dinevara_cash_refund_sleep_r ON refunds');
+        DB::statement('DROP FUNCTION IF EXISTS dinevara_cash_refund_sleep()');
+    }
+
+    sort($results);
+    expect(in_array($results, [['closed', 'refunded'], ['closed', 'rejected']], true))->toBeTrue();
+    $closed = $cashSession->fresh();
+    $paidRefunds = (int) DB::table('refunds')->where('cash_register_session_id', $closed->id)->where('status', 'paid')->sum('amount_minor');
+    expect($closed->expected_cash_minor)->toBe(100000 + $invoice->total_minor - $paidRefunds);
 });
