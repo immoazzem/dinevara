@@ -61,7 +61,9 @@ class LoyaltyService
     /** Discount value of redeeming $points (whole redeem blocks only). */
     public function discountFor(int $points): int
     {
-        $blocks = intdiv($points, $this->redeemPoints());
+        // Each setting read once (QA round 7 sibling sweep).
+        $redeemPoints = $this->redeemPoints();
+        $blocks = intdiv($points, $redeemPoints);
 
         return $blocks * $this->redeemValueMinor();
     }
@@ -76,17 +78,18 @@ class LoyaltyService
     public function planRedemption(int $requestedPoints, int $discountRoomMinor): array
     {
         $value = $this->redeemValueMinor();
-        if ($requestedPoints < $this->redeemPoints() || $value < 1 || $discountRoomMinor < $value) {
+        $redeemPoints = $this->redeemPoints();
+        if ($requestedPoints < $redeemPoints || $value < 1 || $discountRoomMinor < $value) {
             return ['points' => 0, 'discount' => 0];
         }
 
         $blocks = min(
-            intdiv($requestedPoints, $this->redeemPoints()),
+            intdiv($requestedPoints, $redeemPoints),
             intdiv($discountRoomMinor, $value),
         );
 
         return [
-            'points' => $blocks * $this->redeemPoints(),
+            'points' => $blocks * $redeemPoints,
             'discount' => $blocks * $value,
         ];
     }
@@ -104,11 +107,12 @@ class LoyaltyService
      */
     public function redeem(Customer $customer, Invoice $invoice, int $points): int
     {
-        if ($points < $this->redeemPoints()) {
-            throw ValidationException::withMessages(['loyalty_points' => 'At least '.$this->redeemPoints().' points are needed to redeem.']);
+        $redeemPoints = $this->redeemPoints();
+        if ($points < $redeemPoints) {
+            throw ValidationException::withMessages(['loyalty_points' => 'At least '.$redeemPoints.' points are needed to redeem.']);
         }
-        $blocks = intdiv($points, $this->redeemPoints());
-        $spend = $blocks * $this->redeemPoints();
+        $blocks = intdiv($points, $redeemPoints);
+        $spend = $blocks * $redeemPoints;
 
         $locked = Customer::query()->lockForUpdate()->findOrFail($customer->id);
         if ($this->balance($locked) < $spend) {
@@ -158,7 +162,14 @@ class LoyaltyService
                 if ($lockedInvoice->loyalty_customer_id === null) {
                     $lockedInvoice->forceFill(['loyalty_customer_id' => $customer->id])->save();
                 }
-                $points = intdiv($lockedInvoice->paid_minor_cache, 10000) * $this->pointsPer100();
+                // Read the award rate ONCE (QA round 7): the
+                // same value computes the points and is
+                // snapshotted on the earn row, so a concurrent
+                // settings change between two reads can never
+                // leave points granted at one rate reconciled
+                // later at another.
+                $awardRate = $this->pointsPer100();
+                $points = intdiv($lockedInvoice->paid_minor_cache, 10000) * $awardRate;
                 if ($points < 1) {
                     return;
                 }
@@ -185,7 +196,7 @@ class LoyaltyService
                     // reconciliation recomputes the net-spend
                     // target under the rate actually granted,
                     // even if settings change in between.
-                    'award_rate_snapshot' => $this->pointsPer100(),
+                    'award_rate_snapshot' => $awardRate,
                     'reason' => 'earn',
                 ]);
                 $lockedCustomer->forceFill(['loyalty_points_cache' => $this->balance($lockedCustomer)])->save();
@@ -253,6 +264,13 @@ class LoyaltyService
             // earn: pay 400, refund 400, collect 600 (earn 6),
             // refund 100 left 3 instead of 5 for net 500.
             // Threshold policy: net ৳99 keeps no point.
+            // Legacy limitation: earn rows written before the
+            // award-rate snapshot migration (000024) have a
+            // null snapshot and their original rate is
+            // unknowable, so reconciliation falls back to the
+            // CURRENT rate. Exact only if the rate never
+            // changed since those points were earned; rows
+            // earned after the migration always snapshot.
             $rate = $earnRow === null || $earnRow->award_rate_snapshot === null ? $this->pointsPer100() : (int) $earnRow->award_rate_snapshot;
             $targetRetained = min($earned, intdiv($lockedInvoice->paid_minor_cache, 10000) * $rate);
             $targetEarnReversal = max(0, $earned - $targetRetained);
