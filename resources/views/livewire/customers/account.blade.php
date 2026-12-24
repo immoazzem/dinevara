@@ -38,7 +38,7 @@
                             {{ $bn ? 'আবার অর্ডার করুন' : 'Reorder' }}
                         </button>
                     </div>
-                    @if ($order->order_status === 'completed' && $order->payment_status_cache === 'paid' && ! in_array($order->id, $reviewedOrderIds))
+                    @if ($order->order_status === 'completed' && $order->settlement()['status'] === 'paid' && ! in_array($order->id, $reviewedOrderIds))
                         @if ($reviewOrderId === $order->id)
                             <div class="mt-3 border-t border-[var(--line)] pt-3">
                                 <div class="flex gap-1">
