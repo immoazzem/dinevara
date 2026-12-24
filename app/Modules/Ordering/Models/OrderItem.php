@@ -14,6 +14,8 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
  * @property int $qty
  * @property int $line_total_minor
  * @property string $station
+ * @property int $residual_minor transient POS residual (not a column)
+ * @property int $covered_minor transient POS coverage (not a column)
  */
 class OrderItem extends Model
 {
