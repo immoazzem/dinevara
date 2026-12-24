@@ -1,5 +1,40 @@
 # Current State
 
+Updated: 2026-12-24 (QA round 4 on PR #43, HOLD merge/deploy:
+P1-1 partial collection refunded in full keeps its collectible
+balance visible — status partially_refunded (refunded only when
+nothing collectible remains), POS outstanding lists and order
+cancellation decide by balance + payment/refund history, never
+status alone; 100/40/40 collect-remaining + closure tested.
+P1-2 item void takes the session -> order -> item hierarchy and
+the same financial guard as cancellation: invoiced items cannot
+be voided under a live bill (PG void-vs-issuance race). P1-3
+historical lineage via invoices.superseded_by_invoice_id
+(additive migration): reissue consumes, explicit repricing
+supersedes, obsolete discounts never resurrect; splits block
+unresolved historical residuals with a cashier instruction
+(policy A 557.86 preserved); POS item selection shows residual
+quantities; unmatched historical discount loss stops blank
+billing until deliberate explicit repricing. P1-4 loyalty
+attribution pinned on split/copy/reissue invoices, pinned at
+earn, refund reversal falls back to journal owner. P1-5 order
+payment status aggregates every live invoice covering the
+order incl. residual coverage; review eligibility aggregate.
+Additional: cash session row locked before cash payment/refund
+(close-vs-payment and close-vs-refund PG races, expected cash
+reconciles); complimentary-only historic invoice copied beside
+positive invoice; snapshot copy preserves VAT mode/rate +
+service-rate metadata; zero-total paid cancellation directs to
+void; discount input resets on transaction switch, deliberate
+zero preserved within transaction; takeaway policy A checkout
+keeps sibling context under crowded branch list. Locking
+hierarchy: cash session -> refund -> invoices ID order ->
+orders ID order -> customers ID order; disjoint multi-invoice
+payments spanning same orders race-tested 3x, no deadlock.
+Security unchanged: openspout advisory only, wait upstream, no
+exception, required-check settings action pending MH sudo.
+No merge/tag/deploy/Phase 3)
+
 Updated: 2026-12-23 (P2 policy A implemented on PR #43 per MH
 delegation "you know better for realworld usecase": mixed
 residual + new items now issue the exact-copy historical

@@ -121,3 +121,12 @@ all other findings still blocking. Recheck on every
 dependency update; remove immediately when a compatible fix
 arrives. No forced unsupported 5.x, no global audit bypass.
 Exception NOT applied.
+
+QA round 4 (2026-12-24): disposition re-confirmed by reviewer —
+raw CI log + lockfile show the single OpenSpout advisory
+(GHSA-84qc-g7hh-cwgg / PKSA-fzw3-cjhk-3239); symfony/yaml is
+not installed (earlier log reading corrected). MH chose WAIT
+FOR UPSTREAM: no ignore-ID, no bypass, no forced incompatible
+upgrade. Security audit stays red as the release gate; make it
+a required branch-protection check when MH completes GitHub
+sudo verification.

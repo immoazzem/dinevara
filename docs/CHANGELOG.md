@@ -1,5 +1,34 @@
 # Changelog
 
+## 2026-12-24 — QA round 4: financial-correctness blockers (PR #43)
+
+- P1-1: partial collection refunded in full (100/40/40) keeps
+  the 60 outstanding visible and collectable — invoice status
+  is partially_refunded until nothing collectible remains; POS
+  outstanding lists and cancellation use balance + history.
+- P1-2: item void locks session -> order -> item and rejects
+  items on live invoices (void/refund first); PG race vs
+  issuance never bills voided food.
+- P1-3: invoice lineage (`superseded_by_invoice_id`, additive
+  migration) — latest applicable snapshot wins, obsolete
+  discount never resurrects after explicit repricing; splits
+  block unresolved historical residuals (policy A 557.86
+  preserved) with cashier instruction; POS shows residual
+  quantities; unmatched discount loss requires deliberate
+  explicit repricing.
+- P1-4: loyalty customer pinned on split/copy/reissue and at
+  earn; refund reversal falls back to journal owner.
+- P1-5: order payment status + review eligibility aggregate
+  all live invoices covering the order incl. uncovered
+  residual.
+- Cash session locked before cash payment/refund (close races
+  reconcile expected cash); complimentary-only historic copy;
+  VAT/service snapshot metadata preserved; zero-total paid
+  cancellation directs to void; discount resets on transaction
+  switch; takeaway sibling context retained.
+- Security: openspout disposition unchanged — wait upstream,
+  no exception. HOLD merge/tag/deploy/Phase 3.
+
 ## 2026-12-23 — P2 policy A: historical reissue + separate new-items invoice
 
 - MH delegated the P2 decision ("you know better for
