@@ -31,12 +31,16 @@ class UnitConverter
             if ($packSizeMilli === null || $packSizeMilli <= 0) {
                 throw ValidationException::withMessages(['quantity' => 'This ingredient has no pack size configured.']);
             }
-            $total = $quantityMilli * $packSizeMilli;
-            if ($total % 1000 !== 0) {
+            // Reduce pack/1000 first so exact results never need
+            // an overflowing intermediate product.
+            $g = self::gcd($packSizeMilli, 1000);
+            $packReduced = intdiv($packSizeMilli, $g);
+            $denominator = intdiv(1000, $g);
+            if ($quantityMilli % $denominator !== 0) {
                 throw ValidationException::withMessages(['quantity' => 'Pack quantity does not convert exactly.']);
             }
 
-            return intdiv($total, 1000);
+            return self::checkedMultiply(intdiv($quantityMilli, $denominator), $packReduced);
         }
 
         $entry = self::FACTORS[$displayUnit] ?? null;
@@ -44,6 +48,24 @@ class UnitConverter
             throw ValidationException::withMessages(['quantity' => "Unit {$displayUnit} cannot convert to {$canonicalUnit}."]);
         }
 
-        return $quantityMilli * $entry[1];
+        return self::checkedMultiply($quantityMilli, $entry[1]);
+    }
+
+    private static function checkedMultiply(int $a, int $b): int
+    {
+        if ($a !== 0 && $b > intdiv(PHP_INT_MAX, $a)) {
+            throw ValidationException::withMessages(['quantity' => 'Quantity is too large to convert exactly.']);
+        }
+
+        return $a * $b;
+    }
+
+    private static function gcd(int $a, int $b): int
+    {
+        while ($b !== 0) {
+            [$a, $b] = [$b, $a % $b];
+        }
+
+        return $a;
     }
 }
