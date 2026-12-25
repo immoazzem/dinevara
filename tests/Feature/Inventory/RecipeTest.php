@@ -178,6 +178,7 @@ test('duplicate recipe for same product and variant is rejected', function () {
     $actions = app(RecipeActions::class);
     $actions->createRecipe($manager, $product);
     expect(fn () => $actions->createRecipe($manager, $product))->toThrow(ValidationException::class);
-    $variant = $actions->createRecipe($manager, $product, 'large');
-    expect($variant->variant_key)->toBe('large');
+    // Named variants are deferred this slice: explicitly rejected.
+    expect(fn () => $actions->createRecipe($manager, $product, 'large'))
+        ->toThrow(ValidationException::class);
 });
