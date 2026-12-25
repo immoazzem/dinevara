@@ -1,5 +1,14 @@
 # Current State
 
+Updated: 2026-12-25 (PR #44 remaining P1: recipe child mutation
+now serializes against publication — migration 000027 trigger
+locks parent version row(s) SELECT FOR UPDATE in deterministic
+id order on reparent; publish already locks the version row, so
+a child UPDATE/INSERT either commits before publication or is
+rejected after it. Genuine PG publish-vs-line-update,
+line-insert and effect-update races x3, red before, green after.
+Parent uploads; no merge/deploy/Phase 4)
+
 Updated: 2026-12-25 (PR #44 corrective, Nila REQUEST CHANGES:
 unique (tenant, product, variant) DB index + concurrent-create
 domain error; published/superseded recipe children immutable at

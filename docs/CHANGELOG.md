@@ -1,5 +1,16 @@
 # Changelog
 
+## 2026-12-25 — PR #44 remaining P1: publish/child-mutation serialization
+
+- Migration 000027: recipe child guard trigger locks parent
+  version row(s) `SELECT ... FOR UPDATE` (both parents on
+  reparent, deterministic id order) before the status check;
+  publication locks the same version row. A concurrent child
+  UPDATE/INSERT can no longer commit into a published version.
+- Genuine PostgreSQL races (publish vs line update, line
+  insert, modifier-effect update) x3 each: red before, green
+  after; mutation serialized before publication or rejected.
+
 ## 2026-12-25 — PR #44 corrective: recipe guards (Nila REQUEST CHANGES)
 
 - DB unique (tenant, product, variant); concurrent create loser
