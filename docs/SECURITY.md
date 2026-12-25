@@ -150,3 +150,21 @@ OpenSpout advisory, WAIT FOR UPSTREAM, no exception, no
 ignore-ID, no forced incompatible upgrade. Security audit
 stays red as the release gate; required branch-protection
 check still pending MH sudo verification.
+
+Exception applied (2026-12-25, MH chose option 1):
+`composer.json` `config.audit.ignore` now lists exactly one
+advisory, PKSA-fzw3-cjhk-3239 (GHSA-84qc-g7hh-cwgg). Rationale
+unchanged from the analysis above: the flaw is a memory-
+exhaustion DoS in the ODS/XLSX *readers*; Dinevara has no
+OpenSpout/import usage and Filament uses OpenSpout only as an
+XLSX writer, so the reader path is not reachable as inspected.
+No other advisory is ignored and there is no blanket bypass:
+the same audit run surfaced new predis (PKSA-9dc3-9gw5-3ypy,
+PKSA-hqv4-17sz-1xjt) and eloquent-power-joins
+(PKSA-tkkk-wfhx-zrgy) advisories, fixed by in-constraint
+updates (predis v3.8.2, eloquent-power-joins 4.4.1), after
+which `composer audit --locked` exits 0 reporting only the
+one ignored advisory. Remove the ignore and update as soon as
+Filament allows openspout 5.16.1+; recheck on every dependency
+update. Adding any untrusted ODS/XLSX import voids this
+exception until re-reviewed.

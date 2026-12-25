@@ -1,5 +1,14 @@
 # Changelog
 
+## 2026-12-25 — Documented OpenSpout audit exception (PR #43)
+
+- MH chose option 1: `config.audit.ignore` lists exactly
+  PKSA-fzw3-cjhk-3239 (reader DoS; writer-only exposure, no
+  import). Remove when Filament allows openspout 5.16.1+.
+- New predis/eloquent-power-joins advisories fixed by
+  in-constraint updates (predis v3.8.2, power-joins 4.4.1);
+  `composer audit --locked` exits 0, one ignored advisory.
+
 ## 2026-12-24 — QA round 7 bounded: collect retry idempotency, loyalty rate read-once (PR #43)
 
 - collectCashForOrder rechecks the idempotency key after the

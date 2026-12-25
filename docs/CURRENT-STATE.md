@@ -1,5 +1,7 @@
 # Current State
 
+Updated: 2026-12-25 (MH chose documented exception: composer.json config.audit.ignore lists only PKSA-fzw3-cjhk-3239 — OpenSpout reader DoS, app/Filament writer-only, no import; remove when Filament allows openspout 5.16.1+. Same audit found new predis + eloquent-power-joins advisories, fixed in-constraint: predis v3.8.2, eloquent-power-joins 4.4.1. composer audit --locked exits 0, only the one ignored advisory. Parent uploads/merges PR #43)
+
 Updated: 2026-12-24 (QA round 7 bounded on PR #43, HOLD
 merge/deploy: collectCashForOrder rechecks the idempotency
 key after the cash-session lock — concurrent same-key

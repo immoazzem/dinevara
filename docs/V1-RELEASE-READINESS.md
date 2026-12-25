@@ -52,8 +52,10 @@ authorized by technical acceptance.
   reissue (order-priority scope, red/green), voided/cancelled
   zero lines out of scope; CI audit separated into required
   "Security audit" job (still failing on openspout advisory,
-  no suppression) so Pest finishes independently; advisory
-  disposition pending MH (docs/SECURITY.md). Round 3: cancelled
+  no suppression then) so Pest finishes independently;
+  2026-12-25 MH chose documented exception — audit.ignore
+  lists only PKSA-fzw3-cjhk-3239, predis/power-joins updated
+  in-constraint, audit exits 0 (docs/SECURITY.md). Round 3: cancelled
   orders rejected by issueForOrder; cancellation requires void/
   full refund first; POS blank discount reissues historical
   share exactly (explicit 0 overrides); new complimentary line
