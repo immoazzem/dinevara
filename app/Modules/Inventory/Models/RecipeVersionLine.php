@@ -22,11 +22,21 @@ class RecipeVersionLine extends Model
     protected static function booted(): void
     {
         $guard = function (RecipeVersionLine $line) {
-            $status = RecipeVersion::withoutTenantScope()->whereKey($line->recipe_version_id)->value('status');
-            if ($status !== null && $status !== 'draft') {
+            // Membership and content lock: both the original and
+            // the target version must be drafts (reparenting a
+            // published child out, or a draft child in, is barred).
+            // The database trigger in migration 000026 enforces
+            // the same rule for bulk writes bypassing Eloquent.
+            $versionIds = array_unique(array_filter([
+                $line->getOriginal('recipe_version_id'),
+                $line->recipe_version_id,
+            ]));
+            $statuses = RecipeVersion::withoutTenantScope()->whereIn('id', $versionIds)->pluck('status');
+            if ($statuses->contains(fn ($status) => $status !== 'draft')) {
                 throw ValidationException::withMessages(['recipe_version' => 'Lines of a published recipe version are immutable.']);
             }
         };
+        static::creating($guard);
         static::updating($guard);
         static::deleting($guard);
     }
