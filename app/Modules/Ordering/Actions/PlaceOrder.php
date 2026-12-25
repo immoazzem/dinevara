@@ -6,6 +6,7 @@ use App\Modules\Customers\Models\Customer;
 use App\Modules\Floor\Models\Branch;
 use App\Modules\Floor\Models\TableSession;
 use App\Modules\Identity\Models\TenantMembership;
+use App\Modules\Inventory\Actions\RecipeActions;
 use App\Modules\Kitchen\Actions\KitchenActions;
 use App\Modules\Menu\Services\MenuService;
 use App\Modules\Ordering\Events\OrderPlaced;
@@ -15,7 +16,7 @@ use App\Support\BusinessDate;
 use App\Support\OutboxRecorder;
 use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Str as StrHelper;
+use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 
 /**
@@ -114,7 +115,7 @@ class PlaceOrder
                     'delivery_zone_id' => $type === 'delivery' ? $deliveryZone?->id : null,
                     'delivery_fee_minor' => $deliveryFeeMinor,
                     'delivery_address' => $type === 'delivery' ? $deliveryAddress : null,
-                    'tracking_token' => $channel === 'online' ? (string) StrHelper::uuid() : null,
+                    'tracking_token' => $channel === 'online' ? (string) Str::uuid() : null,
                     'channel' => $channel,
                     'type' => $type,
                     'business_date' => BusinessDate::forBranch($branch),
@@ -142,6 +143,9 @@ class PlaceOrder
                         'qty' => (int) $line['qty'],
                         'line_total_minor' => $priced['line_total_minor'],
                         'fulfilment_status' => 'queued',
+                        // Phase 3: snapshot the published recipe version
+                        // at confirmation; null = missing recipe (plan 2.2).
+                        'recipe_version_id' => RecipeActions::publishedVersionIdFor($branch->tenant_id, $product->id),
                         'station' => $product->station,
                         'note' => $line['note'] ?? null,
                     ]);
