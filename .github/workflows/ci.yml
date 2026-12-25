@@ -6,6 +6,23 @@ on:
   pull_request:
 
 jobs:
+  # Required security check, separated from the functional test
+  # jobs (QA round 2, 2026-12-23) so an advisory failure does not
+  # prevent Pest from executing. This job still FAILS on any
+  # advisory — no suppression, no ignore-id, no continue-on-error.
+  # Branch protection should require this check before merge.
+  security-audit:
+    name: Security audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.5'
+          coverage: none
+      - name: Security audit
+        run: composer audit --locked
+
   test:
     name: PHP ${{ matrix.php }} · PostgreSQL + Redis
     runs-on: ubuntu-latest
@@ -69,8 +86,6 @@ jobs:
         run: |
           php -v
           echo "PHP_RUNTIME=$(php -r 'echo PHP_VERSION;')" >> "$GITHUB_ENV"
-      - name: Security audit
-        run: composer audit --locked
       - name: Frontend production build
         run: |
           npm ci

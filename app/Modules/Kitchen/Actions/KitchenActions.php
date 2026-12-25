@@ -3,12 +3,14 @@
 namespace App\Modules\Kitchen\Actions;
 
 use App\Modules\Floor\Models\Branch;
+use App\Modules\Floor\Models\TableSession;
 use App\Modules\Kitchen\Events\TicketUpdated;
 use App\Modules\Kitchen\Models\KitchenTicket;
 use App\Modules\Kitchen\Models\KitchenTicketItem;
 use App\Modules\Menu\Models\BranchProduct;
 use App\Modules\Menu\Models\Product;
 use App\Modules\Ordering\Models\Order;
+use App\Modules\Ordering\Models\OrderItem;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 
@@ -63,10 +65,7 @@ class KitchenActions
 
     public function serveItem(KitchenTicketItem $item): KitchenTicketItem
     {
-        $item = $this->moveItem($item, 'served', ['ready'], null);
-        $item->orderItem()->firstOrFail()->forceFill(['served_at' => now()])->save();
-
-        return $item;
+        return $this->moveItem($item, 'served', ['ready'], null);
     }
 
     /** Serve every ready item of a ticket (expo "serve all"). */
@@ -110,18 +109,42 @@ class KitchenActions
     private function moveItem(KitchenTicketItem $item, string $to, array $from, ?string $stamp): KitchenTicketItem
     {
         return DB::transaction(function () use ($item, $to, $from, $stamp) {
+            // Lock hierarchy session -> order -> order item ->
+            // ticket item (QA round 5 P1-3): the old ticket-item
+            // first lock inverted issuance/voidItem's order ->
+            // item order and could deadlock KDS against billing.
+            $orderItemId = KitchenTicketItem::query()->whereKey($item->id)->value('order_item_id');
+            $orderId = OrderItem::query()->whereKey($orderItemId)->value('order_id');
+            $sessionId = Order::query()->whereKey($orderId)->value('table_session_id');
+            if ($sessionId !== null) {
+                TableSession::query()->lockForUpdate()->findOrFail($sessionId);
+            }
+            $order = Order::query()->lockForUpdate()->findOrFail($orderId);
+            $orderItem = OrderItem::query()->lockForUpdate()->findOrFail($orderItemId);
             $locked = KitchenTicketItem::query()->lockForUpdate()->findOrFail($item->id);
 
+            // Stale tickets are not actionable (QA round 5):
+            // voided items and cancelled orders reject kitchen
+            // transitions instead of resurrecting fulfilment.
+            if ($orderItem->voided_at !== null) {
+                throw ValidationException::withMessages(['status' => 'This item was voided and cannot be prepared.']);
+            }
+            if ($order->order_status === 'cancelled') {
+                throw ValidationException::withMessages(['status' => 'This order was cancelled and cannot be prepared.']);
+            }
             if (! in_array($locked->status, $from, true)) {
                 throw ValidationException::withMessages(['status' => "Cannot move a {$locked->status} kitchen item to {$to}."]);
             }
 
             $locked->forceFill(array_filter(['status' => $to, $stamp => $stamp ? now() : null]))->save();
-            $locked->orderItem()->firstOrFail()->forceFill(['fulfilment_status' => $to])->save();
+            $orderItem->forceFill(array_filter([
+                'fulfilment_status' => $to,
+                'served_at' => $to === 'served' ? now() : null,
+            ]))->save();
 
             $ticket = $locked->ticket()->firstOrFail();
             $this->rollTicket($ticket);
-            $ticket->order()->firstOrFail()->refreshFulfilment();
+            $order->refreshFulfilment();
 
             TicketUpdated::dispatch($ticket->fresh());
 

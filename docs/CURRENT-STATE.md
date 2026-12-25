@@ -1,5 +1,196 @@
 # Current State
 
+Updated: 2026-12-25 (MH chose documented exception: composer.json config.audit.ignore lists only PKSA-fzw3-cjhk-3239 — OpenSpout reader DoS, app/Filament writer-only, no import; remove when Filament allows openspout 5.16.1+. Same audit found new predis + eloquent-power-joins advisories, fixed in-constraint: predis v3.8.2, eloquent-power-joins 4.4.1. composer audit --locked exits 0, only the one ignored advisory. Parent uploads/merges PR #43)
+
+Updated: 2026-12-24 (QA round 7 bounded on PR #43, HOLD
+merge/deploy: collectCashForOrder rechecks the idempotency
+key after the cash-session lock — concurrent same-key
+retries return the winner's collected amount, exactly one
+payment, register expected exact (genuine PG race red
+loser=0, green 3x). Sibling sweep: requestRefund rechecks
+under the invoice lock; recordPayment/PlaceOrder already
+recheck/catch unique. Loyalty earn reads the award rate
+ONCE — points and award_rate_snapshot always agree under a
+concurrent settings change; later refund reconciles at the
+original rate (settings-stub regression red snapshot=5 vs
+points rate 2). Redeem/discount settings also read once.
+Legacy limitation documented: pre-000024 earn rows have null
+snapshot, original rate unknowable, refund falls back to
+current rate; local demo+test DBs and seeders hold ZERO
+legacy earn rows (checked 2026-12-24). Local: PG 342
+passed/1693 assertions (first run 23 Vite-manifest failures,
+build + rerun green), SQLite 318 passed/24 skipped/1606,
+Pint pass (286 files), Larastan clean, Playwright 56 Visual
+CI passed. Security unchanged: OpenSpout only, wait
+upstream, no exception, required-check pending MH sudo. No
+merge/tag/deploy/Phase 3)
+
+Updated: 2026-12-24 (QA round 6 bounded on PR #43, HOLD
+merge/deploy: P1 online cash collection is now ONE cash-first
+aggregate action (BillingActions::collectCashForOrder: cash
+session -> invoice IDs -> order -> branch -> customers,
+balances reselected/revalidated under lock, idempotent per
+key, bill-changed instruction instead of under-collecting);
+board wrapper no longer locks invoice/order before the cash
+lock. Genuine PG races board-vs-POS collection and
+board-vs-cash-refund 3x each: exactly one collector, no
+deadlock/double collection, register expected exact. P2
+loyalty earn reconciles to net-spend target on every later
+refund (whole 100s of net collected at award rate snapshotted
+on earn row, additive migration 000024; pay400/refund400/
+collect600/refund100 and pay1000/refund500 both retain 5;
+net 99 keeps no point; redemption restore stays proportional
+and independent). P2 mixed VAT tracking: inclusive/exclusive
+VAT summed and rendered as separate rows, snapshot totals
+unchanged. Mixed-order partially-covered even-split fixture:
+blank split blocks, normal billing exact-copies, live total
+reconciles. Local: PG 339 passed/1682 assertions, SQLite 316
+passed/23 skipped/1599, Pint pass (285 files), Larastan
+clean, Playwright 56 Visual CI passed. Security unchanged:
+OpenSpout only, wait upstream, no exception, required-check
+pending MH sudo. No merge/tag/deploy/Phase 3)
+
+Updated: 2026-12-24 (QA round 5 on PR #43, HOLD merge/deploy:
+P1-1 online collection/handover/tracking aggregate every live
+invoice by balance + residual coverage (100/40/40 collectable
+online, paid+unpaid siblings both orders, void/reissue totals
+current). P1-2 partial historical supersession BLOCKED when an
+untouched remnant carries discount value — deliberate
+whole-partition repricing or blank preservation only, no silent
+sibling discount loss (complimentary-only remnants do not
+block); policy A 557.86 intact. P1-3 lock hierarchy unified:
+kitchen session -> order -> item -> ticket item with
+voided/cancelled guards; payment cash session -> invoices ->
+orders -> branch -> customers (payment insert after branch
+lock, implicit FK KEY SHARE inversion removed; idempotency
+recheck under invoice locks); issuance session -> orders ->
+items -> branch. PG races KDS-vs-void, KDS-serve-vs-issuance,
+payment-vs-residual-issuance 3x each, no deadlock. P2: item
+void allowed after full refund (zero-net settled history,
+immutable rows); order payment cache refreshes on
+issuance/void/reissue/split and customer review UI reads
+dynamic settlement; loyalty earn is net-spend based
+(allocations minus refunds at settlement, both refund
+sequences earn equally); unmatched historical complimentary
+line retained exactly once; receipt footer null snapshot
+preserved; explicit-discount semantics documented in POS copy.
+Local: PG 332 passed/1638 assertions, SQLite 311 passed/21
+skipped/1563, Pint pass (283 files), Larastan clean,
+Playwright 56 Visual CI passed. Security unchanged: OpenSpout
+only, wait upstream, no exception, required-check pending MH
+sudo. No merge/tag/deploy/Phase 3)
+
+Updated: 2026-12-24 (QA round 4 on PR #43, HOLD merge/deploy:
+P1-1 partial collection refunded in full keeps its collectible
+balance visible — status partially_refunded (refunded only when
+nothing collectible remains), POS outstanding lists and order
+cancellation decide by balance + payment/refund history, never
+status alone; 100/40/40 collect-remaining + closure tested.
+P1-2 item void takes the session -> order -> item hierarchy and
+the same financial guard as cancellation: invoiced items cannot
+be voided under a live bill (PG void-vs-issuance race). P1-3
+historical lineage via invoices.superseded_by_invoice_id
+(additive migration): reissue consumes, explicit repricing
+supersedes, obsolete discounts never resurrect; splits block
+unresolved historical residuals with a cashier instruction
+(policy A 557.86 preserved); POS item selection shows residual
+quantities; unmatched historical discount loss stops blank
+billing until deliberate explicit repricing. P1-4 loyalty
+attribution pinned on split/copy/reissue invoices, pinned at
+earn, refund reversal falls back to journal owner. P1-5 order
+payment status aggregates every live invoice covering the
+order incl. residual coverage; review eligibility aggregate.
+Additional: cash session row locked before cash payment/refund
+(close-vs-payment and close-vs-refund PG races, expected cash
+reconciles); complimentary-only historic invoice copied beside
+positive invoice; snapshot copy preserves VAT mode/rate +
+service-rate metadata; zero-total paid cancellation directs to
+void; discount input resets on transaction switch, deliberate
+zero preserved within transaction; takeaway policy A checkout
+keeps sibling context under crowded branch list. Locking
+hierarchy: cash session -> refund -> invoices ID order ->
+orders ID order -> customers ID order; disjoint multi-invoice
+payments spanning same orders race-tested 3x, no deadlock.
+Security unchanged: openspout advisory only, wait upstream, no
+exception, required-check settings action pending MH sudo.
+No merge/tag/deploy/Phase 3)
+
+Updated: 2026-12-23 (P2 policy A implemented on PR #43 per MH
+delegation "you know better for realworld usecase": mixed
+residual + new items now issue the exact-copy historical
+reissue PLUS a separate new-items invoice atomically in one
+transaction (QA example ৳138.91 + ৳418.95 = ৳557.86; old
+behaviour D ৳573.30 retired). Explicit discount/loyalty input
+applies to the new-items invoice only when new items exist;
+with no new items it still overrides the historical snapshot
+(QA round 3 BLOCKER B preserved). Leftover residual touching
+unmatched voided history falls back to ordinary billing.
+Retry/double-submit cannot duplicate (session/item locks;
+second attempt sees no billable residual). POS shows a
+table-scoped outstanding-invoice list (every unpaid invoice
+on the selected table, uncapped, exact totals) alongside the
+branch-wide capped list; both invoices payable in either
+order, closure only when financially + fulfilment complete.
+Security decision: "Security audit" to be a required
+branch-protection check and wait for the upstream
+Filament/OpenSpout fix — no advisory exception. HOLD
+merge/deploy/tag/Phase 3 pending independent review)
+
+Updated: 2026-12-23 (QA round 3 on PR #43, HOLD merge/deploy:
+BLOCKER A — issueForOrder rejects cancelled orders under the
+order lock (takeaway + dining, chargeable + complimentary);
+cancellation is not financial settlement: cancelling an order
+on a live invoice requires void (unpaid) or full refund (paid)
+first; dining order transitions lock the session before the
+order so cancellation vs session issuance serializes (genuine
+PG race, exactly one winner). BLOCKER B — POS blank discount
+is no-override (null) so cashier void/reissue restores the
+voided discounted share exactly; explicit "0" overrides and
+bills ordinarily (Livewire POS regression). New complimentary
+items added after a void are appended once to the reissued
+receipt without changing historical totals. Loyalty P2 fixed:
+deterministic lock order (invoice rows ID order, then customer
+rows ID order, then journal/cache) in recordPayment/earn/
+reverse/void-refund; simultaneous refunds on separate invoices
+and earn/refund/redeem overlap keep loyalty_points_cache equal
+to the ledger (genuine PG races; pre-fix cache was stale at 10
+vs ledger 0). P2 math corrected by QA: A exact-copy + separate
+new invoice = ৳557.86, B recomputed single bill = ৳557.87;
+QA recommends A, MH approval pending, not implemented.
+Security: "Security audit" must be made a required check in
+branch protection (workflow comment does not enforce it) —
+pending parent/MH GitHub-settings action; default wait for
+upstream Filament/OpenSpout fix; any exception needs separate
+explicit MH approval on the exact terms in docs/SECURITY.md,
+not applied. No merge/tag/deploy/Phase 3)
+
+Updated: 2026-12-23 (QA round 2 on PR #43, HOLD merge/deploy:
+reissuance scope now prioritizes the order when supplied — a
+sibling order's complimentary line is no longer copied into a
+single-order invoice (red/green regression); voided items and
+cancelled-order items are out of reissuance scope and cancelled
+orders are not billable; CI `composer audit` moved to a separate
+required "Security audit" job that still fails on the openspout
+advisory so Pest jobs finish independently — no suppression;
+advisory verified: reader DoS fixed only in openspout 5.16.1+,
+4.x unpatched, filament/actions ^4.23 blocks upgrade, reader
+path unreachable in app/vendor — disposition pending MH, see
+docs/SECURITY.md; P2 recommendation A (৳557.86; B ৳557.87) awaiting MH
+policy approval, not implemented; no merge/tag/deploy/Phase 3)
+
+Updated: 2026-12-23 (QA corrective, PR/CI PENDING: complimentary
+zero-price lines no longer crash exact residual reissuance on
+even-split/item-split/single-order paths; payRefund locks the
+invoice row so concurrent refund payments keep cache/status/
+version/loyalty consistent — genuine PG race test; mixed
+residual+new-item discount loss reproduced with exact figures,
+policy decision pending MH; production release hold until
+independent review; no Phase 3/tag/merge; note: new
+openspout advisory PKSA-fzw3-cjhk-3239 (2026-12-23, transitive
+via filament/actions, no fixed 4.x yet, app has no ODS/XLSX
+reader usage) will fail CI `composer audit` until upstream
+fix or an MH-approved advisory ignore)
+
 Updated: 2026-12-23 (v1.0.0 released on main `ec1496a`; README
 rewritten for the public repository — v1 features, demo accounts,
 testing/CI, Phase 3 roadmap)

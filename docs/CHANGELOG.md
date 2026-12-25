@@ -1,5 +1,203 @@
 # Changelog
 
+## 2026-12-25 — Documented OpenSpout audit exception (PR #43)
+
+- MH chose option 1: `config.audit.ignore` lists exactly
+  PKSA-fzw3-cjhk-3239 (reader DoS; writer-only exposure, no
+  import). Remove when Filament allows openspout 5.16.1+.
+- New predis/eloquent-power-joins advisories fixed by
+  in-constraint updates (predis v3.8.2, power-joins 4.4.1);
+  `composer audit --locked` exits 0, one ignored advisory.
+
+## 2026-12-24 — QA round 7 bounded: collect retry idempotency, loyalty rate read-once (PR #43)
+
+- collectCashForOrder rechecks the idempotency key after the
+  cash-session lock: concurrent same-key retries return the
+  original collected amount, exactly one payment, register
+  total exact. Genuine PG race red (loser collected 0) then
+  green 3x. Sibling: requestRefund rechecks under the
+  invoice lock; recordPayment/PlaceOrder already covered.
+- Loyalty earn reads the award rate once for both points and
+  award_rate_snapshot; concurrent settings change cannot
+  split them, later refunds reconcile at the original rate.
+  Redeem/discount settings read once too. Legacy null-rate
+  earn rows (pre-000024) fall back to the current rate —
+  documented limitation; zero such rows in local demo/test
+  data or seeders.
+- Verification: PG 342/1693, SQLite 318/24 skipped/1606,
+  Pint (286 files), Larastan, Playwright 56. Security:
+  OpenSpout only, wait upstream, no exception. HOLD
+  merge/tag/deploy/Phase 3.
+
+## 2026-12-24 — QA round 6: online collection lock, loyalty net-spend, mixed VAT (PR #43)
+
+- P1: online cash collection moved into one cash-first
+  aggregate action (`collectCashForOrder`): cash session ->
+  invoice IDs -> order -> branch -> customers, balances
+  reselected/revalidated under lock, idempotent per key.
+  Board wrapper invoice/order-first locking removed. PG races
+  board-vs-POS collection and board-vs-cash-refund pass 3x:
+  no deadlock, no double collection, register expected exact.
+- P2: loyalty earn reconciles to net-spend target on every
+  later refund at the award rate snapshotted on the earn row
+  (additive migration `2026_12_24_000024`); both refund
+  sequences retain 5 points at net 500, net 99 keeps none.
+  Redemption restoration remains proportional/independent.
+- P2: online tracking sums VAT per snapshotted mode —
+  separate exclusive (+ prefix) and inclusive (included)
+  rows; snapshot totals unchanged.
+- Fixture: mixed-order partially-covered even split — blank
+  split blocks, normal billing exact-copies the voided share,
+  live total reconciles to the paisa.
+- Verification: PG 339/1682, SQLite 316/23 skipped/1599,
+  Pint (285 files), Larastan, Playwright 56. Security:
+  OpenSpout only, wait upstream, no exception. HOLD
+  merge/tag/deploy/Phase 3.
+
+## 2026-12-24 — QA round 5: online paths, partial lineage, lock inversions (PR #43)
+
+- P1-1: online collect/handover/board/tracking aggregate every
+  live invoice by outstanding balance + residual coverage —
+  partially refunded 100/40/40 collectable online, paid+unpaid
+  siblings block handover in both orders, void/reissue shows
+  current totals only.
+- P1-2: partial historical supersession blocked when the
+  untouched remnant carries discount value; cashier reprices
+  the whole affected partition deliberately or bills blank to
+  preserve it. No silent sibling discount loss/resurrection;
+  policy A 557.86 preserved.
+- P1-3: kitchen locks session -> order -> item -> ticket item
+  and rejects voided/cancelled work; payment inserts only
+  after invoice -> order -> branch locks (implicit branch FK
+  inversion removed, idempotency recheck under lock);
+  issuance pre-locks session orders before items/branch.
+  Genuine PG races (KDS vs void, KDS serve vs issuance,
+  payment vs residual issuance) pass 3x.
+- P2: item void after full refund (zero-net history immutable);
+  order payment cache refresh on issuance/void/reissue/split,
+  customer review UI dynamic; loyalty earn net-spend based,
+  sequence-independent; unmatched historical complimentary
+  retained once; footer null snapshot preserved; POS discount
+  semantics copy.
+- Verification: PG 332/1638, SQLite 311/21 skipped/1563, Pint,
+  Larastan, Playwright 56. Security: OpenSpout only, wait
+  upstream, no exception. HOLD merge/tag/deploy/Phase 3.
+
+## 2026-12-24 — QA round 4: financial-correctness blockers (PR #43)
+
+- P1-1: partial collection refunded in full (100/40/40) keeps
+  the 60 outstanding visible and collectable — invoice status
+  is partially_refunded until nothing collectible remains; POS
+  outstanding lists and cancellation use balance + history.
+- P1-2: item void locks session -> order -> item and rejects
+  items on live invoices (void/refund first); PG race vs
+  issuance never bills voided food.
+- P1-3: invoice lineage (`superseded_by_invoice_id`, additive
+  migration) — latest applicable snapshot wins, obsolete
+  discount never resurrects after explicit repricing; splits
+  block unresolved historical residuals (policy A 557.86
+  preserved) with cashier instruction; POS shows residual
+  quantities; unmatched discount loss requires deliberate
+  explicit repricing.
+- P1-4: loyalty customer pinned on split/copy/reissue and at
+  earn; refund reversal falls back to journal owner.
+- P1-5: order payment status + review eligibility aggregate
+  all live invoices covering the order incl. uncovered
+  residual.
+- Cash session locked before cash payment/refund (close races
+  reconcile expected cash); complimentary-only historic copy;
+  VAT/service snapshot metadata preserved; zero-total paid
+  cancellation directs to void; discount resets on transaction
+  switch; takeaway sibling context retained.
+- Security: openspout disposition unchanged — wait upstream,
+  no exception. HOLD merge/tag/deploy/Phase 3.
+
+## 2026-12-23 — P2 policy A: historical reissue + separate new-items invoice
+
+- MH delegated the P2 decision ("you know better for
+  realworld usecase"); policy A chosen and implemented:
+  voided-share residual reissues as an exact historical copy
+  and truly new items bill on a separate invoice under normal
+  rules, atomically in one transaction (QA example
+  ৳138.91 + ৳418.95 = ৳557.86; characterization test updated
+  from D ৳573.30).
+- Explicit POS discount/loyalty applies to the new-items
+  invoice only in the mixed case; pure-residual explicit
+  override (incl. "0") unchanged. New complimentary items
+  appear once on the new-items invoice. Leftover residual
+  touching unmatched voided history falls back to ordinary
+  billing. Retry/double-submit cannot duplicate issuance.
+- POS: table-scoped outstanding-invoice list (every unpaid
+  invoice on the selected table, uncapped, exact totals and
+  combined outstanding) next to the branch-wide capped list;
+  pay either invoice in either order; closure gated on both.
+- Security decision: required branch-protection check +
+  wait for upstream Filament/OpenSpout fix; no exception.
+  HOLD merge/deployment/tag/Phase 3 pending review.
+
+## 2026-12-23 — QA round 3: cancelled-order billing, POS discount, loyalty cache
+
+- BLOCKER A: `issueForOrder()` rejects cancelled orders under
+  the order lock (takeaway + dining). Cancellation is not
+  financial settlement — an order on a live invoice needs void
+  (unpaid) or full refund (paid) before cancellation; dining
+  transitions lock session → order so cancellation vs session
+  issuance serializes (genuine PG race, exactly one winner).
+- BLOCKER B: POS blank discount = no override (null), so
+  void/reissue through POS restores the discounted share
+  exactly; explicit "0" is an override billing ordinarily.
+  Other callers swept (OnlineCheckout already passes null).
+- New complimentary item added after a void now appears once
+  on the reissued receipt; historical totals unchanged.
+- Loyalty cache P2: deterministic lock order (invoices in ID
+  order → customers in ID order → journal/cache) across
+  payment earn, refund reversal and void refund; separate-
+  invoice refund race and earn/refund/redeem overlap keep
+  cache = ledger (pre-fix stale cache reproduced: 10 vs 0).
+- P2 math corrected: A = ৳557.86, B = ৳557.87, C = ৳515.97,
+  D (current) = ৳573.30. QA recommends A; MH approval pending,
+  not implemented. Security audit required-check enforcement
+  (branch protection) pending; exception terms documented in
+  docs/SECURITY.md, not applied. HOLD merge/deployment.
+
+## 2026-12-23 — QA round 2: sibling scope, CI audit separation, advisory analysis
+
+- Reissuance scope prioritizes the order when supplied
+  (`issueForOrder` passes session+order): a voided session
+  invoice mixing order A's chargeable item with sibling order
+  B's complimentary item is no longer copied into order A's
+  invoice. Voided items and cancelled-order items are out of
+  scope; cancelled orders are not billable. Red/green
+  regressions added; original three paths still pass.
+- CI: `composer audit --locked` moved out of the PHP test jobs
+  into a separate required "Security audit" job that still
+  fails on advisories (no suppression/ignore-id), so Pest jobs
+  finish independently.
+- openspout advisory GHSA-84qc-g7hh-cwgg verified (reader DoS,
+  fixed 5.16.1+ only, 4.x unpatched, Filament ^4.23 blocks
+  upgrade, reader path unreachable) — exposure analysis and
+  options in docs/SECURITY.md; disposition pending MH.
+- P2: QA recommends A/B (preserve voided discount snapshot,
+  A ৳557.86 / B ৳557.87 example); awaiting MH policy approval, not
+  implemented. HOLD merge/deployment; no tag/Phase 3.
+
+## 2026-12-23 — QA corrective: zero-price reissuance + refund locking
+
+- Complimentary zero-price lines on a voided invoice no longer
+  crash exact residual reissuance ("Undefined array key");
+  the voided snapshot is copied verbatim including zero lines
+  (even-split, item-split and single-order regression tests
+  through settlement and closure).
+- `payRefund()` locks the invoice row (refund → invoice lock
+  order) before refreshing payment cache/loyalty; concurrent
+  refund payments proven consistent by a genuine PostgreSQL
+  forked race test (stale `partially_refunded` reproduced
+  before the fix).
+- P2 mixed residual + new-item discount loss reproduced with
+  exact figures (voided share discount ৳14.00 / ৳15.43 with
+  service+VAT); characterization test only — discount policy
+  unchanged pending MH's decision. PR/CI PENDING.
+
 ## 2026-12-23 — PR #40 merged; time-dependent test fixed
 
 - PR #40 merged to main at `358ab53`; main CI #316 failed

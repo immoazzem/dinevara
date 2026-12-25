@@ -99,16 +99,22 @@ test('residual after a voided share plus a new order bills once, coverage exact'
     hardeningPay($branch, $invoices[0]);
     $billing->voidInvoice($invoices[1], 'Guest left', hardeningManager($tenant, $branch));
 
-    // A new order arrives; the residual no longer matches the
-    // voided share alone, so ordinary residual billing applies.
+    // A new order arrives (P2 policy A): the voided share is
+    // reissued exactly and the new item bills on a separate
+    // invoice, atomically; combined subtotal is unchanged.
     $second = app(PlaceOrder::class)->execute($branch, [['product_id' => $kebab->id, 'qty' => 1]], (string) Str::uuid(), $session->fresh());
     serveAllItems($second);
 
-    $residual = $billing->issueForSession($session->fresh());
-    expect($session->fresh()->hasCompleteFinancialCoverage())->toBeTrue()
-        ->and($residual->subtotal_minor)->toBe($invoices[1]->subtotal_minor + 38000);
+    $issued = $billing->issueForSessionInvoices($session->fresh());
+    expect($issued)->toHaveCount(2)
+        ->and($session->fresh()->hasCompleteFinancialCoverage())->toBeTrue()
+        ->and($issued[0]->subtotal_minor)->toBe($invoices[1]->subtotal_minor)
+        ->and($issued[0]->total_minor)->toBe($invoices[1]->total_minor)
+        ->and($issued[1]->subtotal_minor)->toBe(38000)
+        ->and($issued[0]->subtotal_minor + $issued[1]->subtotal_minor)->toBe($invoices[1]->subtotal_minor + 38000);
 
-    hardeningPay($branch, $residual);
+    hardeningPay($branch, $issued[0]);
+    hardeningPay($branch, $issued[1]);
     expect(app(TableSessionActions::class)->close($session->fresh(), null)->status)->toBe('closed');
 });
 

@@ -73,3 +73,98 @@ scope on every call.
   browser's component state and is rotated only in a success
   response the browser receives. A lost response therefore
   cannot turn a retry into a duplicate order.
+
+## Dependency advisory disposition — openspout (2026-12-23, QA round 2)
+
+Advisory GHSA-84qc-g7hh-cwgg / PKSA-fzw3-cjhk-3239 (high, no CVE,
+reported 2026-12-23): ODS/XLSX *readers* — unbounded attributes in
+a crafted file (`text:c` repeated spaces → `str_repeat()`; XLSX row
+`spans` → `array_fill()`) cause memory-exhaustion DoS in the reading
+process. Affected `>=3.4.0,<=5.16.0`; fixed in 5.16.1+ only — the
+3.x/4.x lines will not receive a fix.
+Source: https://github.com/openspout/openspout/security/advisories/GHSA-84qc-g7hh-cwgg
+
+Exposure in Dinevara: `openspout/openspout` v4.33.0 is transitive
+only — `filament/filament` v5.12.6 → `filament/actions` v5.12.6
+requires `openspout/openspout ^4.23`. App code has no OpenSpout,
+ExportAction/ImportAction, or ODS/XLSX usage (grep of app/, routes/,
+config/ clean; reports CSV is hand-rolled `fputcsv`). Vendor
+Filament uses OpenSpout only as an XLSX *writer*; its import path is
+CSV via league/csv. The vulnerable reader path is therefore not
+reachable as inspected. This changes only if untrusted ODS/XLSX
+import is ever added.
+
+Options: (1) preferred — wait for Filament to allow OpenSpout
+^5.16.1+ (latest Filament 5.12.7 still requires ^4.23; dry-run
+updates fail on the advisory block), then update; (2) exact,
+time-limited `policy.advisories.ignore-id` exception — requires
+explicit MH approval after this analysis, not applied; (3) forcing
+OpenSpout 5.x against Filament's constraint — not recommended
+(untested writer API). No blanket audit bypass. CI runs
+`composer audit --locked` as a separate required "Security audit"
+job that still fails on this advisory; functional Pest jobs run
+independently. Disposition pending MH.
+
+QA round 3 gate (2026-12-23): the "Security audit" job must be
+made a *required* check in GitHub branch protection now — the
+workflow comment and these docs do not enforce it. That is a
+repository-settings action for the owner/parent; until it is
+done the gate is advisory only and merge remains on HOLD.
+Default disposition: wait for a compatible upstream fix
+(Filament allowing OpenSpout ^5.16.1+). A time-limited
+exception would require separate explicit MH approval and
+must be exact: advisory PKSA-fzw3-cjhk-3239 /
+GHSA-84qc-g7hh-cwgg only, locked version 4.33.0 only, 14-day
+expiry enforced in CI, no untrusted ODS/XLSX reader path,
+reasonable process memory limit, raw audit evidence retained,
+all other findings still blocking. Recheck on every
+dependency update; remove immediately when a compatible fix
+arrives. No forced unsupported 5.x, no global audit bypass.
+Exception NOT applied.
+
+QA round 4 (2026-12-24): disposition re-confirmed by reviewer —
+raw CI log + lockfile show the single OpenSpout advisory
+(GHSA-84qc-g7hh-cwgg / PKSA-fzw3-cjhk-3239); symfony/yaml is
+not installed (earlier log reading corrected). MH chose WAIT
+FOR UPSTREAM: no ignore-ID, no bypass, no forced incompatible
+upgrade. Security audit stays red as the release gate; make it
+a required branch-protection check when MH completes GitHub
+sudo verification.
+
+QA round 5 gate (2026-12-24): raw audit still confirms exactly
+one advisory (OpenSpout GHSA-84qc-g7hh-cwgg /
+PKSA-fzw3-cjhk-3239); Symfony YAML is not installed. MH
+decision remains WAIT FOR UPSTREAM, no exception, no
+ignore-ID, no forced incompatible upgrade. Security audit
+stays red as the release gate; make it a required
+branch-protection check after MH sudo verification.
+
+QA round 6 gate (2026-12-24): disposition unchanged — single
+OpenSpout advisory, WAIT FOR UPSTREAM, no exception, no
+ignore-ID, no forced incompatible upgrade. Security audit
+stays red as the release gate; required branch-protection
+check still pending MH sudo verification.
+
+QA round 7 gate (2026-12-24): disposition unchanged — single
+OpenSpout advisory, WAIT FOR UPSTREAM, no exception, no
+ignore-ID, no forced incompatible upgrade. Security audit
+stays red as the release gate; required branch-protection
+check still pending MH sudo verification.
+
+Exception applied (2026-12-25, MH chose option 1):
+`composer.json` `config.audit.ignore` now lists exactly one
+advisory, PKSA-fzw3-cjhk-3239 (GHSA-84qc-g7hh-cwgg). Rationale
+unchanged from the analysis above: the flaw is a memory-
+exhaustion DoS in the ODS/XLSX *readers*; Dinevara has no
+OpenSpout/import usage and Filament uses OpenSpout only as an
+XLSX writer, so the reader path is not reachable as inspected.
+No other advisory is ignored and there is no blanket bypass:
+the same audit run surfaced new predis (PKSA-9dc3-9gw5-3ypy,
+PKSA-hqv4-17sz-1xjt) and eloquent-power-joins
+(PKSA-tkkk-wfhx-zrgy) advisories, fixed by in-constraint
+updates (predis v3.8.2, eloquent-power-joins 4.4.1), after
+which `composer audit --locked` exits 0 reporting only the
+one ignored advisory. Remove the ignore and update as soon as
+Filament allows openspout 5.16.1+; recheck on every dependency
+update. Adding any untrusted ODS/XLSX import voids this
+exception until re-reviewed.

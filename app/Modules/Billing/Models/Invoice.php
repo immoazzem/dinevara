@@ -25,7 +25,7 @@ class Invoice extends Model
     use BelongsToTenant;
 
     protected $fillable = [
-        'tenant_id', 'branch_id', 'table_session_id', 'order_id', 'loyalty_customer_id', 'business_date',
+        'tenant_id', 'branch_id', 'table_session_id', 'order_id', 'loyalty_customer_id', 'superseded_by_invoice_id', 'business_date',
         'invoice_no', 'status', 'subtotal_minor', 'discount_minor', 'service_charge_minor',
         'vat_minor', 'delivery_fee_minor', 'loyalty_points_redeemed', 'loyalty_discount_minor', 'total_minor', 'paid_minor_cache', 'balance_minor_cache', 'issued_at',
         'voided_at', 'void_reason', 'tenant_name_snapshot', 'branch_name_snapshot',
@@ -133,7 +133,11 @@ class Invoice extends Model
         $status = $this->status;
         if (! in_array($status, ['voided'], true)) {
             $status = match (true) {
-                $refunded > 0 && $paid === 0 => 'refunded',
+                // Refunded means nothing collectible remains: a
+                // partial collection refunded in full (100 paid
+                // 40, refunded 40) still has 60 outstanding and
+                // must stay visible/collectable (QA round 4 P1-1).
+                $refunded > 0 && $paid === 0 && $balance === 0 => 'refunded',
                 $refunded > 0 => 'partially_refunded',
                 $balance === 0 => 'paid',
                 $paid > 0 => 'partially_paid',
@@ -148,13 +152,19 @@ class Invoice extends Model
             'version' => $this->version + 1,
         ])->save();
 
-        $this->order()->first()?->forceFill([
-            'payment_status_cache' => match ($status) {
-                'paid' => 'paid',
-                'partially_paid', 'partially_refunded' => 'partially_paid',
-                'refunded' => 'refunded',
-                default => 'unpaid',
-            },
-        ])->save();
+        // Aggregate order payment status across EVERY live
+        // invoice covering the order (QA round 4 P1-5): policy A
+        // and splits put one order on several invoices, so one
+        // invoice must never write the whole order's status.
+        // Order rows are locked in ID order (deterministic
+        // hierarchy: cash session -> refund -> invoices ID order
+        // -> orders ID order -> customers ID order).
+        $orderIds = collect([$this->order_id])
+            ->merge($this->lines()->join('order_items', 'order_items.id', '=', 'invoice_lines.order_item_id')->pluck('order_items.order_id'))
+            ->filter()->unique()->sort()->values();
+        foreach ($orderIds as $orderId) {
+            $order = Order::query()->lockForUpdate()->find($orderId);
+            $order?->refreshPaymentStatusCache();
+        }
     }
 }

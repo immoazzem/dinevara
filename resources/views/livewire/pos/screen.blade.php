@@ -172,6 +172,7 @@
                 <h3 class="pos-h3">Billing</h3>
                 <label class="pos-label">Discount %</label>
                 <input wire:model="discountPercent" inputmode="decimal" placeholder="0" class="pos-input">
+                <div style="font-size:12px; color:#6e6e73; margin-top:4px;">Blank keeps any historical discount. An entered % (including 0) reprices deliberately — on mixed bills it applies to new items only.</div>
                 <label class="pos-label" style="margin-top:10px;">Customer mobile (for loyalty)</label>
                 <input wire:model="customerPhone" inputmode="tel" placeholder="01XXXXXXXXX" class="pos-input">
                 <label class="pos-label" style="margin-top:10px;">Loyalty points to redeem (100 = ৳50)</label>
@@ -188,7 +189,7 @@
                             <div style="font-size:13px; color:#6e6e73;">Split by items — assign each item to Guest 1 or 2:</div>
                             @foreach ($sessionItems as $item)
                                 <div class="pos-row">
-                                    <span style="font-size:14px;">{{ $item->name_snapshot_bn }} × {{ $item->qty }}</span>
+                                    <span style="font-size:14px;">{{ $item->name_snapshot_bn }} × {{ $item->qty }} · {{ $this->money($item->residual_minor ?? $item->line_total_minor) }}@if (($item->covered_minor ?? 0) > 0) <span style="color:#6e6e73;">(residual of {{ $this->money($item->line_total_minor) }})</span>@endif</span>
                                     <span style="display:flex; gap:6px;">
                                         <button wire:click="$set('itemGuests.{{ $item->id }}', 1)" class="pos-btn small {{ ($itemGuests[$item->id] ?? 1) === 1 ? 'active' : '' }}">Guest 1</button>
                                         <button wire:click="$set('itemGuests.{{ $item->id }}', 2)" class="pos-btn small {{ ($itemGuests[$item->id] ?? 1) === 2 ? 'active' : '' }}">Guest 2</button>
@@ -235,6 +236,25 @@
                         <button wire:click="pay" class="pos-btn primary" style="margin-top:10px;">Take payment</button>
                     @endif
                     <a href="{{ route('print.receipt', $invoice) }}" target="_blank" style="display:block; text-align:center; margin-top:10px; color:#0071e3; font-size:14px;">Print receipt</a>
+                </div>
+            @endif
+
+            @if ($session && $canViewBilling && $tableInvoices->isNotEmpty())
+                <div class="pos-section" data-testid="table-invoices">
+                    <h3 class="pos-h3">Outstanding on this table</h3>
+                    @foreach ($tableInvoices as $tableInvoice)
+                        <div class="pos-row">
+                            <span style="font-size:14px;">Invoice #{{ $tableInvoice->invoice_no }} · {{ $this->money($tableInvoice->total_minor) }} · {{ $this->money($tableInvoice->balance_minor_cache) }} due</span>
+                            @if ($invoice && $invoice->id === $tableInvoice->id)
+                                <span style="font-size:13px; color:#6e6e73;">Selected</span>
+                            @else
+                                <button wire:click="selectInvoice({{ $tableInvoice->id }})" class="pos-btn small" style="border-color:#0071e3; color:#0071e3;">Open &amp; pay</button>
+                            @endif
+                        </div>
+                    @endforeach
+                    <div style="display:flex; justify-content:space-between; font-weight:600; font-size:14px; margin-top:8px;">
+                        <span>Total outstanding</span><span>{{ $this->money($tableInvoices->sum('balance_minor_cache')) }}</span>
+                    </div>
                 </div>
             @endif
 

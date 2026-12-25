@@ -3,11 +3,13 @@
 namespace App\Modules\Ordering\Livewire;
 
 use App\Modules\Billing\Actions\BillingActions;
+use App\Modules\Billing\Models\Invoice;
 use App\Modules\Floor\Models\Branch;
 use App\Modules\Identity\RolePermissions;
 use App\Modules\Ordering\Models\Order;
 use App\Modules\Tenancy\TenantContext;
 use App\Support\BusinessDate;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Str;
 use Livewire\Attributes\Layout;
 use Livewire\Component;
@@ -43,23 +45,25 @@ class OnlineOrdersBoard extends Component
             abort(403);
         }
         $order = Order::query()->where('branch_id', $branch->id)->where('channel', 'online')->findOrFail($orderId);
-        $invoice = $order->invoices()->where('status', 'issued')->first();
-        if ($invoice === null || $invoice->balance_minor_cache < 1) {
-            $this->notice = 'Nothing to collect on this order.';
 
-            return;
-        }
-
-        app(BillingActions::class)->recordPayment(
+        // One cash-first aggregate collection in BillingActions
+        // (QA round 6 P1): the board used to lock invoice/order
+        // here and only then reach recordPayment's cash lock,
+        // inverting the POS cash-first hierarchy and deadlocking
+        // against POS collection / cash refunds on the same
+        // invoice. Balance-based selection across EVERY live
+        // invoice (round 5) now happens inside that action,
+        // revalidated under the cash lock.
+        $collected = app(BillingActions::class)->collectCashForOrder(
             $branch,
-            'cash',
-            $invoice->balance_minor_cache,
-            [$invoice->id => $invoice->balance_minor_cache],
-            'online-cash:'.$order->id.':'.Str::uuid(),
+            $order,
             app(TenantContext::class)->membership(),
-            $invoice->balance_minor_cache,
+            'online-cash:'.$order->id.':'.Str::uuid(),
         );
-        $this->notice = 'Cash collected for order #'.$order->id.'.';
+
+        $this->notice = $collected > 0
+            ? 'Cash collected for order #'.$order->id.'.'
+            : 'Nothing to collect on this order.';
     }
 
     public function complete(int $orderId): void
@@ -67,42 +71,44 @@ class OnlineOrdersBoard extends Component
         $branch = $this->authorizeBoard();
         $order = Order::query()->where('branch_id', $branch->id)->where('channel', 'online')->findOrFail($orderId);
 
-        if ($order->order_status === 'completed') {
-            $this->notice = 'Order #'.$order->id.' is already completed.';
+        // Handover aggregates every live invoice plus residual
+        // coverage under lock (QA round 5 P1-1): checking only
+        // the first non-voided invoice let a paid first invoice
+        // hide an unpaid sibling. Lock invoices (ID order),
+        // then order, then items — consistent with payment and
+        // kitchen hierarchies.
+        $this->notice = DB::transaction(function () use ($order) {
+            $invoiceIds = $order->liveInvoices()->pluck('id')->all();
+            Invoice::query()->whereIn('id', $invoiceIds)->orderBy('id')->lockForUpdate()->get();
+            $locked = Order::query()->lockForUpdate()->findOrFail($order->id);
+            $items = $locked->items()->orderBy('id')->lockForUpdate()->get();
 
-            return;
-        }
-        if ($order->order_status === 'cancelled') {
-            $this->notice = 'Order #'.$order->id.' was cancelled and cannot be completed.';
+            if ($locked->order_status === 'completed') {
+                return 'Order #'.$locked->id.' is already completed.';
+            }
+            if ($locked->order_status === 'cancelled') {
+                return 'Order #'.$locked->id.' was cancelled and cannot be completed.';
+            }
+            $unserved = $items->filter(fn ($item) => $item->voided_at === null && $item->fulfilment_status !== 'served')->count();
+            if ($unserved > 0) {
+                return 'Order #'.$locked->id.' still has items in the kitchen.';
+            }
+            $settlement = $locked->settlement();
+            if ($settlement['balance_minor'] > 0 || $settlement['uncovered_minor'] > 0) {
+                return 'Collect payment for order #'.$locked->id.' before completing it.';
+            }
 
-            return;
-        }
+            $locked->forceFill([
+                'order_status' => 'completed',
+                'fulfilment_status' => 'completed',
+                'version' => $locked->version + 1,
+            ])->save();
+            $locked->recordEvent('completed', 'membership:'.app(TenantContext::class)->membership()?->id, [
+                'handover' => $locked->type === 'delivery' ? 'delivered' : 'picked_up',
+            ]);
 
-        // Handover requires the kitchen to have finished every
-        // live item and the bill to be settled (cash on
-        // delivery/pickup is collected first).
-        $unserved = $order->items()->whereNull('voided_at')->where('fulfilment_status', '!=', 'served')->count();
-        if ($unserved > 0) {
-            $this->notice = 'Order #'.$order->id.' still has items in the kitchen.';
-
-            return;
-        }
-        $invoice = $order->invoices()->where('status', '!=', 'voided')->first();
-        if ($invoice === null || $invoice->balance_minor_cache > 0) {
-            $this->notice = 'Collect payment for order #'.$order->id.' before completing it.';
-
-            return;
-        }
-
-        $order->forceFill([
-            'order_status' => 'completed',
-            'fulfilment_status' => 'completed',
-            'version' => $order->version + 1,
-        ])->save();
-        $order->recordEvent('completed', 'membership:'.app(TenantContext::class)->membership()?->id, [
-            'handover' => $order->type === 'delivery' ? 'delivered' : 'picked_up',
-        ]);
-        $this->notice = 'Order #'.$order->id.' marked '.($order->type === 'delivery' ? 'delivered' : 'picked up').'.';
+            return 'Order #'.$locked->id.' marked '.($locked->type === 'delivery' ? 'delivered' : 'picked up').'.';
+        });
     }
 
     public function render()

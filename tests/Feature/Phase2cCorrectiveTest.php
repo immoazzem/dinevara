@@ -233,7 +233,7 @@ test('shared table loyalty needs an explicit customer and credits only them', fu
         ->and(app(LoyaltyService::class)->balance($customer))->toBe(300);
 });
 
-test('full refund reverses earn and restores redeemed points; partial refund is proportional', function () {
+test('full refund reverses earn and restores redeemed points; partial refund reconciles net spend', function () {
     [$tenant, $branch, $kacchi, $customer] = correctiveWorld();
     LoyaltyTransaction::create(['tenant_id' => $tenant->id, 'customer_id' => $customer->id, 'points_delta' => 300, 'reason' => 'earn']);
 
@@ -245,10 +245,12 @@ test('full refund reverses earn and restores redeemed points; partial refund is 
     $earned = intdiv($invoice->total_minor, 10000);
     expect(app(LoyaltyService::class)->balance($customer))->toBe(200 + $earned);
 
-    // Half refund: half the earn is clawed back, half the
-    // redeemed points restored.
+    // Half refund: earn reconciles to the net-spend target
+    // (whole ৳100s of net collected money, QA round 6), while
+    // redeemed points restore proportionally.
     correctiveRefund($branch, $invoice->fresh(), intdiv($invoice->total_minor, 2));
-    $expectedAfterHalf = 200 + $earned - intdiv($earned * intdiv($invoice->total_minor, 2), $invoice->total_minor)
+    $retained = intdiv($invoice->total_minor - intdiv($invoice->total_minor, 2), 10000);
+    $expectedAfterHalf = 200 + $retained
         + intdiv(100 * intdiv($invoice->total_minor, 2), $invoice->total_minor);
     expect(app(LoyaltyService::class)->balance($customer))->toBe($expectedAfterHalf)
         ->and($invoice->fresh()->balance_minor_cache)->toBe(0);

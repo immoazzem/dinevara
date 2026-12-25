@@ -4,6 +4,7 @@ namespace App\Modules\Pos\Livewire;
 
 use App\Modules\Billing\Actions\BillingActions;
 use App\Modules\Billing\Models\Invoice;
+use App\Modules\Billing\Models\InvoiceLine;
 use App\Modules\Customers\Models\Customer;
 use App\Modules\Floor\Actions\TableSessionActions;
 use App\Modules\Floor\Models\Branch;
@@ -124,6 +125,12 @@ class PosScreen extends Component
     {
         $this->customerPhone = '';
         $this->loyaltyPoints = '';
+        // Discount input belongs to one transaction too: a
+        // percentage typed for one table must never reprice the
+        // next. Blank resets on every switch; a deliberate "0"
+        // is preserved within its transaction until then
+        // (QA round 4).
+        $this->discountPercent = '';
     }
 
     private function membership(): ?TenantMembership
@@ -387,11 +394,11 @@ class PosScreen extends Component
         try {
             if ($this->mode === 'takeaway') {
                 $order = Order::query()->findOrFail($this->lastOrderId);
-                $invoice = app(BillingActions::class)->issueForOrder($order, $discountBp, null, null, $loyaltyPoints);
+                $invoices = app(BillingActions::class)->issueForOrderInvoices($order, $discountBp, null, null, $loyaltyPoints);
             } else {
                 $session = TableSession::query()->findOrFail($this->sessionId);
                 $this->ensureBillRequested($session);
-                $invoice = app(BillingActions::class)->issueForSession($session->fresh(), $discountBp, null, null, $loyaltyPoints, $this->loyaltyCustomer());
+                $invoices = app(BillingActions::class)->issueForSessionInvoices($session->fresh(), $discountBp, null, null, $loyaltyPoints, $this->loyaltyCustomer());
             }
         } catch (ValidationException $e) {
             $this->message = collect($e->errors())->flatten()->first() ?? 'Billing failed.';
@@ -401,8 +408,18 @@ class PosScreen extends Component
         // The invoice now pins its loyalty customer; the entered
         // phone/points must not leak into the next bill.
         $this->clearCustomerState();
-        $this->selectInvoice($invoice->id);
-        $this->message = 'Invoice #'.$invoice->invoice_no.' issued: '.$this->money($invoice->total_minor);
+        $this->selectInvoice($invoices[0]->id);
+        if (count($invoices) === 1) {
+            $this->message = 'Invoice #'.$invoices[0]->invoice_no.' issued: '.$this->money($invoices[0]->total_minor);
+        } else {
+            // P2 policy A: historical reissue + new-items invoice.
+            // Name every invoice and the combined total so the
+            // cashier collects both; the table invoice list below
+            // shows each outstanding balance.
+            $parts = array_map(fn (Invoice $i) => '#'.$i->invoice_no.' '.$this->money($i->total_minor), $invoices);
+            $total = array_sum(array_map(fn (Invoice $i) => $i->total_minor, $invoices));
+            $this->message = count($invoices).' invoices issued: '.implode(' + ', $parts).' = '.$this->money($total).'. Pay each below.';
+        }
     }
 
     public function splitEvenly(): void
@@ -416,20 +433,46 @@ class PosScreen extends Component
         $session = TableSession::query()->findOrFail($this->sessionId);
         $this->guardBranch((int) $session->branch_id);
         $this->ensureBillRequested($session);
-        $invoices = app(BillingActions::class)->splitEvenly($session->fresh(), max(2, $this->splitCount), $this->discountBp());
+        try {
+            $invoices = app(BillingActions::class)->splitEvenly($session->fresh(), max(2, $this->splitCount), $this->discountBp());
+        } catch (ValidationException $e) {
+            $this->message = collect($e->errors())->flatten()->first() ?? 'Split failed.';
+
+            return;
+        }
         $this->selectInvoice($invoices[0]->id);
         $this->message = 'Split into '.count($invoices).' invoices. Pay each below.';
     }
 
-    /** Session items not yet on a non-voided invoice. */
+    /**
+     * Session items with billable residual, including partially
+     * covered items (QA round 4): each clone carries
+     * residual_minor so item selection exposes exactly what is
+     * left to bill, never the original line total.
+     */
     private function billableItems(TableSession $session)
     {
-        return OrderItem::query()
+        $items = OrderItem::query()
             ->whereHas('order', fn ($q) => $q->where('table_session_id', $session->id)->where('order_status', '!=', 'cancelled'))
-            ->where('fulfilment_status', '!=', 'voided')
-            ->whereDoesntHave('invoiceLines', fn ($q) => $q->whereHas('invoice', fn ($q2) => $q2->where('status', '!=', 'voided')))
+            ->whereNull('voided_at')
             ->orderBy('id')
             ->get();
+        $covered = InvoiceLine::query()
+            ->whereIn('order_item_id', $items->pluck('id'))
+            ->whereHas('invoice', fn ($q) => $q->where('status', '!=', 'voided'))
+            ->groupBy('order_item_id')
+            ->selectRaw('order_item_id, SUM(line_total_minor) as covered_minor')
+            ->pluck('covered_minor', 'order_item_id');
+
+        return $items->map(function (OrderItem $item) use ($covered) {
+            $clone = clone $item;
+            $clone->residual_minor = max(0, (int) $item->line_total_minor - (int) ($covered[$item->id] ?? 0));
+            $clone->covered_minor = (int) ($covered[$item->id] ?? 0);
+
+            return $clone;
+        })->filter(fn (OrderItem $item) => $item->residual_minor > 0
+            || ((int) $item->line_total_minor === 0 && $item->covered_minor === 0 && ! $item->invoiceLines()->whereHas('invoice', fn ($q) => $q->where('status', '!=', 'voided'))->exists()))
+            ->values();
     }
 
     public function splitByItems(): void
@@ -442,8 +485,14 @@ class PosScreen extends Component
         }
         $session = TableSession::query()->findOrFail($this->sessionId);
         $this->guardBranch((int) $session->branch_id);
+        $billable = $this->billableItems($session);
+        if ($billable->contains(fn ($item) => $item->covered_minor > 0 && $item->residual_minor < (int) $item->line_total_minor)) {
+            $this->message = 'Some items are partially covered by an earlier invoice (residual shown per item). Issue the normal bill for the residual instead of splitting by items.';
+
+            return;
+        }
         $groups = [1 => [], 2 => []];
-        foreach ($this->billableItems($session) as $item) {
+        foreach ($billable as $item) {
             $groups[(int) ($this->itemGuests[$item->id] ?? 1)][] = $item->id;
         }
         if ($groups[1] === [] || $groups[2] === []) {
@@ -452,7 +501,13 @@ class PosScreen extends Component
             return;
         }
         $this->ensureBillRequested($session);
-        $invoices = app(BillingActions::class)->splitByItems($session->fresh(), array_values($groups), $this->discountBp());
+        try {
+            $invoices = app(BillingActions::class)->splitByItems($session->fresh(), array_values($groups), $this->discountBp());
+        } catch (ValidationException $e) {
+            $this->message = collect($e->errors())->flatten()->first() ?? 'Split failed.';
+
+            return;
+        }
         $this->selectInvoice($invoices[0]->id);
         $this->message = 'Split by items into '.count($invoices).' invoices.';
     }
@@ -530,6 +585,21 @@ class PosScreen extends Component
         // invoice (no table session) never touches a table, and
         // a dine-in invoice acts on its own session only.
         if ($invoice->table_session_id === null) {
+            // Policy A takeaway: sibling invoices for the same
+            // order may still be outstanding — never clear the
+            // checkout context while they remain unpaid, even
+            // when the branch-wide list is crowded (QA round 4).
+            $sibling = $invoice->order_id ? Invoice::query()
+                ->where('order_id', $invoice->order_id)
+                ->where('status', '!=', 'voided')
+                ->where('balance_minor_cache', '>', 0)
+                ->orderBy('id')->first() : null;
+            if ($sibling) {
+                $this->message = 'Payment recorded.'.$change.' Another invoice for this order is still open: #'.$sibling->invoice_no.' '.$this->money($sibling->balance_minor_cache).' due.';
+                $this->selectInvoice($sibling->id);
+
+                return;
+            }
             $this->message = 'Paid.'.$change;
             $this->invoiceId = null;
             $this->sessionId = null;
@@ -640,10 +710,17 @@ class PosScreen extends Component
         return $selection;
     }
 
-    private function discountBp(): int
+    /**
+     * Blank discount means "no override" (null): billing may then
+     * reissue a voided invoice's historical discount exactly.
+     * An explicit "0" is a real override at 0% and bills
+     * ordinarily (QA round 3, BLOCKER B — blank previously passed
+     * integer 0 and silently bypassed historical reissue).
+     */
+    private function discountBp(): ?int
     {
         if (trim($this->discountPercent) === '') {
-            return 0;
+            return null;
         }
         try {
             // Percent with up to 2 decimals maps exactly to basis points.
@@ -711,18 +788,27 @@ class PosScreen extends Component
             }
         }
 
+        // Outstanding = actual balance, not status (QA round 4
+        // P1-1): partially_refunded invoices with money still
+        // collectible must never vanish from the cashier flow.
         $openInvoices = $branch
-            ? Invoice::query()->where('branch_id', $branch->id)->whereIn('status', ['issued', 'partially_paid'])->latest('id')->limit(10)->get()
+            ? Invoice::query()->where('branch_id', $branch->id)->where('status', '!=', 'voided')->where('balance_minor_cache', '>', 0)->latest('id')->limit(10)->get()
+            : collect();
+        // Table-scoped outstanding invoices (P2 policy A): EVERY
+        // unpaid invoice on the selected table/session, oldest
+        // first, never capped — the branch-wide list above is
+        // capped at 10 and must not be the only way to reach a
+        // table's second invoice.
+        $tableInvoices = $session && $this->canViewBilling() && $this->branchPermitted((int) $session->branch_id)
+            ? Invoice::query()->where('table_session_id', $session->id)
+                ->where('status', '!=', 'voided')
+                ->where('balance_minor_cache', '>', 0)
+                ->orderBy('id')->get()
             : collect();
         $recentPaid = $branch
             ? Invoice::query()->where('branch_id', $branch->id)->whereIn('status', ['paid', 'partially_refunded', 'refunded'])->latest('id')->limit(5)->get()
             : collect();
-        $sessionItems = $session
-            ? OrderItem::query()
-                ->whereHas('order', fn ($q) => $q->where('table_session_id', $session->id)->where('order_status', '!=', 'cancelled'))
-                ->where('fulfilment_status', '!=', 'voided')
-                ->get()
-            : collect();
+        $sessionItems = $session ? $this->billableItems($session) : collect();
         $membership = app(TenantContext::class)->membership();
 
         return view('livewire.pos.screen', [
@@ -735,6 +821,7 @@ class PosScreen extends Component
             'pickerProduct' => $pickerProduct,
             'pickerGroups' => $pickerGroups,
             'openInvoices' => $openInvoices,
+            'tableInvoices' => $tableInvoices,
             'recentPaid' => $recentPaid,
             'sessionItems' => $sessionItems,
             'canOverride' => in_array($membership?->role, ['owner', 'manager'], true),

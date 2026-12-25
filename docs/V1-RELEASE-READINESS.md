@@ -31,16 +31,67 @@ authorized by technical acceptance.
   (CI runs #311/#312 green); defect found by independent
   review of `cecef2f`: served uninvoiced items could close
   normally; restored T1 QR payment journey accepted
-- [ ] V1 release-hardening PR merged and CI-green —
-  PR #40, CI run #314 (`51115072320`) green, awaiting owner approval to merge; covers voided
+- [x] V1 release-hardening PR merged and CI-green —
+  PR #40 merged `358ab53` (CI #314/#315 green; peak-hours
+  time-dependent test fixed in PR #41, main CI #319 green);
+  covers voided
   even-split recovery by exact residual reissuance,
   refunded-invoice immutability (no void with payment/
   refund history), session-first lock order in
   `issueForOrder()`, FloorMergeTest stabilization, and a QR
   order_item_id → invoice-line integration assertion.
-  Do not merge without MH approval; v1.0.0 not tagged yet
-- [ ] Tag the merged v1 release (e.g. `v1.0.0`) after the
-  final merge; keep PRs, audits and evidence preserved
+- [x] Tag the merged v1 release — `v1.0.0` published
+  2026-12-23 on main `ec1496a`; professional README merged
+  in PR #42 (`78fe2cb`), main CI #321 green
+- [ ] QA corrective (2026-12-23) merged and CI-green —
+  PR #43, HOLD merge/deployment per QA round 7;
+  complimentary zero-price reissuance crash fixed on
+  even-split/item-split/single-order paths, payRefund invoice
+  locking with genuine PG race test; round 2: sibling-order
+  complimentary line no longer copied into single-order
+  reissue (order-priority scope, red/green), voided/cancelled
+  zero lines out of scope; CI audit separated into required
+  "Security audit" job (still failing on openspout advisory,
+  no suppression then) so Pest finishes independently;
+  2026-12-25 MH chose documented exception — audit.ignore
+  lists only PKSA-fzw3-cjhk-3239, predis/power-joins updated
+  in-constraint, audit exits 0 (docs/SECURITY.md). Round 3: cancelled
+  orders rejected by issueForOrder; cancellation requires void/
+  full refund first; POS blank discount reissues historical
+  share exactly (explicit 0 overrides); new complimentary line
+  preserved on reissue; loyalty cache lock order fixed with PG
+  races (cache = ledger). P2 policy A implemented per MH
+  delegation (exact-copy reissue + separate new-items invoice,
+  ৳557.86 example; explicit discount on new items only;
+  table-scoped POS outstanding list). Security decision:
+  required branch-protection check + wait upstream, no
+  exception (settings action still pending). Round 4:
+  partial-collection refund visibility (balance/history),
+  item-void financial guard + lock hierarchy, historical
+  lineage (superseded_by_invoice_id) + split bypass block,
+  loyalty attribution pinning, aggregate order payment status
+  + review eligibility, cash close races, complimentary-only
+  historic copy, snapshot metadata, zero-total void direction,
+  discount reset, takeaway sibling context — all red-first
+  with PG race evidence. Round 5: online aggregate
+  collection/handover/tracking, partial-supersession block,
+  kitchen + payment/branch lock hierarchy with PG races,
+  net-spend loyalty, cache refresh on issuance/void, footer
+  null + complimentary retention. Round 6: online collection
+  single cash-first aggregate action (board-vs-POS and
+  board-vs-refund PG races 3x, no deadlock/double collect),
+  loyalty net-spend reconciliation at snapshotted award rate,
+  mixed VAT-mode tracking rows, mixed-order partially-covered
+  even-split fixture (PG 339/1682 local). Round 7 bounded:
+  collectCashForOrder same-key concurrent retry returns the
+  original amount (recheck after cash lock, PG race 3x),
+  requestRefund recheck under invoice lock; loyalty earn
+  award rate read once (points = snapshot under settings
+  change, refund at original rate), legacy null-rate
+  fallback documented with zero legacy rows locally
+  (PG 342/1693 local). No
+  Phase 3, deployment, tag or merge until independent review
+  of the new head
 
 ## B. Infrastructure decisions (MH approval required)
 
