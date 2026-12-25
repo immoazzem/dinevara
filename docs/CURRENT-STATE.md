@@ -1,5 +1,21 @@
 # Current State
 
+Updated: 2026-12-25 (PR #44 corrective, Nila REQUEST CHANGES:
+unique (tenant, product, variant) DB index + concurrent-create
+domain error; published/superseded recipe children immutable at
+DB trigger level incl. inserts, reparent original+target and bulk
+writes, pinned order composition tested; named-variant recipes
+explicitly REJECTED this slice — no variant selection on order
+lines yet; order recipe snapshots resolve in ONE query, publish
+race pins one composition; modifier effects must apply to the
+recipe product or its category (MenuService scope), incompatible
+clone rejected not remapped; UnitConverter checked exact
+arithmetic, overflow rejected. Security: MH option 1
+2026-12-25, exception exactly PKSA-fzw3-cjhk-3239 / openspout
+4.33.0, expires 2027-01-08, enforced fail-closed by
+scripts/security-audit.sh in CI. Parent uploads; no
+merge/deploy/Phase 4)
+
 Updated: 2026-12-25 (Phase 3 implementation authorized by MH;
 P3-01a ingredients & recipes backend slice: ingredients,
 recipes, immutable recipe_versions with draft->published->

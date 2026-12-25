@@ -88,7 +88,9 @@ not a by-product.
 
 - `ingredients` (tenant, canonical_unit, display units,
   pack size, active)
-- `recipes` (tenant, product_id, variant_key nullable,
+- `recipes` (tenant, product_id, variant_key nullable —
+  named variants deferred/rejected in P3-01a until order lines
+  carry variant selection; default variant only,
   current_version_id)
 - `recipe_versions` (recipe_id, version_no, status
   draft/published/superseded, published_by, published_at,

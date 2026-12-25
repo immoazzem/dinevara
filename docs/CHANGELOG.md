@@ -1,5 +1,19 @@
 # Changelog
 
+## 2026-12-25 — PR #44 corrective: recipe guards (Nila REQUEST CHANGES)
+
+- DB unique (tenant, product, variant); concurrent create loser
+  gets the domain error. Published/superseded children immutable
+  via DB triggers (insert/reparent/bulk), not only Eloquent.
+- Named-variant recipes explicitly rejected this slice (order
+  lines have no variant selection); default recipe only.
+- Order recipe snapshots: one query per order; concurrent
+  publish cannot mix versions inside one order.
+- Modifier effects validated against product/category scope;
+  incompatible clone rejected. UnitConverter overflow-checked.
+- OpenSpout exception scoped/expiring: PKSA-fzw3-cjhk-3239,
+  openspout 4.33.0, expires 2027-01-08, CI-enforced.
+
 ## 2026-12-25 — Phase 3 P3-01a: ingredients & immutable recipes
 
 - MH authorized Phase 3 implementation. Backend slice per
