@@ -1,5 +1,23 @@
 # Changelog
 
+## 2026-12-25 — Phase 3 P3-01a: ingredients & immutable recipes
+
+- MH authorized Phase 3 implementation. Backend slice per
+  PHASE-3-PLAN sections 1-2: ingredients (canonical g/ml/pcs,
+  pack size), recipes per product+variant, recipe versions
+  draft->published->superseded with published immutability
+  enforced in models and a one-published partial unique
+  index, version lines (milli quantities, wastage bp),
+  modifier recipe effects versioned with the version, exact
+  integer unit conversion, recipe cloning.
+- Order confirmation snapshots recipe_version_id in PlaceOrder
+  (POS, QR and online all flow through it); missing recipe
+  snapshots null and stays sellable. Theoretical cost
+  snapshot stays null (incomplete) until reference costs
+  exist in P3-02/03.
+- inventory.recipes.manage: owner/manager only (plan 10.4).
+  Admin recipe editor UI is the next slice.
+
 ## 2026-12-25 — Documented OpenSpout audit exception (PR #43)
 
 - MH chose option 1: `config.audit.ignore` lists exactly
