@@ -14,6 +14,8 @@ use App\Modules\Floor\Models\DiningTable;
 use App\Modules\Floor\Models\TableSession;
 use App\Modules\Identity\Models\TenantMembership;
 use App\Modules\Identity\Models\User;
+use App\Modules\Inventory\Actions\RecipeActions;
+use App\Modules\Inventory\Models\Recipe;
 use App\Modules\Kitchen\Actions\KitchenActions;
 use App\Modules\Kitchen\Models\KitchenTicketItem;
 use App\Modules\Menu\Models\Category;
@@ -126,7 +128,7 @@ afterEach(function () {
     // Committed concurrency data must not leak into other tests:
     // delete the whole tenant in FK-safe order.
     DB::commit();
-    foreach (['service_requests', 'kitchen_ticket_items', 'kitchen_tickets', 'order_item_modifiers', 'order_items', 'orders', 'table_session_events', 'table_sessions', 'tables', 'branch_products', 'products', 'categories', 'tenant_settings', 'branches'] as $table) {
+    foreach (['service_requests', 'kitchen_ticket_items', 'kitchen_tickets', 'order_item_modifiers', 'order_items', 'orders', 'recipe_versions', 'recipe_version_lines', 'modifier_recipe_effects', 'recipes', 'ingredients', 'table_session_events', 'table_sessions', 'tables', 'branch_products', 'products', 'categories', 'tenant_settings', 'branches'] as $table) {
         if (Schema::hasTable($table) && Schema::hasColumn($table, 'tenant_id')) {
             DB::table($table)->where('tenant_id', $tenantId)->delete();
         }
@@ -1112,4 +1114,93 @@ test('concurrent same-key collect cash retries return original amount exactly on
         ->and(DB::table('payments')->where('idempotency_key', $key)->count())->toBe(1)
         ->and($invoice->fresh()->balance_minor_cache)->toBe(0)
         ->and($cashSession->fresh()->expectedCashMinor())->toBe(100000 + $invoice->total_minor);
+});
+
+/**
+ * PR #44 corrective race: concurrent createRecipe for the same
+ * product — the unique (tenant, product, variant) index admits
+ * exactly one; the loser gets the domain ValidationException,
+ * never a raw SQL error or a duplicate row.
+ */
+test('concurrent recipe create yields exactly one recipe', function () {
+    [$tenant, $table, $kacchi] = concurrencyWorld();
+    $branch = $table->branch;
+    $manager = concurrencyManager($tenant, $branch);
+
+    DB::statement('CREATE OR REPLACE FUNCTION dinevara_recipe_create_sleep() RETURNS trigger AS $$ BEGIN PERFORM pg_sleep(0.3); RETURN NEW; END; $$ LANGUAGE plpgsql');
+    DB::statement('DROP TRIGGER IF EXISTS dinevara_recipe_create_sleep ON recipes');
+    DB::statement('CREATE TRIGGER dinevara_recipe_create_sleep BEFORE INSERT ON recipes FOR EACH ROW EXECUTE FUNCTION dinevara_recipe_create_sleep()');
+
+    try {
+        $results = runConcurrently(2, function () use ($tenant, $kacchi, $manager) {
+            app(TenantContext::class)->set($tenant->fresh());
+            try {
+                $recipe = app(RecipeActions::class)->createRecipe($manager->fresh(), $kacchi->fresh());
+
+                return 'created:'.$recipe->id;
+            } catch (ValidationException) {
+                return 'rejected';
+            }
+        });
+    } finally {
+        DB::statement('DROP TRIGGER IF EXISTS dinevara_recipe_create_sleep ON recipes');
+        DB::statement('DROP FUNCTION IF EXISTS dinevara_recipe_create_sleep()');
+    }
+
+    sort($results);
+    expect($results[1])->toBe('rejected')
+        ->and($results[0])->toStartWith('created:')
+        ->and(Recipe::withoutTenantScope()->where('tenant_id', $tenant->id)->where('product_id', $kacchi->id)->count())->toBe(1);
+});
+
+/**
+ * PR #44 corrective race: publish v2 concurrently with placing a
+ * multi-line order for the same product. One-query snapshot
+ * resolution pins ONE composition: every item carries v1 or
+ * every item carries v2, never a mix.
+ */
+test('concurrent publish never mixes recipe versions inside one order', function () {
+    [$tenant, $table, $kacchi] = concurrencyWorld();
+    $branch = $table->branch;
+    $manager = concurrencyManager($tenant, $branch);
+    $actions = app(RecipeActions::class);
+    $rice = $actions->createIngredient($manager, ['name_en' => 'Rice', 'canonical_unit' => 'g']);
+    $recipe = $actions->createRecipe($manager, $kacchi);
+    $v1 = $actions->publish($manager, $actions->createDraft($manager, $recipe, [['ingredient_id' => $rice->id, 'quantity_milli' => 180_000]]));
+    $v2draft = $actions->createDraft($manager, $recipe, [['ingredient_id' => $rice->id, 'quantity_milli' => 200_000]]);
+    $key = 'recipe-publish-race-'.uniqid();
+
+    // Amplify: slow order item inserts so the publish lands
+    // mid-placement; per-line resolution would mix versions.
+    DB::statement('CREATE OR REPLACE FUNCTION dinevara_order_item_sleep() RETURNS trigger AS $$ BEGIN PERFORM pg_sleep(0.2); RETURN NEW; END; $$ LANGUAGE plpgsql');
+    DB::statement('DROP TRIGGER IF EXISTS dinevara_order_item_sleep ON order_items');
+    DB::statement('CREATE TRIGGER dinevara_order_item_sleep BEFORE INSERT ON order_items FOR EACH ROW EXECUTE FUNCTION dinevara_order_item_sleep()');
+
+    try {
+        $results = runConcurrently(2, function ($i) use ($tenant, $branch, $kacchi, $manager, $v2draft, $key) {
+            app(TenantContext::class)->set($tenant->fresh());
+            if ($i === 0) {
+                $order = app(PlaceOrder::class)->execute($branch->fresh(), [
+                    ['product_id' => $kacchi->id, 'qty' => 1],
+                    ['product_id' => $kacchi->id, 'qty' => 1],
+                    ['product_id' => $kacchi->id, 'qty' => 1],
+                ], $key);
+
+                return 'order:'.$order->id;
+            }
+            usleep(150_000);
+            app(RecipeActions::class)->publish($manager->fresh(), $v2draft->fresh());
+
+            return 'published';
+        });
+    } finally {
+        DB::statement('DROP TRIGGER IF EXISTS dinevara_order_item_sleep ON order_items');
+        DB::statement('DROP FUNCTION IF EXISTS dinevara_order_item_sleep()');
+    }
+
+    expect($results)->toContain('published');
+    $order = Order::query()->where('idempotency_key', $key)->firstOrFail();
+    $pinned = $order->items->pluck('recipe_version_id')->unique()->values()->all();
+    expect($pinned)->toHaveCount(1)
+        ->and($pinned[0])->toBeIn([$v1->id, $v2draft->id]);
 });
