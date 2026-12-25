@@ -130,6 +130,14 @@ class PlaceOrder
                     'placed_at' => now(),
                 ]);
 
+                // One query resolves every line's recipe snapshot,
+                // so the order pins one consistent composition even
+                // if a publish commits mid-placement.
+                $recipeVersionIds = RecipeActions::publishedVersionIdsFor(
+                    $branch->tenant_id,
+                    array_map(fn ($line) => (int) $line['product_id'], $lines),
+                );
+
                 foreach ($lines as $line) {
                     $priced = $this->menu->priceLine($branch, (int) $line['product_id'], (int) $line['qty'], $line['modifiers'] ?? []);
                     $product = $priced['product'];
@@ -145,7 +153,7 @@ class PlaceOrder
                         'fulfilment_status' => 'queued',
                         // Phase 3: snapshot the published recipe version
                         // at confirmation; null = missing recipe (plan 2.2).
-                        'recipe_version_id' => RecipeActions::publishedVersionIdFor($branch->tenant_id, $product->id),
+                        'recipe_version_id' => $recipeVersionIds[$product->id] ?? null,
                         'station' => $product->station,
                         'note' => $line['note'] ?? null,
                     ]);
