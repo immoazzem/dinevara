@@ -6,6 +6,7 @@ use App\Modules\Customers\Models\Customer;
 use App\Modules\Floor\Models\Branch;
 use App\Modules\Floor\Models\TableSession;
 use App\Modules\Identity\Models\TenantMembership;
+use App\Modules\Inventory\Actions\RecipeActions;
 use App\Modules\Kitchen\Actions\KitchenActions;
 use App\Modules\Menu\Services\MenuService;
 use App\Modules\Ordering\Events\OrderPlaced;
@@ -15,7 +16,7 @@ use App\Support\BusinessDate;
 use App\Support\OutboxRecorder;
 use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Str as StrHelper;
+use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 
 /**
@@ -114,7 +115,7 @@ class PlaceOrder
                     'delivery_zone_id' => $type === 'delivery' ? $deliveryZone?->id : null,
                     'delivery_fee_minor' => $deliveryFeeMinor,
                     'delivery_address' => $type === 'delivery' ? $deliveryAddress : null,
-                    'tracking_token' => $channel === 'online' ? (string) StrHelper::uuid() : null,
+                    'tracking_token' => $channel === 'online' ? (string) Str::uuid() : null,
                     'channel' => $channel,
                     'type' => $type,
                     'business_date' => BusinessDate::forBranch($branch),
@@ -129,6 +130,14 @@ class PlaceOrder
                     'placed_at' => now(),
                 ]);
 
+                // One query resolves every line's recipe snapshot,
+                // so the order pins one consistent composition even
+                // if a publish commits mid-placement.
+                $recipeVersionIds = RecipeActions::publishedVersionIdsFor(
+                    $branch->tenant_id,
+                    array_map(fn ($line) => (int) $line['product_id'], $lines),
+                );
+
                 foreach ($lines as $line) {
                     $priced = $this->menu->priceLine($branch, (int) $line['product_id'], (int) $line['qty'], $line['modifiers'] ?? []);
                     $product = $priced['product'];
@@ -142,6 +151,9 @@ class PlaceOrder
                         'qty' => (int) $line['qty'],
                         'line_total_minor' => $priced['line_total_minor'],
                         'fulfilment_status' => 'queued',
+                        // Phase 3: snapshot the published recipe version
+                        // at confirmation; null = missing recipe (plan 2.2).
+                        'recipe_version_id' => $recipeVersionIds[$product->id] ?? null,
                         'station' => $product->station,
                         'note' => $line['note'] ?? null,
                     ]);

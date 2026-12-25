@@ -1,5 +1,48 @@
 # Changelog
 
+## 2026-12-25 — PR #44 remaining P1: publish/child-mutation serialization
+
+- Migration 000027: recipe child guard trigger locks parent
+  version row(s) `SELECT ... FOR UPDATE` (both parents on
+  reparent, deterministic id order) before the status check;
+  publication locks the same version row. A concurrent child
+  UPDATE/INSERT can no longer commit into a published version.
+- Genuine PostgreSQL races (publish vs line update, line
+  insert, modifier-effect update) x3 each: red before, green
+  after; mutation serialized before publication or rejected.
+
+## 2026-12-25 — PR #44 corrective: recipe guards (Nila REQUEST CHANGES)
+
+- DB unique (tenant, product, variant); concurrent create loser
+  gets the domain error. Published/superseded children immutable
+  via DB triggers (insert/reparent/bulk), not only Eloquent.
+- Named-variant recipes explicitly rejected this slice (order
+  lines have no variant selection); default recipe only.
+- Order recipe snapshots: one query per order; concurrent
+  publish cannot mix versions inside one order.
+- Modifier effects validated against product/category scope;
+  incompatible clone rejected. UnitConverter overflow-checked.
+- OpenSpout exception scoped/expiring: PKSA-fzw3-cjhk-3239,
+  openspout 4.33.0, expires 2027-01-08, CI-enforced.
+
+## 2026-12-25 — Phase 3 P3-01a: ingredients & immutable recipes
+
+- MH authorized Phase 3 implementation. Backend slice per
+  PHASE-3-PLAN sections 1-2: ingredients (canonical g/ml/pcs,
+  pack size), recipes per product+variant, recipe versions
+  draft->published->superseded with published immutability
+  enforced in models and a one-published partial unique
+  index, version lines (milli quantities, wastage bp),
+  modifier recipe effects versioned with the version, exact
+  integer unit conversion, recipe cloning.
+- Order confirmation snapshots recipe_version_id in PlaceOrder
+  (POS, QR and online all flow through it); missing recipe
+  snapshots null and stays sellable. Theoretical cost
+  snapshot stays null (incomplete) until reference costs
+  exist in P3-02/03.
+- inventory.recipes.manage: owner/manager only (plan 10.4).
+  Admin recipe editor UI is the next slice.
+
 ## 2026-12-25 — Documented OpenSpout audit exception (PR #43)
 
 - MH chose option 1: `config.audit.ignore` lists exactly

@@ -1,5 +1,43 @@
 # Current State
 
+Updated: 2026-12-25 (PR #44 remaining P1: recipe child mutation
+now serializes against publication — migration 000027 trigger
+locks parent version row(s) SELECT FOR UPDATE in deterministic
+id order on reparent; publish already locks the version row, so
+a child UPDATE/INSERT either commits before publication or is
+rejected after it. Genuine PG publish-vs-line-update,
+line-insert and effect-update races x3, red before, green after.
+Parent uploads; no merge/deploy/Phase 4)
+
+Updated: 2026-12-25 (PR #44 corrective, Nila REQUEST CHANGES:
+unique (tenant, product, variant) DB index + concurrent-create
+domain error; published/superseded recipe children immutable at
+DB trigger level incl. inserts, reparent original+target and bulk
+writes, pinned order composition tested; named-variant recipes
+explicitly REJECTED this slice — no variant selection on order
+lines yet; order recipe snapshots resolve in ONE query, publish
+race pins one composition; modifier effects must apply to the
+recipe product or its category (MenuService scope), incompatible
+clone rejected not remapped; UnitConverter checked exact
+arithmetic, overflow rejected. Security: MH option 1
+2026-12-25, exception exactly PKSA-fzw3-cjhk-3239 / openspout
+4.33.0, expires 2027-01-08, enforced fail-closed by
+scripts/security-audit.sh in CI. Parent uploads; no
+merge/deploy/Phase 4)
+
+Updated: 2026-12-25 (Phase 3 implementation authorized by MH;
+P3-01a ingredients & recipes backend slice: ingredients,
+recipes, immutable recipe_versions with draft->published->
+superseded, recipe_version_lines, versioned
+modifier_recipe_effects, exact milli-unit conversion,
+inventory.recipes.manage owner/manager, one published version
+partial unique index PG+SQLite, order_items.recipe_version_id
+snapshot in PlaceOrder covering POS/QR/online, missing recipe
+null. Theoretical cost snapshot null until reference costs
+exist (P3-02/03) — incomplete, never zero. Recipe cloning
+included. No admin UI in this slice — recipe editor is the
+next slice. No merge/deploy/Phase 4)
+
 Updated: 2026-12-25 (MH chose documented exception: composer.json config.audit.ignore lists only PKSA-fzw3-cjhk-3239 — OpenSpout reader DoS, app/Filament writer-only, no import; remove when Filament allows openspout 5.16.1+. Same audit found new predis + eloquent-power-joins advisories, fixed in-constraint: predis v3.8.2, eloquent-power-joins 4.4.1. composer audit --locked exits 0, only the one ignored advisory. Parent uploads/merges PR #43)
 
 Updated: 2026-12-24 (QA round 7 bounded on PR #43, HOLD

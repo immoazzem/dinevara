@@ -38,6 +38,9 @@ class RolePermissions
         'cms.edit' => ['owner', 'manager'],
         'delivery.zones.manage' => ['owner', 'manager'],
         'reviews.moderate' => ['owner', 'manager'],
+        // Phase 3 plan 10.4.
+        'inventory.view' => ['owner', 'manager', 'cashier', 'kitchen', 'accountant'],
+        'inventory.recipes.manage' => ['owner', 'manager'],
     ];
 
     public static function allows(?TenantMembership $membership, string $ability): bool

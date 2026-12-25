@@ -168,3 +168,16 @@ one ignored advisory. Remove the ignore and update as soon as
 Filament allows openspout 5.16.1+; recheck on every dependency
 update. Adding any untrusted ODS/XLSX import voids this
 exception until re-reviewed.
+
+Exception scope and expiry (2026-12-25, PR #44 corrective): MH
+chose option 1 on 2026-12-25. The exception covers exactly one
+advisory, PKSA-fzw3-cjhk-3239 (GHSA-84qc-g7hh-cwgg), and exactly
+the locked openspout/openspout 4.33.0 (transitive via Filament,
+writer-only exposure, no ODS/XLSX reader path in the app). It
+expires after 14 days, on 2027-01-08. CI enforces this in
+scripts/security-audit.sh: the job fails closed if the date has
+passed, if config.audit.ignore is anything other than exactly
+that one advisory, if the locked openspout version differs, or
+if composer audit reports any other advisory. Before expiry:
+update as soon as Filament allows openspout 5.16.1+ and remove
+the ignore, or renew only with fresh explicit MH approval.
