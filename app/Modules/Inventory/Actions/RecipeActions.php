@@ -10,6 +10,7 @@ use App\Modules\Inventory\Models\RecipeVersion;
 use App\Modules\Menu\Models\Modifier;
 use App\Modules\Menu\Models\Product;
 use Illuminate\Auth\Access\AuthorizationException;
+use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 
@@ -51,20 +52,36 @@ class RecipeActions
     {
         $this->authorize($actor, $product->tenant_id);
 
-        $exists = Recipe::withoutTenantScope()
-            ->where('tenant_id', $product->tenant_id)
-            ->where('product_id', $product->id)
-            ->where('variant_key', $variantKey ?? '')
-            ->exists();
-        if ($exists) {
-            throw ValidationException::withMessages(['recipe' => 'This product already has a recipe for that variant.']);
+        // Named-variant recipes are explicitly deferred in this
+        // slice: order lines carry no variant selection yet, so a
+        // named recipe could never be snapshotted. Reject rather
+        // than silently store an unreachable recipe.
+        if ($variantKey !== null && $variantKey !== '') {
+            throw ValidationException::withMessages(['recipe' => 'Named-variant recipes are not supported yet; create the default recipe for this product.']);
         }
 
-        return Recipe::create([
-            'tenant_id' => $product->tenant_id,
-            'product_id' => $product->id,
-            'variant_key' => $variantKey,
-        ]);
+        try {
+            // Nested transaction = savepoint on PostgreSQL, so a
+            // unique-violation rollback leaves the caller's
+            // transaction usable for the conflict check below.
+            return DB::transaction(fn () => Recipe::create([
+                'tenant_id' => $product->tenant_id,
+                'product_id' => $product->id,
+                'variant_key' => '',
+            ]));
+        } catch (QueryException $e) {
+            // Unique (tenant, product, variant) won a concurrent
+            // create race: surface the same domain error as a
+            // sequential duplicate, never a raw SQL failure.
+            if (Recipe::withoutTenantScope()
+                ->where('tenant_id', $product->tenant_id)
+                ->where('product_id', $product->id)
+                ->where('variant_key', '')
+                ->exists()) {
+                throw ValidationException::withMessages(['recipe' => 'This product already has a recipe for that variant.']);
+            }
+            throw $e;
+        }
     }
 
     /**
@@ -74,7 +91,7 @@ class RecipeActions
     public function createDraft(TenantMembership $actor, Recipe $recipe, array $lines, array $effects = []): RecipeVersion
     {
         $this->authorize($actor, $recipe->tenant_id);
-        $this->validateLines($recipe->tenant_id, $lines, $effects);
+        $this->validateLines($recipe, $lines, $effects);
 
         return DB::transaction(function () use ($recipe, $lines, $effects) {
             $locked = Recipe::withoutTenantScope()->lockForUpdate()->findOrFail($recipe->id);
@@ -100,7 +117,7 @@ class RecipeActions
         if ($version->status !== 'draft') {
             throw ValidationException::withMessages(['recipe_version' => 'Only a draft version can be edited.']);
         }
-        $this->validateLines($version->tenant_id, $lines, $effects);
+        $this->validateLines($version->recipe, $lines, $effects);
 
         return DB::transaction(function () use ($version, $lines, $effects) {
             $locked = RecipeVersion::withoutTenantScope()->lockForUpdate()->findOrFail($version->id);
@@ -176,26 +193,39 @@ class RecipeActions
         return $this->createDraft($actor, $target, $lines, $effects);
     }
 
-    /** Published version for a product at confirmation time, or null. */
-    public static function publishedVersionIdFor(int $tenantId, int $productId): ?int
+    /**
+     * Published version ids for many products in ONE query, so a
+     * whole order snapshots one consistent composition even if a
+     * publish commits while the order is being placed (a single
+     * statement reads one snapshot). Missing recipe => absent key.
+     *
+     * @param  array<int>  $productIds
+     * @return array<int, int> product_id => recipe_version_id
+     */
+    public static function publishedVersionIdsFor(int $tenantId, array $productIds): array
     {
-        $id = RecipeVersion::withoutTenantScope()
+        if ($productIds === []) {
+            return [];
+        }
+
+        return RecipeVersion::withoutTenantScope()
             ->join('recipes', 'recipes.id', '=', 'recipe_versions.recipe_id')
             ->where('recipes.tenant_id', $tenantId)
-            ->where('recipes.product_id', $productId)
+            ->whereIn('recipes.product_id', array_unique($productIds))
             ->where('recipes.variant_key', '')
             ->where('recipe_versions.status', 'published')
-            ->value('recipe_versions.id');
-
-        return $id === null ? null : (int) $id;
+            ->pluck('recipe_versions.id', 'recipes.product_id')
+            ->map(fn ($id) => (int) $id)
+            ->all();
     }
 
     /**
      * @param  array<int, array<string, mixed>>  $lines
      * @param  array<int, array<string, mixed>>  $effects
      */
-    private function validateLines(int $tenantId, array $lines, array $effects): void
+    private function validateLines(Recipe $recipe, array $lines, array $effects): void
     {
+        $tenantId = $recipe->tenant_id;
         $ingredientIds = collect($lines)->pluck('ingredient_id')
             ->merge(collect($effects)->pluck('ingredient_id'))->unique();
         $found = Ingredient::withoutTenantScope()
@@ -212,10 +242,24 @@ class RecipeActions
 
         $modifierIds = collect($effects)->pluck('modifier_id')->unique();
         if ($modifierIds->isNotEmpty()) {
-            $foundModifiers = Modifier::withoutTenantScope()
-                ->where('tenant_id', $tenantId)->whereIn('id', $modifierIds)->count();
-            if ($foundModifiers !== $modifierIds->count()) {
-                throw ValidationException::withMessages(['effects' => 'Every modifier must belong to this restaurant.']);
+            // Same applicability scope MenuService prices: the
+            // modifier's group must belong to this recipe's product
+            // or to that product's category. Anything else can
+            // never be selected on this product, so its effect
+            // would be dead (or wrong after a clone) — reject,
+            // including clones to an incompatible product.
+            $categoryId = Product::withoutTenantScope()->whereKey($recipe->product_id)->value('category_id');
+            $applicable = Modifier::withoutTenantScope()
+                ->join('modifier_groups', 'modifier_groups.id', '=', 'modifiers.modifier_group_id')
+                ->where('modifiers.tenant_id', $tenantId)
+                ->whereIn('modifiers.id', $modifierIds)
+                ->where(function ($q) use ($recipe, $categoryId) {
+                    $q->where('modifier_groups.product_id', $recipe->product_id)
+                        ->orWhere('modifier_groups.category_id', $categoryId);
+                })
+                ->count();
+            if ($applicable !== $modifierIds->count()) {
+                throw ValidationException::withMessages(['effects' => 'Every modifier must apply to this product or its category.']);
             }
         }
         foreach ($effects as $effect) {
