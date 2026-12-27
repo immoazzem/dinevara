@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-12-27 — OpenSpout exception retired (openspout 4.33.1)
+
+- openspout/openspout 4.33.0 -> 4.33.1 (4.x backport of the
+  reader-DoS fix); `config.audit.ignore` removed entirely.
+- scripts/security-audit.sh is now an unfiltered
+  `composer audit --locked` — no exception, no expiry.
+- New nesbot/carbon advisories (PKSA-b3p7-s4gx-q5h5,
+  PKSA-nd2j-dhbc-377c) fixed in-constraint: carbon
+  3.15.2 -> 3.17.0. Audit exits 0, zero ignored.
+
 ## 2026-12-25 — PR #44 remaining P1: publish/child-mutation serialization
 
 - Migration 000027: recipe child guard trigger locks parent

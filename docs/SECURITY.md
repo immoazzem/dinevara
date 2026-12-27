@@ -181,3 +181,15 @@ that one advisory, if the locked openspout version differs, or
 if composer audit reports any other advisory. Before expiry:
 update as soon as Filament allows openspout 5.16.1+ and remove
 the ignore, or renew only with fresh explicit MH approval.
+
+Exception retired (2026-12-27): openspout/openspout v4.33.1
+backports the reader-DoS fix on the 4.x line Filament allows
+(^4.23), so the lock was updated 4.33.0 -> 4.33.1 and the
+config.audit.ignore entry for PKSA-fzw3-cjhk-3239 was removed
+entirely — no exception, no expiry. scripts/security-audit.sh
+is now an unfiltered `composer audit --locked`. The same audit
+surfaced two new nesbot/carbon advisories (PKSA-b3p7-s4gx-q5h5,
+PKSA-nd2j-dhbc-377c, reported 2026-12-26, affected <3.17.0),
+fixed in-constraint (carbon 3.15.2 -> 3.17.0), after which
+`composer audit --locked` exits 0: "No security vulnerability
+advisories found", zero ignored.

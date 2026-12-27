@@ -1,5 +1,12 @@
 # Current State
 
+Updated: 2026-12-27 (OpenSpout exception RETIRED: openspout
+4.33.0 -> 4.33.1 backport fix, config.audit.ignore removed,
+scripts/security-audit.sh now unfiltered composer audit
+--locked; new carbon advisories fixed in-constraint 3.15.2 ->
+3.17.0; audit exits 0, zero advisories, zero ignored. Parent
+uploads PR #44; no merge)
+
 Updated: 2026-12-25 (PR #44 remaining P1: recipe child mutation
 now serializes against publication — migration 000027 trigger
 locks parent version row(s) SELECT FOR UPDATE in deterministic
