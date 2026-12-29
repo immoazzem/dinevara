@@ -340,9 +340,14 @@ class StockActions
 
         $shortages = [];
         foreach ($required as $ingredientId => $quantityMilli) {
-            $available = (int) $candidates[$ingredientId]->sum('remaining_milli');
-            if ($available < $quantityMilli) {
-                $shortages[$ingredientId] = $quantityMilli - $available;
+            // bcmath sum: several near-int64 batches must not
+            // overflow into a float and corrupt the shortage.
+            $available = '0';
+            foreach ($candidates[$ingredientId] as $batch) {
+                $available = bcadd($available, (string) $batch->remaining_milli);
+            }
+            if (bccomp($available, (string) $quantityMilli) < 0) {
+                $shortages[$ingredientId] = self::toInt(bcsub((string) $quantityMilli, $available));
             }
         }
 
@@ -355,7 +360,7 @@ class StockActions
             ]);
         }
 
-        $totalCost = 0;
+        $totalCost = '0'; // bcmath: capped to int64 below
         foreach ($required as $ingredientId => $quantityMilli) {
             $uncovered = $quantityMilli;
             foreach ($candidates[$ingredientId] as $batch) {
@@ -390,14 +395,14 @@ class StockActions
                 ]);
 
                 $batch->forceFill([
-                    'remaining_milli' => $batch->remaining_milli - $take,
-                    'allocated_milli' => $batch->allocated_milli + $take,
-                    'allocated_value_paisa' => $batch->allocated_value_paisa + $cost,
+                    'remaining_milli' => self::toInt(bcsub((string) $batch->remaining_milli, (string) $take)),
+                    'allocated_milli' => self::toInt(bcadd((string) $batch->allocated_milli, (string) $take)),
+                    'allocated_value_paisa' => self::toInt(bcadd((string) $batch->allocated_value_paisa, (string) $cost)),
                     'status' => $batch->remaining_milli - $take === 0 ? 'depleted' : 'active',
                     'version' => $batch->version + 1,
                 ])->save();
 
-                $totalCost += $cost;
+                $totalCost = bcadd($totalCost, (string) $cost);
                 $uncovered -= $take;
             }
 
@@ -430,7 +435,9 @@ class StockActions
 
         $deduction->forceFill([
             'status' => $shortages === [] ? 'posted' : 'shortage',
-            'total_cost_paisa' => $totalCost,
+            // Capped: a total beyond int64 throws here and the
+            // whole serve transaction rolls back unchanged.
+            'total_cost_paisa' => self::toInt($totalCost),
         ])->save();
 
         return $deduction;
@@ -509,13 +516,24 @@ class StockActions
      */
     public static function cumulativeAllocationCost(StockBatch $batch, int $takeMilli): int
     {
+        if ($batch->quantity_milli <= 0 || $batch->batch_value_paisa < 0
+            || $batch->allocated_milli < 0 || $batch->allocated_value_paisa < 0 || $takeMilli < 0) {
+            throw ValidationException::withMessages(['quantity' => 'Inventory batch figures are invalid.']);
+        }
         $cumulativeMilli = bcadd((string) $batch->allocated_milli, (string) $takeMilli);
         $cumulativeValue = self::roundHalfUpDiv(
             bcmul($cumulativeMilli, (string) $batch->batch_value_paisa),
             (string) $batch->quantity_milli,
         );
 
-        return self::toInt(bcsub($cumulativeValue, (string) $batch->allocated_value_paisa));
+        $cost = bcsub($cumulativeValue, (string) $batch->allocated_value_paisa);
+        if (bccomp($cost, '0') < 0) {
+            // Already-allocated value above the cumulative
+            // value is corrupt state; never emit negative cost.
+            throw ValidationException::withMessages(['quantity' => 'Inventory batch valuation is inconsistent.']);
+        }
+
+        return self::toInt($cost);
     }
 
     /**
@@ -525,6 +543,10 @@ class StockActions
      */
     public static function unitCostMicro(int $quantityMilli, int $valuePaisa): int
     {
+        if ($quantityMilli <= 0 || $valuePaisa < 0) {
+            throw ValidationException::withMessages(['quantity' => 'Inventory quantity or value is invalid.']);
+        }
+
         // value_paisa x 10^6 micro/paisa / (quantity_milli/1000 units)
         return self::toInt(self::roundHalfUpDiv(
             bcmul((string) $valuePaisa, '1000000000'),
