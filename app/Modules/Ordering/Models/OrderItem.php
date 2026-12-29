@@ -3,6 +3,7 @@
 namespace App\Modules\Ordering\Models;
 
 use App\Modules\Billing\Models\InvoiceLine;
+use App\Modules\Inventory\Models\RecipeVersion;
 use App\Modules\Menu\Models\Product;
 use App\Modules\Tenancy\BelongsToTenant;
 use Illuminate\Database\Eloquent\Model;
@@ -24,7 +25,7 @@ class OrderItem extends Model
     protected $fillable = [
         'tenant_id', 'order_id', 'product_id', 'name_snapshot_en', 'name_snapshot_bn',
         'unit_price_minor_snapshot', 'qty', 'line_total_minor', 'fulfilment_status',
-        'station', 'note', 'served_at', 'voided_at',
+        'station', 'note', 'served_at', 'voided_at', 'recipe_version_id',
     ];
 
     protected function casts(): array
@@ -42,6 +43,12 @@ class OrderItem extends Model
     public function product(): BelongsTo
     {
         return $this->belongsTo(Product::class);
+    }
+
+    /** @return BelongsTo<RecipeVersion, $this> */
+    public function recipeVersion(): BelongsTo
+    {
+        return $this->belongsTo(RecipeVersion::class);
     }
 
     /** @return HasMany<InvoiceLine, $this> */

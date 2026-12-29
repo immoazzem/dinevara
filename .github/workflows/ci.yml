@@ -8,9 +8,8 @@ on:
 jobs:
   # Required security check, separated from the functional test
   # jobs (QA round 2, 2026-12-23) so an advisory failure does not
-  # prevent Pest from executing. This job still FAILS on any
-  # advisory — no suppression, no ignore-id, no continue-on-error.
-  # Branch protection should require this check before merge.
+  # prevent Pest from executing. Unfiltered audit, no exceptions
+  # (OpenSpout exception retired 2026-12-27, openspout 4.33.1).
   security-audit:
     name: Security audit
     runs-on: ubuntu-latest
@@ -21,7 +20,7 @@ jobs:
           php-version: '8.5'
           coverage: none
       - name: Security audit
-        run: composer audit --locked
+        run: bash scripts/security-audit.sh
 
   test:
     name: PHP ${{ matrix.php }} · PostgreSQL + Redis
