@@ -11,7 +11,15 @@ use Illuminate\Support\Facades\Schema;
  * unique keys alone let one key post a receipt AND a waste
  * movement; the registry makes cross-action reuse a conflict.
  * Existing keys are backfilled from batches, movements,
- * deductions and shortage resolutions. Additive only.
+ * deductions and shortage resolutions. Movement keys are
+ * classified by the action that wrote them (an expiry
+ * write-off spoilage movement is `expiry_writeoff`, a
+ * shortage_resolution movement is `shortage_resolution`), so
+ * their replays still match. Legacy external keys carrying
+ * the reserved `serve:` prefix are NOT backfilled — only
+ * deductions may own that prefix; a legacy batch/movement/
+ * resolution key with it can never replay and must not block
+ * a future internal serve deduction. Additive only.
  * Rollback: drop the registry table.
  */
 return new class extends Migration
@@ -48,14 +56,32 @@ return new class extends Migration
             DB::table($tableName)
                 ->whereNotNull($keyColumn)
                 ->orderBy('id')
-                ->chunkById(500, function ($rows) use ($action, $hashColumn, $keyColumn, $now) {
+                ->chunkById(500, function ($rows) use ($tableName, $action, $hashColumn, $keyColumn, $now) {
                     foreach ($rows as $row) {
+                        $key = (string) $row->{$keyColumn};
+                        if ($tableName !== 'stock_deductions' && str_starts_with($key, 'serve:')) {
+                            // Reserved for internal serve
+                            // deductions; see docblock.
+                            continue;
+                        }
+                        $rowAction = $action;
+                        if ($tableName === 'stock_movements') {
+                            // Classify by the writing action, not
+                            // the table: replay claims must match.
+                            $rowAction = match (true) {
+                                ($row->type ?? null) === 'shortage_resolution' => 'shortage_resolution',
+                                ($row->type ?? null) === 'spoilage'
+                                    && strtolower(trim((string) ($row->reason ?? ''))) === 'expiry'
+                                    && ($row->reference_type ?? null) === 'stock_batch' => 'expiry_writeoff',
+                                default => 'movement',
+                            };
+                        }
                         // First writer wins: a resolution movement
                         // and its shortage carry the same key.
                         DB::table('stock_idempotency_keys')->insertOrIgnore([
                             'tenant_id' => $row->tenant_id,
-                            'idempotency_key' => $row->{$keyColumn},
-                            'action' => $action,
+                            'idempotency_key' => $key,
+                            'action' => $rowAction,
                             'payload_hash' => (string) ($row->{$hashColumn} ?? ''),
                             'created_at' => $now,
                             'updated_at' => $now,
