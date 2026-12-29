@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-12-29 — Dependency security updates
+
+- Targeted in-constraint updates fixing 7 advisories:
+  egulias/email-validator 4.0.5 -> 4.0.7, league/commonmark
+  2.11.1 -> 2.12.1, livewire/livewire 4.4.13 -> 4.4.14
+  (critical RCE advisory), nette/php-generator 4.2.5 -> 4.2.6,
+  nette/utils 4.1.6 -> 4.1.7, predis/predis 3.8.2 -> 3.9.0.
+  No other lock changes; composer.json unchanged; nothing
+  ignored. `composer audit --locked` clean, zero ignored.
+
 ## 2026-12-29 — Phase 3 P3-02a: stock deduction engine
 
 - Migration 000028: `stock_batches`, append-only

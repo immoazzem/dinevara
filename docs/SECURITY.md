@@ -193,3 +193,16 @@ PKSA-nd2j-dhbc-377c, reported 2026-12-26, affected <3.17.0),
 fixed in-constraint (carbon 3.15.2 -> 3.17.0), after which
 `composer audit --locked` exits 0: "No security vulnerability
 advisories found", zero ignored.
+
+Dependency advisories fixed (2026-12-29): unfiltered audit
+surfaced 7 new advisories across 6 packages — egulias/email-validator
+(PKSA-q5t3-8g8c-p7t9, PKSA-vkg8-98zx-4wms), league/commonmark
+(PKSA-xfng-ksst-nh51), livewire/livewire (PKSA-knp3-g5f8-1pwv,
+critical), nette/php-generator (PKSA-x6zg-wxpr-hcw1), nette/utils
+(PKSA-n1cr-865k-z8y6), predis/predis (PKSA-b9nx-czcm-7mvn).
+All fixed by targeted in-constraint updates only (email-validator
+4.0.5 -> 4.0.7, commonmark 2.11.1 -> 2.12.1, livewire 4.4.13 ->
+4.4.14, php-generator 4.2.5 -> 4.2.6, nette/utils 4.1.6 -> 4.1.7,
+predis 3.8.2 -> 3.9.0); no other lock changes, composer.json
+unchanged, nothing ignored. `composer audit --locked` exits 0:
+"No security vulnerability advisories found", zero ignored.

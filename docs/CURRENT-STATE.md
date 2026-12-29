@@ -1,5 +1,11 @@
 # Current State
 
+Updated: 2026-12-29 (dependency security: 7 new advisories across
+egulias/email-validator, league/commonmark, livewire (critical),
+nette/php-generator, nette/utils, predis fixed by targeted
+in-constraint updates only; composer.json unchanged, audit clean
+zero ignored. Parent uploads PR #45; no merge)
+
 Updated: 2026-12-29 (P3-02a stock deduction engine, plan
 sections 1/3/4.1/4.2: migration 000028 stock_batches
 (preserved batch_value_paisa, allocated milli/value),
