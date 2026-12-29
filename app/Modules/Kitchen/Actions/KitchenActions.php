@@ -138,8 +138,10 @@ class KitchenActions
             if ($to === 'served' && $locked->status === 'served' && $orderItem->fulfilment_status === 'served') {
                 // Exactly-once retry (plan 3.2): a retried serve
                 // finds the existing deduction and returns it —
-                // never a second deduction. A legacy item served
-                // before the stock engine posts its deduction now.
+                // never a second deduction. A historical item
+                // served before the stock engine (served, no
+                // deduction) is a no-op: it must not deduct
+                // today's stock for a past serve.
                 $this->stock->postDeductionForServe($order, $orderItem);
 
                 return $locked;
