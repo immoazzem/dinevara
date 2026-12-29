@@ -115,7 +115,12 @@ return new class extends Migration
             $table->bigInteger('cost_paisa')->nullable();
             $table->string('reference_type')->nullable();
             $table->unsignedBigInteger('reference_id')->nullable();
-            $table->foreignId('actor_membership_id')->nullable()->constrained('tenant_memberships')->nullOnDelete();
+            // Historical attribution only, deliberately NOT a
+            // foreign key: SET NULL on membership deletion
+            // would UPDATE this append-only ledger and trip its
+            // guard trigger, making staff undeletable. The id
+            // stays as recorded even after the membership goes.
+            $table->unsignedBigInteger('actor_membership_id')->nullable();
             $table->date('business_date');
             $table->string('reason')->nullable();
             // Append-only ledger: created_at only, no updated_at.
