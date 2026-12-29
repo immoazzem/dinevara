@@ -1,5 +1,27 @@
 # Changelog
 
+## 2026-12-29 — PR #46 corrective (Nila review)
+
+- Shortage allocate-resolution writes `stock_allocations`
+  rows for the late stock, so allocation quantity/cost
+  reconcile to the deduction total and batch ledger.
+- Canonical lock order (registry claim -> ingredient gates ->
+  shortage -> deduction -> batches -> movements) in the
+  expiry sweep, serve deduction and shortage resolution;
+  concurrent resolutions resolve exactly once.
+- Expiry spoilage only ever targets an actually-expired
+  batch: generic FEFO recording rejects reason `expiry`, and
+  the write-off path requires it.
+- Tenant idempotency registry (`stock_idempotency_keys`,
+  migration 000030, backfilled): one key cannot cross stock
+  actions; the `serve:` prefix is reserved.
+- Write-off thresholds are tenant-configurable (branch
+  override; BDT 500 / BDT 5,000 defaults), and the expiry
+  sweep runs on the scheduler
+  (`inventory:mark-expired-batches`, hourly catch-up).
+- Migration 000029 rollback drops indexes before columns
+  (SQLite rollback fix).
+
 ## 2026-12-29 — Phase 3 P3-02b: waste, expiry write-off, shortage resolution
 
 - Waste/spoilage recording (plan 4.3): FEFO allocation at
