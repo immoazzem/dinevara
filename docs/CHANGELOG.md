@@ -1,5 +1,23 @@
 # Changelog
 
+## 2026-12-29 — PR #45 narrow P2 round (Nila review)
+
+- KDS: a strict-inventory serve block is explained on the
+  board (alert banner: item was not served + reason) instead
+  of surfacing as a Livewire error. Serve-all reports partial
+  completion exactly — how many served, how many still ready,
+  and why — because it is per-item atomic.
+- Race tests: last-batch competition and same-item retry now
+  prove lock contention with `pg_blocking_pids` (a lock-holder
+  stalls the first serve; the second blocks behind it) before
+  release, so they cannot pass as sequential execution.
+- Stock overflow: deduction total cost, available-stock sums
+  and batch allocated figures use checked bcmath capped to
+  int64; a total beyond int64 rolls the serve back unchanged.
+  Cost helpers reject zero/negative/corrupt inputs as
+  validation errors — never floats, division by zero, or
+  negative allocation costs.
+
 ## 2026-12-29 — PR #45 corrective (Nila review)
 
 - Expired stock can no longer be consumed: offset

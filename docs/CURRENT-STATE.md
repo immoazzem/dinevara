@@ -1,5 +1,23 @@
 # Current State
 
+Updated: 2026-12-29 (PR #45 narrow P2 round, Nila CHANGES
+REQUIRED at ef36557 — fixed in scope, no merge: KDS strict
+stock block is now visible on the board — advance/serve-all
+catch the ValidationException and show an alert explaining
+the item was not served, and serve-all reports partial
+completion exactly (n served, m still ready + reason) since
+it is per-item atomic; Livewire assertSee + rollback tests.
+Last-batch and same-item serve races now prove genuine
+contention with pg_blocking_pids (lock-holder stalls serve 0
+on the batch lock, serve 1 blocks behind it) instead of
+forking and hoping. StockActions overflow: deduction total
+cost, available-stock sum and batch allocated figures are
+checked bcmath capped to int64 (total beyond int64 rolls
+the serve back unchanged); cost helpers reject
+zero/negative/corrupt inputs as validation errors, never
+floats or negative costs. Parent uploads PR #45 + Nila
+re-review; MH merge approval still required)
+
 Updated: 2026-12-29 (PR #45 corrective, Nila CHANGES REQUIRED
 at c44d0d2 — all findings fixed in scope, no merge: offset
 expires_at/received_at normalised to UTC before naive storage
