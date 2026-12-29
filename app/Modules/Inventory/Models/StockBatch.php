@@ -7,6 +7,7 @@ use App\Modules\Tenancy\BelongsToTenant;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Support\Carbon;
 
 /**
  * A received quantity of one ingredient at one branch (plan 3.1).
@@ -23,7 +24,9 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
  * @property int $batch_value_paisa
  * @property int $allocated_value_paisa
  * @property string $status
- * @property string|null $expiry_date
+ * @property Carbon|null $expiry_date
+ * @property Carbon|null $expires_at
+ * @property Carbon $received_at
  */
 class StockBatch extends Model
 {
