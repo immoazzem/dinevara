@@ -1,5 +1,27 @@
 # Current State
 
+Updated: 2026-12-29 (P3-02b waste/spoilage, expiry write-off
+and shortage resolution, plan 4.1-4.3, after P3-02a merged
+9750f30: migration 000029 adds movement idempotency/group and
+shortage resolution fields. recordMovement FEFO-allocates
+waste/spoilage at recording time, insufficient stock rejects
+whole with no shortage record; value authority per plan 11.2
+(BDT 500 operational threshold for movements.record roles
+incl. cashier/kitchen, inventory.writeoff above it, BDT 5,000
+manager ceiling, owner above); served-item waste is one
+informational zero-quantity movement linked to the deduction,
+never re-deducts. Expiry write-off targets the actual expired
+batch at preserved remaining value; markExpiredBatches is the
+idempotent daily sweep (no movement). Shortage resolution is
+explicit manager/owner: accept variance (zero movement, no
+stock touched) or allocate later FEFO stock via
+shortage_resolution correcting movements completing the
+deduction actual cost/status; later receipts never
+auto-resolve. All writes tenant-idempotent with payload-hash
+conflict rejection, ingredient gates + batch locks serialise
+against serves. No UI/counts/transfers/low-stock alerts yet —
+later P3-02 slices. Parent branch/PR/Nila; no merge)
+
 Updated: 2026-12-29 (PR #45 narrow P2 round, Nila CHANGES
 REQUIRED at ef36557 — fixed in scope, no merge: KDS strict
 stock block is now visible on the board — advance/serve-all

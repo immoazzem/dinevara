@@ -1,5 +1,27 @@
 # Changelog
 
+## 2026-12-29 — Phase 3 P3-02b: waste, expiry write-off, shortage resolution
+
+- Waste/spoilage recording (plan 4.3): FEFO allocation at
+  recording time, one movement per batch, reason required;
+  insufficient stock rejects the whole recording and never
+  creates a shortage. Authority by value (plan 11.2): up to
+  BDT 500 cashier/kitchen may record, above that manager
+  write-off to BDT 5,000, owner above.
+- Waste against an already-served item is informational only
+  (zero-quantity movement linked to its deduction) — the
+  ingredients were already consumed, so it never deducts again.
+- Expiry write-off targets the actual expired batch at its
+  preserved remaining value; `markExpiredBatches` is the
+  idempotent daily sweep that flips status without movements.
+- Shortage resolution (plan 4.1): explicit manager/owner
+  action — accept the variance, or allocate later stock with
+  correcting movements that complete the deduction's actual
+  cost. A later receipt never auto-resolves a shortage.
+- Every write is tenant-idempotent (same key + same payload
+  replays, different payload conflicts) and serialises against
+  serves through the canonical ingredient gates.
+
 ## 2026-12-29 — PR #45 narrow P2 round (Nila review)
 
 - KDS: a strict-inventory serve block is explained on the
