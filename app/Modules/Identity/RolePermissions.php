@@ -41,6 +41,12 @@ class RolePermissions
         // Phase 3 plan 10.4.
         'inventory.view' => ['owner', 'manager', 'cashier', 'kitchen', 'accountant'],
         'inventory.recipes.manage' => ['owner', 'manager'],
+        // Plan 10.4: receiving stock (incl. manual/opening batches
+        // in P3-02a) is a purchasing receipt. Cashier recording is
+        // config-gated default-off in the plan, so cashier/kitchen
+        // are absent here; inventory.movements.record (waste) must
+        // never mint valued stock.
+        'purchasing.receipts.record' => ['owner', 'manager'],
     ];
 
     public static function allows(?TenantMembership $membership, string $ability): bool
