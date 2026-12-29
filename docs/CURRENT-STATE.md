@@ -1,5 +1,22 @@
 # Current State
 
+Updated: 2026-12-29 (PR #46 residuals, no merge: expiry sweep
+is restricted to gated due-only batches — snapshot and locked
+query both require branch-local expiry already passed, and the
+locked query only touches snapshot ingredients, so a due batch
+for an ingredient appearing after the snapshot waits for the
+next sweep instead of being locked ungated (concurrent sweeps
+with disjoint stale snapshots could deadlock), and not-yet-due
+batches are never locked; genuine PG races prove both.
+Registry backfill (migration 000030) classifies movement keys
+by writing action — expiry write-off spoilage is
+`expiry_writeoff`, shortage_resolution movements are
+`shortage_resolution` — so legacy replays still match, and
+legacy external `serve:`-prefixed keys on batches/movements/
+resolutions are not backfilled, so they cannot block a future
+internal serve deduction. Parent uploads PR #46 + Nila
+re-review; MH merge approval still required)
+
 Updated: 2026-12-29 (PR #46 corrective, Nila findings fixed
 in scope, no merge: shortage allocate-resolution now writes
 StockAllocation rows (topping up a same-batch row) so

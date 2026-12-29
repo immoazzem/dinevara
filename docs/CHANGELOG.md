@@ -1,5 +1,20 @@
 # Changelog
 
+## 2026-12-29 — PR #46 residuals (Nila review)
+
+- Expiry sweep restricted to gated due-only batches: the
+  ingredient snapshot and the locked query both require expiry
+  already passed (branch-local date / UTC instant), and only
+  snapshot ingredients are locked — a due batch for an
+  ingredient appearing after the snapshot waits for the next
+  sweep instead of being locked ungated (deadlock against a
+  concurrent sweep), and not-yet-due batches are never locked.
+- Registry backfill classifies movement keys by writing action
+  (`expiry_writeoff` / `shortage_resolution` / `movement`) so
+  legacy replays match, and legacy external `serve:`-prefixed
+  keys are not backfilled — only deductions own that prefix,
+  so they cannot block a future internal serve.
+
 ## 2026-12-29 — PR #46 corrective (Nila review)
 
 - Shortage allocate-resolution writes `stock_allocations`
