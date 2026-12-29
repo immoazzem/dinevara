@@ -3,6 +3,10 @@
 use App\Modules\Floor\Models\Branch;
 use App\Modules\Identity\Models\TenantMembership;
 use App\Modules\Identity\Models\User;
+use App\Modules\Inventory\Actions\RecipeActions;
+use App\Modules\Inventory\Models\StockAllocation;
+use App\Modules\Inventory\Models\StockDeduction;
+use App\Modules\Inventory\Models\StockShortage;
 use App\Modules\Kitchen\Actions\KitchenActions;
 use App\Modules\Kitchen\Livewire\KitchenDisplay;
 use App\Modules\Kitchen\Models\KitchenTicket;
@@ -100,4 +104,75 @@ test('priority bump sorts rushed tickets first', function () {
     $component = Livewire::test(KitchenDisplay::class);
     $html = $component->html();
     expect(strpos($html, 'Order #'.$second->id))->toBeLessThan(strpos($html, 'Order #'.$first->id));
+});
+
+test('kds strict stock block is visible and the serve rolls back', function () {
+    [$tenant, $branch] = kdsSetup();
+    $branch->forceFill(['inventory_strict_mode' => true])->save();
+    $kacchi = Product::withoutTenantScope()->where('name_en', 'Mutton Kacchi Biryani')->orderBy('id')->firstOrFail();
+    $membership = app(TenantContext::class)->membership();
+    $recipes = app(RecipeActions::class);
+    $rice = $recipes->createIngredient($membership, ['name_en' => 'Rice', 'canonical_unit' => 'g']);
+    $recipe = $recipes->createRecipe($membership, $kacchi);
+    $recipes->publish($membership, $recipes->createDraft($membership, $recipe, [
+        ['ingredient_id' => $rice->id, 'quantity_milli' => 300_000],
+    ]));
+
+    $order = app(PlaceOrder::class)->execute($branch, [['product_id' => $kacchi->id, 'qty' => 1]], 'kds-strict-1');
+    $ticketItem = $order->kitchenTickets->first()->items->first();
+    app(KitchenActions::class)->readyItem($ticketItem);
+
+    // The strict-mode ValidationException must surface on the
+    // board as an explanation, not vanish into a Livewire error.
+    Livewire::test(KitchenDisplay::class)
+        ->call('advance', $ticketItem->id)
+        ->assertSee('Strict inventory')
+        ->assertSee('was not served');
+
+    expect($ticketItem->fresh()->status)->toBe('ready')
+        ->and($order->items->first()->fresh()->fulfilment_status)->not->toBe('served')
+        ->and(StockDeduction::query()->count())->toBe(0)
+        ->and(StockAllocation::query()->count())->toBe(0)
+        ->and(StockShortage::query()->count())->toBe(0);
+});
+
+test('kds serve-all partial completion explains what served and what is blocked', function () {
+    [$tenant, $branch] = kdsSetup();
+    $branch->forceFill(['inventory_strict_mode' => true])->save();
+    $kacchi = Product::withoutTenantScope()->where('name_en', 'Mutton Kacchi Biryani')->orderBy('id')->firstOrFail();
+    $plain = Product::factory()->create([
+        'tenant_id' => $tenant->id, 'category_id' => $kacchi->category_id,
+        'name_en' => 'Plain Rice', 'price_minor' => 10000, 'station' => 'kitchen',
+    ]);
+    $membership = app(TenantContext::class)->membership();
+    $recipes = app(RecipeActions::class);
+    $rice = $recipes->createIngredient($membership, ['name_en' => 'Rice', 'canonical_unit' => 'g']);
+    $recipe = $recipes->createRecipe($membership, $kacchi);
+    $recipes->publish($membership, $recipes->createDraft($membership, $recipe, [
+        ['ingredient_id' => $rice->id, 'quantity_milli' => 300_000],
+    ]));
+
+    // Plain item first (no recipe, serves), kacchi second
+    // (strict stock block): serve-all is per-item atomic, so
+    // the board must say it partially completed.
+    $order = app(PlaceOrder::class)->execute($branch, [
+        ['product_id' => $plain->id, 'qty' => 1],
+        ['product_id' => $kacchi->id, 'qty' => 1],
+    ], 'kds-strict-2');
+    $ticket = $order->kitchenTickets->first();
+    foreach ($ticket->items as $item) {
+        app(KitchenActions::class)->readyItem($item);
+    }
+
+    Livewire::test(KitchenDisplay::class)
+        ->call('serveTicket', $ticket->id)
+        ->assertSee('Serve all partially completed')
+        ->assertSee('1 served, 1 still ready')
+        ->assertSee('Strict inventory');
+
+    $statuses = $ticket->items()->orderBy('id')->pluck('status')->all();
+    expect($statuses)->toBe(['served', 'ready'])
+        ->and(StockDeduction::query()->count())->toBe(1)
+        ->and(StockAllocation::query()->count())->toBe(0)
+        ->and(StockShortage::query()->count())->toBe(0);
 });
