@@ -20,7 +20,9 @@ use Illuminate\Support\Str;
 /**
  * Genuine PostgreSQL races (plan 3.4): forked workers serve
  * items competing for the last batch quantity, and two workers
- * retry the same serve. Invariants: total allocated never
+ * retry the same serve. Contention is proven with
+ * pg_blocking_pids while a lock-holder stalls the first serve,
+ * so neither race can pass as sequential execution. Invariants: total allocated never
  * exceeds the batch, exactly one deduction per order item, no
  * negative remaining, allocation costs reconcile to the
  * preserved batch value.
@@ -88,45 +90,50 @@ function stockRaceReadyItem($branch, $product): int
     return $ticketItem->id;
 }
 
-/** Fork one serve per ticket item id; return result strings. */
-function stockRaceServe(array $ticketItemIds): array
+/**
+ * Fork one serve per ticket item id while a lock-holder holds
+ * the batch row lock. Returns [result strings, blocked flags]:
+ * each serve must be proven lock-blocked via pg_blocking_pids
+ * before the holder releases, so the race is genuine
+ * contention, not two sequential serves that happen to fork.
+ */
+function stockRaceServeBlocked(array $ticketItemIds, int $batchId): array
 {
     DB::commit();
     DB::disconnect();
     $dir = sys_get_temp_dir().'/dinevara-stock-race-'.getmypid().'-'.uniqid();
     mkdir($dir, 0777, true);
-    $pids = [];
+    $holder = stockRaceChild($dir, 'holder', stockRaceLockHolder($dir, $batchId));
+    $serves = [];
     foreach ($ticketItemIds as $i => $ticketItemId) {
-        $pid = pcntl_fork();
-        if ($pid === 0) {
-            try {
-                DB::purge();
-                DB::reconnect();
-                app(KitchenActions::class)->serveItem(
-                    KitchenTicketItem::withoutTenantScope()->findOrFail($ticketItemId),
-                );
-                $result = 'served';
-            } catch (Throwable $e) {
-                $result = 'error:'.$e->getMessage();
-            }
-            file_put_contents("{$dir}/{$i}.txt", $result);
-            posix_kill(posix_getpid(), SIGKILL);
-        }
-        $pids[] = $pid;
-    }
-    foreach ($pids as $pid) {
-        pcntl_waitpid($pid, $status);
+        $serves[$i] = stockRaceChild($dir, "serve{$i}", function () use ($ticketItemId) {
+            app(KitchenActions::class)->serveItem(
+                KitchenTicketItem::withoutTenantScope()->findOrFail($ticketItemId),
+            );
+        });
     }
     DB::reconnect();
-    DB::beginTransaction();
+    touch("{$dir}/holder.go");
+    stockRaceWaitFile("{$dir}/locked");
+    $blocked = [];
+    foreach ($ticketItemIds as $i => $ticketItemId) {
+        touch("{$dir}/serve{$i}.go");
+        // Serve 0 blocks on the held batch lock; serve 1 then
+        // blocks behind serve 0 (ingredient gate / order lock).
+        $blocked[] = stockRaceWaitBlocked($dir, "serve{$i}");
+    }
+    touch("{$dir}/release");
+    pcntl_waitpid($holder, $status);
+    foreach ($serves as $pid) {
+        pcntl_waitpid($pid, $status);
+    }
     $results = [];
     foreach ($ticketItemIds as $i => $ticketItemId) {
-        $results[] = (string) @file_get_contents("{$dir}/{$i}.txt");
-        @unlink("{$dir}/{$i}.txt");
+        $results[] = (string) @file_get_contents("{$dir}/serve{$i}.txt");
     }
-    @rmdir($dir);
+    DB::beginTransaction();
 
-    return $results;
+    return [$results, $blocked];
 }
 
 test('competing serves for the last batch quantity never over-allocate (x3)', function () {
@@ -143,9 +150,10 @@ test('competing serves for the last batch quantity never over-allocate (x3)', fu
         ]);
         $items = [stockRaceReadyItem($branch, $product), stockRaceReadyItem($branch, $product)];
 
-        $results = stockRaceServe($items);
+        [$results, $blocked] = stockRaceServeBlocked($items, $batch->id);
 
-        expect($results)->toBe(['served', 'served'])
+        expect($blocked)->toBe([true, true])
+            ->and($results)->toBe(['done', 'done'])
             ->and((int) DB::table('stock_allocations')->where('batch_id', $batch->id)->sum('quantity_milli'))
             ->toBe(1_000_000)
             ->and((int) DB::table('stock_allocations')->where('batch_id', $batch->id)->sum('cost_paisa'))
@@ -168,9 +176,10 @@ test('concurrent retry of the same serve deducts exactly once', function () {
     ]);
     $item = stockRaceReadyItem($branch, $product);
 
-    $results = stockRaceServe([$item, $item]);
+    [$results, $blocked] = stockRaceServeBlocked([$item, $item], $batch->id);
 
-    expect($results)->toBe(['served', 'served'])
+    expect($blocked)->toBe([true, true])
+        ->and($results)->toBe(['done', 'done'])
         ->and(DB::table('stock_deductions')->count())->toBe(1)
         ->and((int) DB::table('stock_allocations')->sum('quantity_milli'))->toBe(600_000)
         ->and((int) DB::table('stock_batches')->where('id', $batch->id)->value('remaining_milli'))

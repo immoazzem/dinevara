@@ -645,3 +645,70 @@ test('deleting a staff membership preserves the append-only ledger', function ()
         ->and(StockMovement::query()->sole()->actor_membership_id)->toBe($manager->id)
         ->and(StockMovement::query()->sole()->quantity_milli)->toBe(1_000_000);
 });
+
+test('stock cost helpers reject overflow and invalid inputs as validation errors', function () {
+    // Unit-cost micro figure beyond int64: checked, not float.
+    expect(fn () => StockActions::unitCostMicro(1, PHP_INT_MAX))
+        ->toThrow(ValidationException::class)
+        // Zero/negative quantity must not reach bcdiv.
+        ->and(fn () => StockActions::unitCostMicro(0, 100))
+        ->toThrow(ValidationException::class)
+        ->and(fn () => StockActions::unitCostMicro(-1000, 100))
+        ->toThrow(ValidationException::class)
+        ->and(fn () => StockActions::unitCostMicro(1000, -1))
+        ->toThrow(ValidationException::class);
+
+    $batch = new StockBatch([
+        'quantity_milli' => 1000, 'remaining_milli' => 1000, 'allocated_milli' => 0,
+        'batch_value_paisa' => PHP_INT_MAX, 'allocated_value_paisa' => 0,
+    ]);
+    expect(StockActions::cumulativeAllocationCost($batch, 1000))->toBe(PHP_INT_MAX)
+        ->and(fn () => StockActions::cumulativeAllocationCost($batch, -1))
+        ->toThrow(ValidationException::class);
+
+    // Corrupt already-allocated value above the cumulative
+    // value must not yield a negative allocation cost.
+    $corrupt = new StockBatch([
+        'quantity_milli' => 1000, 'remaining_milli' => 500, 'allocated_milli' => 500,
+        'batch_value_paisa' => 100, 'allocated_value_paisa' => 10_000,
+    ]);
+    expect(fn () => StockActions::cumulativeAllocationCost($corrupt, 500))
+        ->toThrow(ValidationException::class);
+
+    // Receipt whose unit-cost figure cannot be represented:
+    // rejected unchanged, no batch or movement minted.
+    [, $branch, , $manager] = stockWorld();
+    $rice = app(RecipeActions::class)->createIngredient($manager, ['name_en' => 'Rice', 'canonical_unit' => 'g']);
+    expect(fn () => stockReceive($manager, $branch, $rice, 1, PHP_INT_MAX))
+        ->toThrow(ValidationException::class);
+    expect(StockBatch::query()->count())->toBe(0)
+        ->and(StockMovement::query()->count())->toBe(0);
+});
+
+test('deduction total cost overflow is checked bcmath and rolls the serve back', function () {
+    [, $branch, $product, $manager] = stockWorld();
+    $rice = app(RecipeActions::class)->createIngredient($manager, ['name_en' => 'Rice', 'canonical_unit' => 'g']);
+    $egg = app(RecipeActions::class)->createIngredient($manager, ['name_en' => 'Egg', 'canonical_unit' => 'pcs']);
+    // Each batch alone is representable (5e18 paisa, unit-cost
+    // micro 1e12); the two-ingredient total 1e19 exceeds int64.
+    // Plain PHP addition would silently become a float.
+    $riceBatch = stockReceive($manager, $branch, $rice, 5_000_000_000_000_000, 5_000_000_000_000_000_000);
+    $eggBatch = stockReceive($manager, $branch, $egg, 5_000_000_000_000_000, 5_000_000_000_000_000_000);
+    stockRecipe($manager, $product, [
+        ['ingredient_id' => $rice->id, 'quantity_milli' => 5_000_000_000_000_000],
+        ['ingredient_id' => $egg->id, 'quantity_milli' => 5_000_000_000_000_000],
+    ]);
+
+    $order = app(PlaceOrder::class)->execute($branch, [['product_id' => $product->id, 'qty' => 1]], (string) Str::uuid());
+    $ticketItem = $order->kitchenTickets->first()->items->first();
+    app(KitchenActions::class)->readyItem($ticketItem);
+
+    expect(fn () => app(KitchenActions::class)->serveItem($ticketItem->fresh()))
+        ->toThrow(ValidationException::class);
+    expect($ticketItem->fresh()->status)->toBe('ready')
+        ->and(StockDeduction::query()->count())->toBe(0)
+        ->and(StockAllocation::query()->count())->toBe(0)
+        ->and($riceBatch->fresh()->remaining_milli)->toBe(5_000_000_000_000_000)
+        ->and($eggBatch->fresh()->remaining_milli)->toBe(5_000_000_000_000_000)
+        ->and($riceBatch->fresh()->allocated_value_paisa)->toBe(0);
+});
