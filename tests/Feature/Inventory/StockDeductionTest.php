@@ -86,7 +86,13 @@ test('manager records an opening batch with a receipt movement; cashier and kitc
     expect(StockBatch::query()->count())->toBe(0)
         ->and(StockMovement::query()->count())->toBe(0);
 
-    $batch = stockReceive($manager, $branch, $rice, 10_000_000, 450_000, ['expiry_date' => '2027-01-10']);
+    // Frozen so the fixed expiry date cannot rot into the past.
+    Carbon::setTestNow(Carbon::parse('2026-12-29 12:00:00', 'UTC'));
+    try {
+        $batch = stockReceive($manager, $branch, $rice, 10_000_000, 450_000, ['expiry_date' => '2027-01-10']);
+    } finally {
+        Carbon::setTestNow();
+    }
 
     expect($batch->remaining_milli)->toBe(10_000_000)
         ->and($batch->batch_value_paisa)->toBe(450_000)
@@ -467,4 +473,175 @@ test('strict mode with multiple ingredients allocates none when one is short', f
     expect($riceBatch->fresh()->remaining_milli)->toBe(5_000_000)
         ->and(StockDeduction::query()->count())->toBe(0)
         ->and($ticketItem->fresh()->status)->toBe('ready');
+});
+
+test('offset expires_at and received_at are normalised to UTC instants', function () {
+    [, $branch, $product, $manager] = stockWorld();
+    $branch->forceFill(['timezone' => 'Asia/Dhaka'])->save();
+    $milk = app(RecipeActions::class)->createIngredient($manager, ['name_en' => 'Milk', 'canonical_unit' => 'ml']);
+
+    Carbon::setTestNow(Carbon::parse('2026-12-29 12:00:00', 'UTC'));
+    try {
+        // 13:00 at -05:00 is 18:00 UTC; 17:00 at +06:00 is
+        // 11:00 UTC. Naive storage would keep 13:00/17:00 and
+        // expire/allocate at the wrong instant.
+        $batch = stockReceive($manager, $branch, $milk, 1_000_000, 10_000, [
+            'idempotency_key' => 'offset-1',
+            'expires_at' => '2026-12-29T13:00:00-05:00',
+            'received_at' => '2026-12-29T17:00:00+06:00',
+        ]);
+        expect(DB::table('stock_batches')->where('id', $batch->id)->value('expires_at'))
+            ->toBe('2026-12-29 18:00:00')
+            ->and(DB::table('stock_batches')->where('id', $batch->id)->value('received_at'))
+            ->toBe('2026-12-29 11:00:00');
+
+        // Same instants written with different offsets replay.
+        $replay = stockReceive($manager, $branch, $milk, 1_000_000, 10_000, [
+            'idempotency_key' => 'offset-1',
+            'expires_at' => '2026-12-30T00:00:00+06:00',
+            'received_at' => '2026-12-29T06:00:00-05:00',
+        ]);
+        expect($replay->id)->toBe($batch->id);
+
+        // 14:00 UTC is past the naive 13:00 but before the true
+        // 18:00 UTC expiry: the batch must still allocate.
+        Carbon::setTestNow(Carbon::parse('2026-12-29 14:00:00', 'UTC'));
+        stockRecipe($manager, $product, [['ingredient_id' => $milk->id, 'quantity_milli' => 200_000]]);
+        stockServe($branch, $product);
+        expect(StockAllocation::query()->sole()->batch_id)->toBe($batch->id)
+            ->and(StockShortage::query()->count())->toBe(0);
+    } finally {
+        Carbon::setTestNow();
+    }
+});
+
+test('historical pre-engine served item retry is a no-op, never a new deduction', function () {
+    [, $branch, $product, $manager] = stockWorld();
+    $rice = app(RecipeActions::class)->createIngredient($manager, ['name_en' => 'Rice', 'canonical_unit' => 'g']);
+    $batch = stockReceive($manager, $branch, $rice, 1_000_000, 10_000);
+    stockRecipe($manager, $product, [['ingredient_id' => $rice->id, 'quantity_milli' => 300_000]]);
+
+    // Simulate an item served before the stock engine existed:
+    // served states with no deduction row. A post-engine serve
+    // creates its deduction atomically, so served + no
+    // deduction can only be historical.
+    $order = app(PlaceOrder::class)->execute($branch, [['product_id' => $product->id, 'qty' => 1]], (string) Str::uuid());
+    $ticketItem = $order->kitchenTickets->first()->items->first();
+    app(KitchenActions::class)->readyItem($ticketItem);
+    $ticketItem->fresh()->forceFill(['status' => 'served'])->save();
+    $order->items->first()->forceFill(['fulfilment_status' => 'served', 'served_at' => now()->subDays(30)])->save();
+
+    app(KitchenActions::class)->serveItem($ticketItem->fresh());
+    app(KitchenActions::class)->serveTicket($order->kitchenTickets->first()->fresh());
+
+    expect(StockDeduction::query()->count())->toBe(0)
+        ->and(StockAllocation::query()->count())->toBe(0)
+        ->and(StockShortage::query()->count())->toBe(0)
+        ->and($batch->fresh()->remaining_milli)->toBe(1_000_000);
+});
+
+test('receipt replay survives expiry and deactivation; changed reason conflicts', function () {
+    [, $branch, , $manager] = stockWorld();
+    $rice = app(RecipeActions::class)->createIngredient($manager, ['name_en' => 'Rice', 'canonical_unit' => 'g']);
+
+    Carbon::setTestNow(Carbon::parse('2026-12-29 12:00:00', 'UTC'));
+    try {
+        $first = stockReceive($manager, $branch, $rice, 1_000_000, 10_000, [
+            'idempotency_key' => 'replay-1',
+            'expiry_date' => '2026-12-30',
+            'reason' => 'opening count',
+        ]);
+
+        // Days later the batch is expired and the ingredient
+        // deactivated: an exact retry must still return the
+        // original batch, not a validation error.
+        $rice->forceFill(['is_active' => false])->save();
+        Carbon::setTestNow(Carbon::parse('2027-01-05 12:00:00', 'UTC'));
+        $retry = stockReceive($manager, $branch, $rice->fresh(), 1_000_000, 10_000, [
+            'idempotency_key' => 'replay-1',
+            'expiry_date' => '2026-12-30',
+            'reason' => 'opening count',
+        ]);
+        expect($retry->id)->toBe($first->id)
+            ->and(StockBatch::query()->count())->toBe(1)
+            ->and(StockMovement::query()->count())->toBe(1);
+
+        // Reason is part of the payload: same key, different
+        // reason is a conflict.
+        expect(fn () => stockReceive($manager, $branch, $rice->fresh(), 1_000_000, 10_000, [
+            'idempotency_key' => 'replay-1',
+            'expiry_date' => '2026-12-30',
+            'reason' => 'something else',
+        ]))->toThrow(ValidationException::class);
+        expect(StockBatch::query()->count())->toBe(1);
+    } finally {
+        Carbon::setTestNow();
+    }
+});
+
+test('modifier effects net as a signed sum clamped once, deterministically', function () {
+    [$tenant, $branch, $product, $manager] = stockWorld();
+    $egg = app(RecipeActions::class)->createIngredient($manager, ['name_en' => 'Egg', 'canonical_unit' => 'pcs']);
+    $eggBatch = stockReceive($manager, $branch, $egg, 100_000, 10_000);
+
+    $group = ModifierGroup::create(['tenant_id' => $tenant->id, 'product_id' => $product->id, 'name_en' => 'Extras', 'name_bn' => 'x', 'max_select' => 5]);
+    $noEgg = Modifier::create(['tenant_id' => $tenant->id, 'modifier_group_id' => $group->id, 'name_en' => 'No egg', 'name_bn' => 'x', 'price_delta_minor' => 0]);
+    $extraEgg = Modifier::create(['tenant_id' => $tenant->id, 'modifier_group_id' => $group->id, 'name_en' => 'Extra egg', 'name_bn' => 'x', 'price_delta_minor' => 5000]);
+
+    // Base 2, remove 5, add 3: signed sum 2-5+3 = 0. Sequential
+    // clamping would give max(0,2-5)+3 = 3 depending on order.
+    stockRecipe($manager, $product, [
+        ['ingredient_id' => $egg->id, 'quantity_milli' => 2_000],
+    ], [
+        ['modifier_id' => $noEgg->id, 'ingredient_id' => $egg->id, 'effect_type' => 'remove', 'quantity_milli' => 5_000],
+        ['modifier_id' => $extraEgg->id, 'ingredient_id' => $egg->id, 'effect_type' => 'add', 'quantity_milli' => 3_000],
+    ]);
+
+    stockServe($branch, $product, 1, [$noEgg->id, $extraEgg->id]);
+
+    expect($eggBatch->fresh()->remaining_milli)->toBe(100_000)
+        ->and(StockAllocation::query()->count())->toBe(0)
+        ->and(StockShortage::query()->count())->toBe(0);
+});
+
+test('modifier effect overflow is a checked validation error, not a float', function () {
+    [$tenant, $branch, $product, $manager] = stockWorld();
+    $egg = app(RecipeActions::class)->createIngredient($manager, ['name_en' => 'Egg', 'canonical_unit' => 'pcs']);
+    $eggBatch = stockReceive($manager, $branch, $egg, 100_000, 10_000);
+
+    $group = ModifierGroup::create(['tenant_id' => $tenant->id, 'product_id' => $product->id, 'name_en' => 'Extras', 'name_bn' => 'x', 'max_select' => 5]);
+    $huge = Modifier::create(['tenant_id' => $tenant->id, 'modifier_group_id' => $group->id, 'name_en' => 'Huge', 'name_bn' => 'x', 'price_delta_minor' => 0]);
+
+    stockRecipe($manager, $product, [
+        ['ingredient_id' => $egg->id, 'quantity_milli' => 2_000],
+    ], [
+        ['modifier_id' => $huge->id, 'ingredient_id' => $egg->id, 'effect_type' => 'add', 'quantity_milli' => PHP_INT_MAX],
+    ]);
+
+    $order = app(PlaceOrder::class)->execute($branch, [['product_id' => $product->id, 'qty' => 2, 'modifiers' => [$huge->id]]], (string) Str::uuid());
+    $ticketItem = $order->kitchenTickets->first()->items->first();
+    app(KitchenActions::class)->readyItem($ticketItem);
+
+    expect(fn () => app(KitchenActions::class)->serveItem($ticketItem->fresh()))
+        ->toThrow(ValidationException::class);
+    expect($ticketItem->fresh()->status)->toBe('ready')
+        ->and(StockDeduction::query()->count())->toBe(0)
+        ->and($eggBatch->fresh()->remaining_milli)->toBe(100_000);
+});
+
+test('deleting a staff membership preserves the append-only ledger', function () {
+    [, $branch, , $manager] = stockWorld();
+    $rice = app(RecipeActions::class)->createIngredient($manager, ['name_en' => 'Rice', 'canonical_unit' => 'g']);
+    stockReceive($manager, $branch, $rice, 1_000_000, 10_000);
+    $movement = StockMovement::query()->sole();
+    expect($movement->actor_membership_id)->toBe($manager->id);
+
+    // SET NULL on delete would UPDATE the ledger and trip the
+    // append-only trigger; attribution is historical and the
+    // membership must be deletable without touching movements.
+    $manager->delete();
+
+    expect(TenantMembership::query()->whereKey($manager->id)->exists())->toBeFalse()
+        ->and(StockMovement::query()->sole()->actor_membership_id)->toBe($manager->id)
+        ->and(StockMovement::query()->sole()->quantity_milli)->toBe(1_000_000);
 });

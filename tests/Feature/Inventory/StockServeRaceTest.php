@@ -1,8 +1,11 @@
 <?php
 
+use App\Modules\Floor\Models\Branch;
 use App\Modules\Identity\Models\TenantMembership;
 use App\Modules\Inventory\Actions\RecipeActions;
 use App\Modules\Inventory\Actions\StockActions;
+use App\Modules\Inventory\Models\Ingredient;
+use App\Modules\Inventory\Models\Recipe;
 use App\Modules\Kitchen\Actions\KitchenActions;
 use App\Modules\Kitchen\Models\KitchenTicketItem;
 use App\Modules\Menu\Models\Category;
@@ -172,4 +175,202 @@ test('concurrent retry of the same serve deducts exactly once', function () {
         ->and((int) DB::table('stock_allocations')->sum('quantity_milli'))->toBe(600_000)
         ->and((int) DB::table('stock_batches')->where('id', $batch->id)->value('remaining_milli'))
         ->toBe(4_400_000);
+});
+
+/** Fork a child running $fn on its own connection; writes backend pid + result files. */
+
+/**
+ * Fork a child running $fn on its own connection once the
+ * parent touches "{$name}.go". All children are forked while
+ * the parent is disconnected, so no child inherits (and on
+ * purge, terminates) the parent's backend socket; the parent
+ * reconnects afterwards to poll pg_blocking_pids.
+ */
+function stockRaceChild(string $dir, string $name, callable $fn): int
+{
+    $pid = pcntl_fork();
+    if ($pid === 0) {
+        try {
+            DB::purge();
+            DB::reconnect();
+            file_put_contents("{$dir}/{$name}.pid", (string) DB::selectOne('SELECT pg_backend_pid() AS pid')->pid);
+            stockRaceWaitFile("{$dir}/{$name}.go");
+            $fn();
+            $result = 'done';
+        } catch (Throwable $e) {
+            $result = 'error:'.$e->getMessage();
+        }
+        file_put_contents("{$dir}/{$name}.txt", $result);
+        posix_kill(posix_getpid(), SIGKILL);
+    }
+
+    return $pid;
+}
+
+function stockRaceWaitFile(string $path, int $timeoutSeconds = 30): bool
+{
+    $deadline = microtime(true) + $timeoutSeconds;
+    while (microtime(true) < $deadline) {
+        if (file_exists($path)) {
+            return true;
+        }
+        usleep(20_000);
+    }
+
+    return false;
+}
+
+/** Child body: hold a batch row lock until the release file appears. */
+function stockRaceLockHolder(string $dir, int $batchId): callable
+{
+    return function () use ($dir, $batchId) {
+        DB::beginTransaction();
+        DB::table('stock_batches')->where('id', $batchId)->lockForUpdate()->first();
+        file_put_contents("{$dir}/locked", '1');
+        stockRaceWaitFile("{$dir}/release");
+        DB::commit();
+    };
+}
+
+/** Wait until the named child's backend is blocked by another transaction. */
+function stockRaceWaitBlocked(string $dir, string $name, int $timeoutSeconds = 10): bool
+{
+    $deadline = microtime(true) + $timeoutSeconds;
+    while (microtime(true) < $deadline) {
+        $backendPid = @file_get_contents("{$dir}/{$name}.pid");
+        if ($backendPid !== false && $backendPid !== '') {
+            $row = DB::selectOne('SELECT cardinality(pg_blocking_pids(?)) AS blockers', [(int) $backendPid]);
+            if ((int) $row->blockers > 0) {
+                return true;
+            }
+        }
+        if (file_exists("{$dir}/{$name}.txt")) {
+            return false;
+        }
+        usleep(50_000);
+    }
+
+    return false;
+}
+
+test('batch expiring while serve waits for its lock is not consumed', function () {
+    [, $branch, $product, $manager, $rice] = stockRaceWorld();
+    $batch = app(StockActions::class)->receiveBatch($manager, $branch, $rice, [
+        'quantity_milli' => 1_000_000,
+        'batch_value_paisa' => 1_000,
+        'source_type' => 'opening',
+        'idempotency_key' => 'expiry-race-batch',
+        'expires_at' => now()->addSeconds(4)->toIso8601String(),
+    ]);
+    $itemId = stockRaceReadyItem($branch, $product);
+
+    // A lock-holder stalls the serve's candidate query (with
+    // its pre-lock expiry cutoff); the batch expires during
+    // the wait and must be re-checked after the lock is
+    // granted, not consumed on the stale cutoff.
+    DB::commit();
+    DB::disconnect();
+    $dir = sys_get_temp_dir().'/dinevara-stock-expiry-'.getmypid().'-'.uniqid();
+    mkdir($dir, 0777, true);
+    $holder = stockRaceChild($dir, 'holder', stockRaceLockHolder($dir, $batch->id));
+    $serve = stockRaceChild($dir, 'serve', function () use ($itemId) {
+        app(KitchenActions::class)->serveItem(
+            KitchenTicketItem::withoutTenantScope()->findOrFail($itemId),
+        );
+    });
+    DB::reconnect();
+    touch("{$dir}/holder.go");
+    stockRaceWaitFile("{$dir}/locked");
+    touch("{$dir}/serve.go");
+    $blocked = stockRaceWaitBlocked($dir, 'serve');
+    sleep(5); // expiry passes while serve is lock-blocked
+    touch("{$dir}/release");
+    pcntl_waitpid($holder, $status);
+    pcntl_waitpid($serve, $status);
+    $result = (string) @file_get_contents("{$dir}/serve.txt");
+    DB::beginTransaction();
+
+    expect($blocked)->toBeTrue()
+        ->and($result)->toBe('done')
+        ->and(DB::table('stock_allocations')->where('batch_id', $batch->id)->count())->toBe(0)
+        ->and((int) DB::table('stock_batches')->where('id', $batch->id)->value('remaining_milli'))->toBe(1_000_000)
+        ->and(DB::table('stock_shortages')->where('quantity_milli', 600_000)->count())->toBe(1);
+});
+
+test('receipt cannot interleave a multi-ingredient serve decision', function () {
+    [, $branch, $product, $manager, $rice] = stockRaceWorld();
+    $recipes = app(RecipeActions::class);
+    $egg = $recipes->createIngredient($manager, ['name_en' => 'Egg', 'canonical_unit' => 'pcs']);
+    $recipe = Recipe::query()->where('product_id', $product->id)->firstOrFail();
+    $recipes->publish($manager, $recipes->createDraft($manager, $recipe, [
+        ['ingredient_id' => $rice->id, 'quantity_milli' => 100_000],
+        ['ingredient_id' => $egg->id, 'quantity_milli' => 2_000],
+    ]));
+    $riceBatch = app(StockActions::class)->receiveBatch($manager, $branch, $rice, [
+        'quantity_milli' => 1_000_000,
+        'batch_value_paisa' => 1_000,
+        'source_type' => 'opening',
+        'idempotency_key' => 'gate-rice-batch',
+    ]);
+    $itemId = stockRaceReadyItem($branch, $product);
+    $managerId = $manager->id;
+    $branchId = $branch->id;
+    $eggId = $egg->id;
+
+    // A lock-holder stalls the serve on the rice batch lock
+    // after it has taken its canonical ingredient gates. An
+    // egg receipt started now must block on the egg gate
+    // (pg_blocking_pids) instead of landing mid-decision, so
+    // the serve decides on one consistent snapshot: egg
+    // shortage, receipt batch untouched.
+    DB::commit();
+    DB::disconnect();
+    $dir = sys_get_temp_dir().'/dinevara-stock-gate-'.getmypid().'-'.uniqid();
+    mkdir($dir, 0777, true);
+    $holder = stockRaceChild($dir, 'holder', stockRaceLockHolder($dir, $riceBatch->id));
+    $serve = stockRaceChild($dir, 'serve', function () use ($itemId) {
+        app(KitchenActions::class)->serveItem(
+            KitchenTicketItem::withoutTenantScope()->findOrFail($itemId),
+        );
+    });
+    $receipt = stockRaceChild($dir, 'receipt', function () use ($managerId, $branchId, $eggId) {
+        app(StockActions::class)->receiveBatch(
+            TenantMembership::query()->findOrFail($managerId),
+            Branch::withoutTenantScope()->findOrFail($branchId),
+            Ingredient::withoutTenantScope()->findOrFail($eggId),
+            [
+                'quantity_milli' => 10_000,
+                'batch_value_paisa' => 500,
+                'source_type' => 'opening',
+                'idempotency_key' => 'gate-egg-batch',
+            ],
+        );
+    });
+    DB::reconnect();
+    touch("{$dir}/holder.go");
+    stockRaceWaitFile("{$dir}/locked");
+    touch("{$dir}/serve.go");
+    $serveBlocked = stockRaceWaitBlocked($dir, 'serve');
+    touch("{$dir}/receipt.go");
+    $receiptBlocked = stockRaceWaitBlocked($dir, 'receipt', 5);
+    $receiptDoneEarly = file_exists("{$dir}/receipt.txt");
+
+    touch("{$dir}/release");
+    pcntl_waitpid($holder, $status);
+    pcntl_waitpid($serve, $status);
+    pcntl_waitpid($receipt, $status);
+    $serveResult = (string) @file_get_contents("{$dir}/serve.txt");
+    $receiptResult = (string) @file_get_contents("{$dir}/receipt.txt");
+    DB::beginTransaction();
+
+    $eggBatch = DB::table('stock_batches')->where('idempotency_key', 'gate-egg-batch')->first();
+    expect($serveBlocked)->toBeTrue()
+        ->and($receiptBlocked)->toBeTrue()
+        ->and($receiptDoneEarly)->toBeFalse()
+        ->and($serveResult)->toBe('done')
+        ->and($receiptResult)->toBe('done')
+        ->and(DB::table('stock_shortages')->where('ingredient_id', $eggId)->where('quantity_milli', 2_000)->count())->toBe(1)
+        ->and($eggBatch)->not->toBeNull()
+        ->and((int) $eggBatch->remaining_milli)->toBe(10_000)
+        ->and((int) DB::table('stock_batches')->where('id', $riceBatch->id)->value('remaining_milli'))->toBe(900_000);
 });
