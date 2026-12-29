@@ -10,6 +10,7 @@ use App\Modules\Menu\Models\BranchProduct;
 use App\Modules\Menu\Models\Product;
 use App\Modules\Tenancy\TenantContext;
 use App\Modules\Tenancy\TenantSettings;
+use Illuminate\Validation\ValidationException;
 use Livewire\Attributes\Layout;
 use Livewire\Component;
 
@@ -29,6 +30,8 @@ class KitchenDisplay extends Component
     public int $lastTicketId = 0;
 
     public string $notice = '';
+
+    public string $error = '';
 
     public function mount(): void
     {
@@ -71,19 +74,45 @@ class KitchenDisplay extends Component
         $this->authorizeOperate($item->ticket->branch_id);
         $actions = app(KitchenActions::class);
 
-        match ($item->status) {
-            'queued' => $actions->startItem($item),
-            'preparing' => $actions->readyItem($item),
-            'ready' => $actions->serveItem($item),
-            default => null,
-        };
+        $this->error = '';
+        try {
+            match ($item->status) {
+                'queued' => $actions->startItem($item),
+                'preparing' => $actions->readyItem($item),
+                'ready' => $actions->serveItem($item),
+                default => null,
+            };
+        } catch (ValidationException $e) {
+            // Domain blocks (strict stock, voided, cancelled)
+            // must be explained on the board, not vanish into a
+            // Livewire error dialog. The serve transaction has
+            // already rolled back: nothing was deducted.
+            $reason = collect($e->errors())->flatten()->first() ?? 'This item could not be updated.';
+            $this->error = $item->status === 'ready'
+                ? "This item was not served. {$reason}"
+                : "This item could not be updated. {$reason}";
+        }
     }
 
     public function serveTicket(int $ticketId): void
     {
         $ticket = KitchenTicket::query()->findOrFail($ticketId);
         $this->authorizeOperate($ticket->branch_id);
-        app(KitchenActions::class)->serveTicket($ticket);
+        $this->error = '';
+        $readyBefore = $ticket->items()->where('status', 'ready')->count();
+        try {
+            app(KitchenActions::class)->serveTicket($ticket);
+        } catch (ValidationException $e) {
+            // Serve-all is per-item atomic: items before the
+            // blocked one stay served. Say exactly that instead
+            // of implying the whole ticket failed or succeeded.
+            $stillReady = $ticket->items()->where('status', 'ready')->count();
+            $served = max(0, $readyBefore - $stillReady);
+            $reason = collect($e->errors())->flatten()->first() ?? 'An item could not be served.';
+            $this->error = $served > 0
+                ? "Serve all partially completed: {$served} served, {$stillReady} still ready. {$reason}"
+                : "Serve all blocked: 0 served, {$stillReady} still ready. {$reason}";
+        }
     }
 
     public function bump(int $ticketId): void
