@@ -12,11 +12,13 @@ use App\Modules\Inventory\Models\RecipeVersionLine;
 use App\Modules\Inventory\Models\StockAllocation;
 use App\Modules\Inventory\Models\StockBatch;
 use App\Modules\Inventory\Models\StockDeduction;
+use App\Modules\Inventory\Models\StockIdempotencyKey;
 use App\Modules\Inventory\Models\StockMovement;
 use App\Modules\Inventory\Models\StockShortage;
 use App\Modules\Ordering\Models\Order;
 use App\Modules\Ordering\Models\OrderItem;
 use App\Modules\Platform\Models\Tenant;
+use App\Modules\Tenancy\Models\TenantSetting;
 use App\Modules\Tenancy\TenantContext;
 use App\Support\BusinessDate;
 use Carbon\CarbonImmutable;
@@ -100,9 +102,13 @@ class StockActions
             isset($attrs['received_at']) ? $receivedAt->toIso8601String() : null,
         ], JSON_THROW_ON_ERROR));
 
+        $this->assertExternalIdempotencyKey($attrs['idempotency_key']);
         // Replay before state validation: an exact retry must
         // return the original batch even after it has expired
-        // or the ingredient was deactivated (plan 10.5).
+        // or the ingredient was deactivated (plan 10.5). The
+        // registry check also rejects a key another stock
+        // action already claimed (cross-action reuse).
+        $this->assertIdempotencyKeyMatches($branch->tenant_id, $attrs['idempotency_key'], 'receipt', $payloadHash);
         $existing = $this->batchByIdempotencyKey($branch->tenant_id, $attrs['idempotency_key']);
         if ($existing !== null) {
             return $this->replayReceipt($existing, $payloadHash);
@@ -124,6 +130,7 @@ class StockActions
 
         try {
             return DB::transaction(function () use ($actor, $branch, $ingredient, $quantityMilli, $valuePaisa, $sourceType, $expiryDate, $expiresAt, $receivedAt, $reason, $attrs, $payloadHash, $tz) {
+                $this->claimIdempotencyKey($branch->tenant_id, $attrs['idempotency_key'], 'receipt', $payloadHash);
                 // Canonical ingredient gate: a receipt and a
                 // multi-ingredient serve touching this ingredient
                 // serialise, so a serve never decides on a
@@ -182,6 +189,7 @@ class StockActions
                 return $batch;
             });
         } catch (QueryException $e) {
+            $this->assertIdempotencyKeyMatches($branch->tenant_id, $attrs['idempotency_key'], 'receipt', $payloadHash);
             // Concurrent same-key receipt won the unique index.
             $winner = $this->batchByIdempotencyKey($branch->tenant_id, $attrs['idempotency_key']);
             if ($winner !== null) {
@@ -191,10 +199,10 @@ class StockActions
         }
     }
 
-    /** Operational waste threshold (plan 11.2): BDT 500 in paisa. */
+    /** Default operational waste threshold (plan 11.2): BDT 500 in paisa; tenant-configurable. */
     public const WASTE_THRESHOLD_PAISA = 50_000;
 
-    /** Manager write-off ceiling (plan 11.2): BDT 5,000 in paisa. */
+    /** Default manager write-off ceiling (plan 11.2): BDT 5,000 in paisa; tenant-configurable. */
     public const MANAGER_WRITEOFF_CEILING_PAISA = 500_000;
 
     /**
@@ -238,12 +246,22 @@ class StockActions
         if ($reason === '') {
             throw ValidationException::withMessages(['reason' => 'A reason code is required.']);
         }
+        if (in_array(strtolower($reason), ['expiry', 'expired'], true)) {
+            // Expiry spoilage targets the actual expired batch
+            // only (plan 4.2); FEFO here would consume unexpired
+            // stock and mislabel it as expiry.
+            throw ValidationException::withMessages([
+                'reason' => 'Expiry spoilage must write off the expired batch itself, not FEFO stock.',
+            ]);
+        }
+        $this->assertExternalIdempotencyKey($attrs['idempotency_key']);
         $payloadHash = hash('sha256', json_encode([
             $branch->id, $ingredient->id, $type, $quantityMilli, $reason, $orderItemId,
         ], JSON_THROW_ON_ERROR));
 
         try {
             return DB::transaction(function () use ($actor, $branch, $ingredient, $type, $quantityMilli, $reason, $orderItemId, $attrs, $payloadHash) {
+                $this->claimIdempotencyKey($branch->tenant_id, $attrs['idempotency_key'], 'movement', $payloadHash);
                 $this->lockIngredientGates($branch->tenant_id, $branch->id, [$ingredient->id]);
 
                 $replay = $this->movementGroupByKey($branch->tenant_id, $attrs['idempotency_key'], $payloadHash);
@@ -297,11 +315,12 @@ class StockActions
                         'quantity_milli' => 'Not enough available stock to record this '.$type.'.',
                     ]);
                 }
-                $this->assertWriteoffAuthority($actor, $plan['total_cost_paisa']);
+                $this->assertWriteoffAuthority($actor, $branch, $plan['total_cost_paisa']);
 
                 return $this->postConsumption($base, $plan, $attrs['idempotency_key'], $payloadHash);
             });
         } catch (QueryException $e) {
+            $this->assertIdempotencyKeyMatches($branch->tenant_id, $attrs['idempotency_key'], 'movement', $payloadHash);
             $replay = $this->movementGroupByKey($branch->tenant_id, $attrs['idempotency_key'], $payloadHash);
             if ($replay !== null) {
                 return $replay;
@@ -323,11 +342,16 @@ class StockActions
     {
         $branch = Branch::withoutTenantScope()->findOrFail($batch->branch_id);
         $this->assertBranchActor($actor, $branch, 'inventory.movements.record');
-        $reason = trim((string) ($attrs['reason'] ?? 'expiry')) ?: 'expiry';
+        $reason = strtolower(trim((string) ($attrs['reason'] ?? 'expiry'))) ?: 'expiry';
+        if ($reason !== 'expiry') {
+            throw ValidationException::withMessages(['reason' => 'Expiry write-off reason must be expiry.']);
+        }
+        $this->assertExternalIdempotencyKey($attrs['idempotency_key']);
         $payloadHash = hash('sha256', json_encode(['expiry_writeoff', $batch->id, $reason], JSON_THROW_ON_ERROR));
 
         try {
             return DB::transaction(function () use ($actor, $branch, $batch, $reason, $attrs, $payloadHash) {
+                $this->claimIdempotencyKey($branch->tenant_id, $attrs['idempotency_key'], 'expiry_writeoff', $payloadHash);
                 $this->lockIngredientGates($branch->tenant_id, $branch->id, [$batch->ingredient_id]);
 
                 $replay = $this->movementGroupByKey($branch->tenant_id, $attrs['idempotency_key'], $payloadHash);
@@ -343,7 +367,7 @@ class StockActions
                     throw ValidationException::withMessages(['batch' => 'This batch has not expired yet.']);
                 }
                 $cost = self::cumulativeAllocationCost($locked, $locked->remaining_milli);
-                $this->assertWriteoffAuthority($actor, $cost);
+                $this->assertWriteoffAuthority($actor, $branch, $cost);
 
                 $movement = StockMovement::create([
                     'tenant_id' => $branch->tenant_id,
@@ -374,6 +398,7 @@ class StockActions
                 return $movement;
             });
         } catch (QueryException $e) {
+            $this->assertIdempotencyKeyMatches($branch->tenant_id, $attrs['idempotency_key'], 'expiry_writeoff', $payloadHash);
             $replay = $this->movementGroupByKey($branch->tenant_id, $attrs['idempotency_key'], $payloadHash);
             if ($replay !== null) {
                 return $replay->firstOrFail();
@@ -398,12 +423,31 @@ class StockActions
         $marked = 0;
         foreach ($branches as $candidate) {
             $tz = $this->branchTimezone($candidate);
-            $marked += DB::transaction(function () use ($candidate, $tz) {
+            // Canonical lock order, same as every other stock
+            // writer: ingredient gates (id order) before batch
+            // row locks. Locking batches first inverted against
+            // serves/resolutions holding a gate and waiting on
+            // a batch (deadlock).
+            $ingredientIds = StockBatch::withoutTenantScope()
+                ->where('branch_id', $candidate->id)
+                ->where('status', 'active')
+                ->where('remaining_milli', '>', 0)
+                ->where(fn ($q) => $q->whereNotNull('expiry_date')->orWhereNotNull('expires_at'))
+                ->distinct()
+                ->pluck('ingredient_id')
+                ->map(fn ($id) => (int) $id)
+                ->all();
+            if ($ingredientIds === []) {
+                continue;
+            }
+            $marked += DB::transaction(function () use ($candidate, $tz, $ingredientIds) {
+                $this->lockIngredientGates($candidate->tenant_id, $candidate->id, $ingredientIds);
                 $batches = StockBatch::withoutTenantScope()
                     ->where('branch_id', $candidate->id)
                     ->where('status', 'active')
                     ->where('remaining_milli', '>', 0)
                     ->where(fn ($q) => $q->whereNotNull('expiry_date')->orWhereNotNull('expires_at'))
+                    ->orderBy('ingredient_id')
                     ->orderBy('id')
                     ->lockForUpdate()
                     ->get()
@@ -444,12 +488,38 @@ class StockActions
         if ($reason === '') {
             throw ValidationException::withMessages(['reason' => 'A resolution reason is required.']);
         }
+        $this->assertExternalIdempotencyKey($attrs['idempotency_key']);
         $payloadHash = hash('sha256', json_encode([$shortage->id, $mode, $reason], JSON_THROW_ON_ERROR));
 
+        try {
+            return $this->resolveShortageInTransaction($actor, $branch, $shortage, $mode, $reason, $attrs, $payloadHash);
+        } catch (QueryException $e) {
+            $this->assertIdempotencyKeyMatches($branch->tenant_id, $attrs['idempotency_key'], 'shortage_resolution', $payloadHash);
+            $resolved = StockShortage::withoutTenantScope()->whereKey($shortage->id)->first();
+            if ($resolved !== null && $resolved->status === 'resolved'
+                && $resolved->resolution_idempotency_key === $attrs['idempotency_key']
+                && hash_equals((string) $resolved->resolution_payload_hash, $payloadHash)) {
+                return $resolved;
+            }
+            throw $e;
+        }
+    }
+
+    /** @param array{mode?: string, reason?: string, idempotency_key: string} $attrs */
+    private function resolveShortageInTransaction(TenantMembership $actor, Branch $branch, StockShortage $shortage, string $mode, string $reason, array $attrs, string $payloadHash): StockShortage
+    {
         return DB::transaction(function () use ($actor, $branch, $shortage, $mode, $reason, $attrs, $payloadHash) {
+            // Canonical order: registry claim -> ingredient gate
+            // -> shortage -> deduction -> batches -> movements.
+            // Concurrent resolutions (same shortage, or two
+            // shortages of one deduction) serialise on the gate
+            // or the deduction lock, never deadlock.
+            $this->claimIdempotencyKey($branch->tenant_id, $attrs['idempotency_key'], 'shortage_resolution', $payloadHash);
             $this->lockIngredientGates($branch->tenant_id, $branch->id, [$shortage->ingredient_id]);
 
             $locked = StockShortage::withoutTenantScope()->whereKey($shortage->id)->lockForUpdate()->firstOrFail();
+            $deduction = StockDeduction::withoutTenantScope()
+                ->whereKey($locked->deduction_id)->lockForUpdate()->firstOrFail();
             if ($locked->status === 'resolved') {
                 if ($locked->resolution_idempotency_key === $attrs['idempotency_key']
                     && hash_equals((string) $locked->resolution_payload_hash, $payloadHash)) {
@@ -490,7 +560,7 @@ class StockActions
                         'quantity_milli' => 'Not enough available stock to allocate against this shortage.',
                     ]);
                 }
-                $movements = $this->postConsumption($base, $plan, $attrs['idempotency_key'], $payloadHash);
+                $movements = $this->postConsumption($base, $plan, $attrs['idempotency_key'], $payloadHash, $deduction->id);
                 $addedCost = $plan['total_cost_paisa'];
             }
 
@@ -505,8 +575,6 @@ class StockActions
                 'resolution_payload_hash' => $payloadHash,
             ])->save();
 
-            $deduction = StockDeduction::withoutTenantScope()
-                ->whereKey($locked->deduction_id)->lockForUpdate()->firstOrFail();
             $stillOpen = StockShortage::withoutTenantScope()
                 ->where('deduction_id', $deduction->id)
                 ->where('status', 'unresolved')
@@ -529,17 +597,85 @@ class StockActions
         }
     }
 
-    /** Value authority (plan 11.2), checked on locked figures. */
-    private function assertWriteoffAuthority(TenantMembership $actor, int $valuePaisa): void
+    /**
+     * Value authority (plan 11.2), checked on locked figures.
+     * Thresholds are tenant-configurable settings (branch value
+     * wins over tenant-wide), defaults BDT 500 / BDT 5,000.
+     */
+    private function assertWriteoffAuthority(TenantMembership $actor, Branch $branch, int $valuePaisa): void
     {
-        if ($valuePaisa <= self::WASTE_THRESHOLD_PAISA) {
+        $threshold = $this->inventorySetting($branch, 'inventory.waste_threshold_paisa', self::WASTE_THRESHOLD_PAISA);
+        $ceiling = max($threshold, $this->inventorySetting($branch, 'inventory.manager_writeoff_ceiling_paisa', self::MANAGER_WRITEOFF_CEILING_PAISA));
+        if ($valuePaisa <= $threshold) {
             return;
         }
         if (! RolePermissions::allows($actor, 'inventory.writeoff')
-            || ($actor->role !== 'owner' && $valuePaisa > self::MANAGER_WRITEOFF_CEILING_PAISA)) {
-            throw new AuthorizationException(
-                'This write-off exceeds your authority: above BDT 500 needs a manager, above BDT 5,000 the owner.'
-            );
+            || ($actor->role !== 'owner' && $valuePaisa > $ceiling)) {
+            throw new AuthorizationException(sprintf(
+                'This write-off exceeds your authority: above BDT %s needs a manager, above BDT %s the owner.',
+                number_format($threshold / 100, 2),
+                number_format($ceiling / 100, 2),
+            ));
+        }
+    }
+
+    /** Non-negative integer paisa setting for a branch, or the default. */
+    private function inventorySetting(Branch $branch, string $key, int $default): int
+    {
+        $setting = TenantSetting::withoutTenantScope()
+            ->where('tenant_id', $branch->tenant_id)
+            ->where('key', $key)
+            ->where(fn ($q) => $q->whereNull('branch_id')->orWhere('branch_id', $branch->id))
+            ->orderByRaw('branch_id IS NULL') // branch-specific first
+            ->first();
+        /** @var mixed $value */
+        $value = $setting?->value;
+        $value = is_array($value) && array_key_exists('v', $value) ? $value['v'] : $value;
+
+        return is_int($value) && $value >= 0 ? $value : $default;
+    }
+
+    /** Internal serve keys are reserved; external callers cannot claim one. */
+    private function assertExternalIdempotencyKey(string $key): void
+    {
+        if (str_starts_with($key, 'serve:')) {
+            throw ValidationException::withMessages([
+                'idempotency_key' => 'This idempotency key prefix is reserved for serve deductions.',
+            ]);
+        }
+    }
+
+    /**
+     * Claim a tenant idempotency key for one stock action in
+     * the registry (plan 10.5). Same key + same action + same
+     * payload is a replay; any other reuse — including a
+     * different action — is a conflict and changes nothing.
+     * insertOrIgnore waits out a concurrent claim, then the
+     * re-read decides whose claim stands.
+     */
+    private function claimIdempotencyKey(int $tenantId, string $key, string $action, string $payloadHash): void
+    {
+        DB::table('stock_idempotency_keys')->insertOrIgnore([
+            'tenant_id' => $tenantId,
+            'idempotency_key' => $key,
+            'action' => $action,
+            'payload_hash' => $payloadHash,
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+        $this->assertIdempotencyKeyMatches($tenantId, $key, $action, $payloadHash);
+    }
+
+    private function assertIdempotencyKeyMatches(int $tenantId, string $key, string $action, string $payloadHash): void
+    {
+        $row = StockIdempotencyKey::withoutTenantScope()
+            ->where('tenant_id', $tenantId)
+            ->where('idempotency_key', $key)
+            ->first();
+        if ($row !== null && ($row->action !== $action || ! hash_equals((string) $row->payload_hash, $payloadHash))) {
+            throw ValidationException::withMessages([
+                'idempotency_key' => 'This key was already used for a different inventory operation.',
+            ]);
         }
     }
 
@@ -628,7 +764,7 @@ class StockActions
      * @param  array{takes: list<array{batch: StockBatch, quantity_milli: int, cost_paisa: int}>, total_cost_paisa: int}  $plan
      * @return Collection<int, StockMovement>
      */
-    private function postConsumption(array $base, array $plan, string $idempotencyKey, string $payloadHash): Collection
+    private function postConsumption(array $base, array $plan, string $idempotencyKey, string $payloadHash, ?int $allocationDeductionId = null): Collection
     {
         $movements = collect();
         foreach ($plan['takes'] as $index => $take) {
@@ -647,6 +783,34 @@ class StockActions
                 'status' => $batch->remaining_milli - $take['quantity_milli'] === 0 ? 'depleted' : 'active',
                 'version' => $batch->version + 1,
             ])->save();
+
+            if ($allocationDeductionId !== null) {
+                // Late allocation (shortage resolution): the
+                // deduction's allocation rows must reconcile to
+                // its total cost, exactly like serve-time rows.
+                // Unique (deduction, batch): a batch already
+                // partly allocated to this deduction is topped up.
+                $allocation = StockAllocation::withoutTenantScope()
+                    ->where('deduction_id', $allocationDeductionId)
+                    ->where('batch_id', $batch->id)
+                    ->lockForUpdate()
+                    ->first();
+                if ($allocation === null) {
+                    StockAllocation::create([
+                        'tenant_id' => $base['tenant_id'],
+                        'deduction_id' => $allocationDeductionId,
+                        'batch_id' => $batch->id,
+                        'ingredient_id' => $base['ingredient_id'],
+                        'quantity_milli' => $take['quantity_milli'],
+                        'cost_paisa' => $take['cost_paisa'],
+                    ]);
+                } else {
+                    $allocation->forceFill([
+                        'quantity_milli' => self::toInt(bcadd((string) $allocation->quantity_milli, (string) $take['quantity_milli'])),
+                        'cost_paisa' => self::toInt(bcadd((string) $allocation->cost_paisa, (string) $take['cost_paisa'])),
+                    ])->save();
+                }
+            }
         }
 
         return $movements;
@@ -742,6 +906,23 @@ class StockActions
         if (DB::transactionLevel() < 1) {
             throw new \LogicException('postDeductionForServe must run inside the fulfilment transaction with the order item locked.');
         }
+        $branch = Branch::withoutTenantScope()->findOrFail($order->branch_id);
+        $actor = app(TenantContext::class)->membership();
+        $actorId = $actor !== null && $actor->tenant_id === $order->tenant_id ? $actor->id : null;
+
+        $required = $item->recipe_version_id === null ? [] : $this->requiredQuantities($item);
+        $payloadHash = hash('sha256', json_encode([
+            $item->id, $item->recipe_version_id, $item->qty,
+            $item->modifiers()->orderBy('modifier_id')->pluck('modifier_id')->all(),
+        ], JSON_THROW_ON_ERROR));
+
+        // Canonical order: registry claim -> ingredient gates
+        // (ingredient-id order) -> deduction lock -> batches.
+        // Taking the deduction lock before the gates inverted
+        // against shortage resolution (gate -> deduction).
+        $this->claimIdempotencyKey($order->tenant_id, 'serve:order-item:'.$item->id, 'serve_deduction', $payloadHash);
+        $this->lockIngredientGates($order->tenant_id, $order->branch_id, array_keys($required));
+
         $existing = StockDeduction::withoutTenantScope()
             ->where('order_item_id', $item->id)
             ->lockForUpdate()
@@ -753,18 +934,6 @@ class StockActions
             return null; // historical pre-engine serve; see docblock
         }
 
-        $branch = Branch::withoutTenantScope()->findOrFail($order->branch_id);
-        $actor = app(TenantContext::class)->membership();
-        $actorId = $actor !== null && $actor->tenant_id === $order->tenant_id ? $actor->id : null;
-
-        $required = $item->recipe_version_id === null ? [] : $this->requiredQuantities($item);
-
-        // Canonical ingredient gates (ingredient-id order)
-        // before reading any batch: receipts for these
-        // ingredients serialise against this decision, so the
-        // serve sees either the whole receipt or none of it.
-        $this->lockIngredientGates($order->tenant_id, $order->branch_id, array_keys($required));
-
         $deduction = StockDeduction::create([
             'tenant_id' => $order->tenant_id,
             'branch_id' => $order->branch_id,
@@ -773,10 +942,7 @@ class StockActions
             'status' => $item->recipe_version_id === null ? 'no_recipe' : 'pending',
             'total_cost_paisa' => 0,
             'idempotency_key' => 'serve:order-item:'.$item->id,
-            'payload_hash' => hash('sha256', json_encode([
-                $item->id, $item->recipe_version_id, $item->qty,
-                $item->modifiers()->orderBy('modifier_id')->pluck('modifier_id')->all(),
-            ], JSON_THROW_ON_ERROR)),
+            'payload_hash' => $payloadHash,
             'actor_membership_id' => $actorId,
             'posted_at' => now(),
         ]);
