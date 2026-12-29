@@ -32,6 +32,10 @@
         </button>
     </div>
 
+    @if ($error)
+        <div role="alert" style="margin-top:14px; background:#fdf0ef; border:1px solid #f3c2bd; color:#7a1f16; border-radius:12px; padding:10px 14px; font-weight:600;">{{ $error }}</div>
+    @endif
+
     @if ($notice)
         <div style="margin-top:14px; background:#eaf7ee; border:1px solid #bfe6cc; border-radius:12px; padding:10px 14px;">{{ $notice }}</div>
     @endif
