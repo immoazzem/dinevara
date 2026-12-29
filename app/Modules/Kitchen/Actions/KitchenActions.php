@@ -4,6 +4,7 @@ namespace App\Modules\Kitchen\Actions;
 
 use App\Modules\Floor\Models\Branch;
 use App\Modules\Floor\Models\TableSession;
+use App\Modules\Inventory\Actions\StockActions;
 use App\Modules\Kitchen\Events\TicketUpdated;
 use App\Modules\Kitchen\Models\KitchenTicket;
 use App\Modules\Kitchen\Models\KitchenTicketItem;
@@ -21,6 +22,8 @@ use Illuminate\Validation\ValidationException;
  */
 class KitchenActions
 {
+    public function __construct(private readonly StockActions $stock) {}
+
     /** @return array<int, KitchenTicket> */
     public function fire(Order $order): array
     {
@@ -132,8 +135,30 @@ class KitchenActions
             if ($order->order_status === 'cancelled') {
                 throw ValidationException::withMessages(['status' => 'This order was cancelled and cannot be prepared.']);
             }
+            if ($to === 'served' && $locked->status === 'served' && $orderItem->fulfilment_status === 'served') {
+                // Exactly-once retry (plan 3.2): a retried serve
+                // finds the existing deduction and returns it —
+                // never a second deduction. A legacy item served
+                // before the stock engine posts its deduction now.
+                $this->stock->postDeductionForServe($order, $orderItem);
+
+                return $locked;
+            }
             if (! in_array($locked->status, $from, true)) {
                 throw ValidationException::withMessages(['status' => "Cannot move a {$locked->status} kitchen item to {$to}."]);
+            }
+
+            if ($to === 'served') {
+                // Atomic serve + deduction (plan 3.2): the FEFO
+                // deduction posts inside this same transaction,
+                // after the session -> order -> item -> ticket
+                // locks above. Strict-mode shortage throws here
+                // and rolls the whole serve back: no state where
+                // an item is served but undeducted, or deducted
+                // but not served. This is the only served
+                // transition in the codebase (serveItem and
+                // serveTicket both funnel through moveItem).
+                $this->stock->postDeductionForServe($order, $orderItem);
             }
 
             $locked->forceFill(array_filter(['status' => $to, $stamp => $stamp ? now() : null]))->save();
