@@ -43,7 +43,10 @@ return new class extends Migration
         });
 
         Schema::table('stock_movements', function (Blueprint $table) {
+            // Indexes first: SQLite refuses to drop a column an
+            // index still references.
             $table->dropUnique(['tenant_id', 'idempotency_key']);
+            $table->dropIndex(['movement_group_id']);
             $table->dropColumn(['movement_group_id', 'idempotency_key', 'payload_hash']);
         });
     }
