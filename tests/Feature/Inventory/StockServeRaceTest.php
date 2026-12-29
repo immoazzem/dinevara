@@ -44,7 +44,7 @@ afterEach(function () {
     // cleanup must bypass its guard trigger.
     DB::statement("SET session_replication_role = 'replica'");
     foreach ([
-        'stock_shortages', 'stock_movements', 'stock_allocations', 'stock_deductions', 'stock_batches',
+        'stock_idempotency_keys', 'stock_shortages', 'stock_movements', 'stock_allocations', 'stock_deductions', 'stock_batches',
         'kitchen_ticket_items', 'kitchen_tickets', 'order_item_modifiers', 'order_items', 'order_events', 'orders',
         'modifier_recipe_effects', 'recipe_version_lines', 'recipe_versions', 'recipes', 'ingredients',
         'branch_products', 'products', 'categories', 'branches', 'tenant_memberships', 'tenant_settings',
@@ -524,4 +524,107 @@ test('concurrent duplicate shortage resolution with the same key resolves once',
         ->and(DB::table('stock_movements')->where('type', 'shortage_resolution')->count())->toBe(1)
         ->and((int) DB::table('stock_batches')->where('id', $batch->id)->value('remaining_milli'))->toBe(0)
         ->and((int) DB::table('stock_deductions')->value('total_cost_paisa'))->toBe(6_000);
+});
+
+test('concurrent resolutions with different keys resolve exactly once', function () {
+    [, $branch, $product, $manager, $rice] = stockRaceWorld();
+    $itemId = stockRaceReadyItem($branch, $product);
+    app(KitchenActions::class)->serveItem(KitchenTicketItem::withoutTenantScope()->findOrFail($itemId));
+    $shortageId = (int) DB::table('stock_shortages')->value('id');
+    $batch = app(StockActions::class)->receiveBatch($manager, $branch, $rice, [
+        'quantity_milli' => 600_000, 'batch_value_paisa' => 6_000,
+        'source_type' => 'opening', 'idempotency_key' => 'diff-resolve-batch',
+    ]);
+    $managerId = $manager->id;
+    $make = fn (string $key) => function () use ($managerId, $shortageId, $key) {
+        app(StockActions::class)->resolveShortage(
+            TenantMembership::query()->findOrFail($managerId),
+            StockShortage::withoutTenantScope()->findOrFail($shortageId),
+            ['mode' => 'allocate', 'reason' => 'found', 'idempotency_key' => $key],
+        );
+    };
+
+    [$results, $blocked] = stockRaceTwoWriters($batch->id, $make('diff-resolve-a'), $make('diff-resolve-b'));
+
+    expect($blocked)->toBe([true, true])
+        ->and(collect($results)->filter(fn ($r) => $r === 'done')->count())->toBe(1)
+        ->and(DB::table('stock_movements')->where('type', 'shortage_resolution')->count())->toBe(1)
+        ->and(DB::table('stock_allocations')->where('batch_id', $batch->id)->count())->toBe(1)
+        ->and((int) DB::table('stock_deductions')->value('total_cost_paisa'))->toBe(6_000)
+        ->and((int) DB::table('stock_batches')->where('id', $batch->id)->value('remaining_milli'))->toBe(0);
+});
+
+test('expiry sweep takes canonical ingredient gate before batch locks', function () {
+    [, $branch, , $manager, $rice] = stockRaceWorld();
+    $batch = app(StockActions::class)->receiveBatch($manager, $branch, $rice, [
+        'quantity_milli' => 600_000, 'batch_value_paisa' => 6_000,
+        'source_type' => 'opening', 'idempotency_key' => 'sweep-gate-batch',
+        'expires_at' => now()->addHour()->toIso8601String(),
+    ]);
+    DB::table('stock_batches')->where('id', $batch->id)->update(['expires_at' => now()->subHour()]);
+    [$tenantId, $branchId, $riceId] = [$branch->tenant_id, $branch->id, $rice->id];
+
+    DB::commit();
+    DB::disconnect();
+    $dir = sys_get_temp_dir().'/dinevara-sweep-gate-'.getmypid().'-'.uniqid();
+    mkdir($dir, 0777, true);
+    $holder = stockRaceChild($dir, 'holder', function () use ($dir, $tenantId, $branchId, $riceId) {
+        DB::beginTransaction();
+        DB::select('SELECT pg_advisory_xact_lock(hashtextextended(?, 0))', ["dinevara-stock:{$tenantId}:{$branchId}:{$riceId}"]);
+        file_put_contents("{$dir}/locked", '1');
+        stockRaceWaitFile("{$dir}/release");
+        DB::commit();
+    });
+    $sweep = stockRaceChild($dir, 'sweep', function () use ($branchId) {
+        app(StockActions::class)->markExpiredBatches(Branch::withoutTenantScope()->findOrFail($branchId));
+    });
+    DB::reconnect();
+    touch("{$dir}/holder.go");
+    stockRaceWaitFile("{$dir}/locked");
+    touch("{$dir}/sweep.go");
+    $blocked = stockRaceWaitBlocked($dir, 'sweep', 5);
+    $doneEarly = file_exists("{$dir}/sweep.txt");
+    touch("{$dir}/release");
+    pcntl_waitpid($holder, $status);
+    pcntl_waitpid($sweep, $status);
+    $result = (string) @file_get_contents("{$dir}/sweep.txt");
+    DB::beginTransaction();
+
+    expect($blocked)->toBeTrue()
+        ->and($doneEarly)->toBeFalse()
+        ->and($result)->toBe('done')
+        ->and(DB::table('stock_batches')->where('id', $batch->id)->value('status'))->toBe('expired');
+});
+
+test('concurrent cross-action reuse of one tenant key: exactly one action posts', function () {
+    [, $branch, , $manager, $rice] = stockRaceWorld();
+    $batch = app(StockActions::class)->receiveBatch($manager, $branch, $rice, [
+        'quantity_milli' => 600_000, 'batch_value_paisa' => 6_000,
+        'source_type' => 'opening', 'idempotency_key' => 'cross-race-seed',
+    ]);
+    [$managerId, $branchId, $riceId] = [$manager->id, $branch->id, $rice->id];
+
+    [$results, $blocked] = stockRaceTwoWriters($batch->id,
+        function () use ($managerId, $branchId, $riceId) {
+            app(StockActions::class)->recordMovement(
+                TenantMembership::query()->findOrFail($managerId),
+                Branch::withoutTenantScope()->findOrFail($branchId),
+                Ingredient::withoutTenantScope()->findOrFail($riceId),
+                ['type' => 'waste', 'quantity_milli' => 100_000, 'reason' => 'dropped', 'idempotency_key' => 'cross-race-key'],
+            );
+        },
+        function () use ($managerId, $branchId, $riceId) {
+            app(StockActions::class)->receiveBatch(
+                TenantMembership::query()->findOrFail($managerId),
+                Branch::withoutTenantScope()->findOrFail($branchId),
+                Ingredient::withoutTenantScope()->findOrFail($riceId),
+                ['quantity_milli' => 100_000, 'batch_value_paisa' => 1_000, 'source_type' => 'opening', 'idempotency_key' => 'cross-race-key'],
+            );
+        },
+    );
+
+    expect($blocked)->toBe([true, true])
+        ->and(collect($results)->filter(fn ($r) => $r === 'done')->count())->toBe(1)
+        ->and(DB::table('stock_movements')->where('idempotency_key', 'cross-race-key')->count()
+            + DB::table('stock_batches')->where('idempotency_key', 'cross-race-key')->count())->toBe(1);
 });

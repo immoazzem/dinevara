@@ -3,12 +3,15 @@
 use App\Modules\Identity\Models\TenantMembership;
 use App\Modules\Inventory\Actions\RecipeActions;
 use App\Modules\Inventory\Actions\StockActions;
+use App\Modules\Inventory\Models\StockAllocation;
 use App\Modules\Inventory\Models\StockBatch;
 use App\Modules\Inventory\Models\StockDeduction;
 use App\Modules\Inventory\Models\StockMovement;
 use App\Modules\Inventory\Models\StockShortage;
+use App\Modules\Tenancy\TenantSettings;
 use Carbon\Carbon;
 use Illuminate\Auth\Access\AuthorizationException;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
 
@@ -220,4 +223,116 @@ test('shortage resolution by accepting variance touches no stock; allocate witho
         ->and(StockBatch::query()->count())->toBe(0)
         ->and(StockDeduction::query()->sole()->status)->toBe('posted')
         ->and(StockMovement::query()->where('type', 'shortage_resolution')->sole()->quantity_milli)->toBe(0);
+});
+
+test('late shortage allocation creates allocation rows reconciling deduction and batch', function () {
+    [, $branch, $product, $manager] = stockWorld();
+    $rice = wasteIngredient($manager);
+    $first = stockReceive($manager, $branch, $rice, 400_000, 4_000);
+    stockRecipe($manager, $product, [['ingredient_id' => $rice->id, 'quantity_milli' => 1_000_000]]);
+    stockServe($branch, $product);
+    $shortage = StockShortage::query()->sole();
+    $later = stockReceive($manager, $branch, $rice, 1_000_000, 20_000);
+
+    app(StockActions::class)->resolveShortage($manager, $shortage, [
+        'mode' => 'allocate', 'reason' => 'found stock', 'idempotency_key' => 'late-alloc-1',
+    ]);
+
+    $deduction = StockDeduction::query()->sole();
+    $allocations = StockAllocation::query()->orderBy('batch_id')->get();
+    expect($allocations->pluck('batch_id')->all())->toBe([$first->id, $later->id])
+        ->and($allocations->pluck('quantity_milli')->all())->toBe([400_000, 600_000])
+        ->and($allocations->pluck('cost_paisa')->all())->toBe([4_000, 12_000])
+        ->and((int) $allocations->sum('cost_paisa'))->toBe($deduction->total_cost_paisa)
+        ->and($deduction->total_cost_paisa)->toBe(16_000)
+        ->and((int) StockMovement::query()->where('batch_id', $later->id)->sum('quantity_milli'))->toBe($later->fresh()->remaining_milli);
+});
+
+test('generic expiry spoilage cannot consume unexpired FEFO stock', function () {
+    [, $branch, , $manager, $cashier] = stockWorld();
+    $rice = wasteIngredient($manager);
+    $batch = stockReceive($manager, $branch, $rice, 1_000_000, 10_000);
+
+    expect(fn () => wasteRecord($cashier, $branch, $rice, 100_000, [
+        'type' => 'spoilage', 'reason' => 'expiry', 'idempotency_key' => 'generic-expiry',
+    ]))->toThrow(ValidationException::class)
+        ->and(fn () => app(StockActions::class)->writeOffExpiredBatch($manager, $batch, [
+            'reason' => 'damaged', 'idempotency_key' => 'writeoff-wrong-reason',
+        ]))->toThrow(ValidationException::class);
+    expect($batch->fresh()->remaining_milli)->toBe(1_000_000)
+        ->and(StockMovement::query()->where('type', 'spoilage')->count())->toBe(0);
+});
+
+test('tenant idempotency keys cannot cross inventory actions', function () {
+    [, $branch, $product, $manager, $cashier] = stockWorld();
+    $rice = wasteIngredient($manager);
+    stockReceive($manager, $branch, $rice, 1_000_000, 10_000, ['idempotency_key' => 'shared-key']);
+
+    expect(fn () => wasteRecord($cashier, $branch, $rice, 100_000, ['idempotency_key' => 'shared-key']))
+        ->toThrow(ValidationException::class);
+    wasteRecord($cashier, $branch, $rice, 100_000, ['idempotency_key' => 'waste-key']);
+    expect(fn () => stockReceive($manager, $branch, $rice, 100_000, 1_000, ['idempotency_key' => 'waste-key']))
+        ->toThrow(ValidationException::class)
+        ->and(fn () => wasteRecord($cashier, $branch, $rice, 100_000, ['idempotency_key' => 'serve:order-item:999']))
+        ->toThrow(ValidationException::class);
+
+    stockRecipe($manager, $product, [['ingredient_id' => $rice->id, 'quantity_milli' => 2_000_000]]);
+    stockServe($branch, $product);
+    $shortage = StockShortage::query()->sole();
+    expect(fn () => app(StockActions::class)->resolveShortage($manager, $shortage, [
+        'mode' => 'accept', 'reason' => 'variance', 'idempotency_key' => 'waste-key',
+    ]))->toThrow(ValidationException::class);
+    expect($shortage->fresh()->status)->toBe('unresolved');
+    app(StockActions::class)->resolveShortage($manager, $shortage, [
+        'mode' => 'accept', 'reason' => 'variance', 'idempotency_key' => 'resolution-key',
+    ]);
+    expect(fn () => wasteRecord($cashier, $branch, $rice, 100_000, ['idempotency_key' => 'resolution-key']))
+        ->toThrow(ValidationException::class);
+});
+
+test('write-off thresholds are tenant configurable with branch override', function () {
+    [, $branch, , $manager, $cashier] = stockWorld();
+    $rice = wasteIngredient($manager);
+    $batch = stockReceive($manager, $branch, $rice, 1_000_000, 20_000); // BDT 200
+    $settings = app(TenantSettings::class);
+    $settings->set('inventory.waste_threshold_paisa', 10_000); // BDT 100 tenant-wide
+
+    expect(fn () => wasteRecord($cashier, $branch, $rice, 1_000_000))->toThrow(AuthorizationException::class);
+    expect($batch->fresh()->remaining_milli)->toBe(1_000_000);
+
+    $settings->set('inventory.waste_threshold_paisa', 30_000, $branch->id); // branch wins
+    wasteRecord($cashier, $branch, $rice, 1_000_000);
+    expect($batch->fresh()->remaining_milli)->toBe(0);
+
+    $settings->set('inventory.waste_threshold_paisa', 10_000, $branch->id);
+    $settings->set('inventory.manager_writeoff_ceiling_paisa', 15_000, $branch->id);
+    $big = stockReceive($manager, $branch, $rice, 1_000_000, 20_000);
+    expect(fn () => wasteRecord($manager, $branch, $rice, 1_000_000, ['type' => 'spoilage', 'reason' => 'damaged']))
+        ->toThrow(AuthorizationException::class);
+    expect($big->fresh()->remaining_milli)->toBe(1_000_000);
+});
+
+test('scheduled expiry sweep command marks expired batches', function () {
+    [, $branch, , $manager] = stockWorld();
+    $rice = wasteIngredient($manager);
+    $expired = StockBatch::create([
+        'tenant_id' => $manager->tenant_id, 'branch_id' => $branch->id, 'ingredient_id' => $rice->id,
+        'received_at' => now()->subDays(5), 'expires_at' => now()->subHour(),
+        'quantity_milli' => 1_000, 'remaining_milli' => 1_000,
+        'unit_cost_micro' => 1, 'batch_value_paisa' => 100, 'status' => 'active', 'source_type' => 'opening',
+    ]);
+
+    $this->artisan('inventory:mark-expired-batches')->assertSuccessful();
+    expect($expired->fresh()->status)->toBe('expired');
+    $this->artisan('schedule:list')->expectsOutputToContain('inventory:mark-expired-batches')->assertSuccessful();
+});
+
+test('migration 000029 rolls back and reapplies on this database', function () {
+    $migration = require database_path('migrations/2026_12_29_000029_stock_waste_shortage_resolution.php');
+    $migration->down();
+    expect(Schema::hasColumn('stock_movements', 'idempotency_key'))->toBeFalse()
+        ->and(Schema::hasColumn('stock_shortages', 'resolution_mode'))->toBeFalse();
+    $migration->up();
+    expect(Schema::hasColumn('stock_movements', 'idempotency_key'))->toBeTrue()
+        ->and(Schema::hasColumn('stock_shortages', 'resolution_mode'))->toBeTrue();
 });
