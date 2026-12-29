@@ -12,13 +12,14 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
 /**
  * @property string|null $timezone
  * @property string|null $business_day_cutoff
+ * @property bool $inventory_strict_mode
  */
 class Branch extends Model
 {
     use BelongsToTenant, HasFactory;
 
     protected $fillable = [
-        'tenant_id', 'name', 'slug', 'business_day_cutoff', 'is_active', 'version',
+        'tenant_id', 'name', 'slug', 'business_day_cutoff', 'is_active', 'version', 'inventory_strict_mode', 'timezone',
     ];
 
     protected function casts(): array
@@ -26,6 +27,7 @@ class Branch extends Model
         return [
             'is_active' => 'boolean',
             'version' => 'integer',
+            'inventory_strict_mode' => 'boolean',
         ];
     }
 

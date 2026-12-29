@@ -1,5 +1,81 @@
 # Current State
 
+Updated: 2026-12-29 (PR #45 narrow P2 round, Nila CHANGES
+REQUIRED at ef36557 — fixed in scope, no merge: KDS strict
+stock block is now visible on the board — advance/serve-all
+catch the ValidationException and show an alert explaining
+the item was not served, and serve-all reports partial
+completion exactly (n served, m still ready + reason) since
+it is per-item atomic; Livewire assertSee + rollback tests.
+Last-batch and same-item serve races now prove genuine
+contention with pg_blocking_pids (lock-holder stalls serve 0
+on the batch lock, serve 1 blocks behind it) instead of
+forking and hoping. StockActions overflow: deduction total
+cost, available-stock sum and batch allocated figures are
+checked bcmath capped to int64 (total beyond int64 rolls
+the serve back unchanged); cost helpers reject
+zero/negative/corrupt inputs as validation errors, never
+floats or negative costs. Parent uploads PR #45 + Nila
+re-review; MH merge approval still required)
+
+Updated: 2026-12-29 (PR #45 corrective, Nila CHANGES REQUIRED
+at c44d0d2 — all findings fixed in scope, no merge: offset
+expires_at/received_at normalised to UTC before naive storage
++ hashing, expiry re-checked with a fresh clock after batch
+locks; historical pre-engine served items (served, no
+deduction) retry as no-op, never deduct new stock; receipt
+replay precedes expiry/deactivation validation and reason is
+in the payload hash; modifier effects net as a bcmath signed
+sum clamped once, overflow is a checked validation error;
+canonical per-(tenant,branch,ingredient) advisory xact gates
+in ingredient-id order serialise receipts against
+multi-ingredient serve decisions (genuine PG race proves the
+receipt blocks via pg_blocking_pids, plus expiry-while-
+lock-blocked race); stock_movements.actor_membership_id is a
+plain historical id, no FK — SET NULL would UPDATE the
+append-only ledger and make staff undeletable; ext-bcmath
+declared in composer.json/lock; receipt-expiry test frozen.
+Also fixed a newly reported nette/php-generator
+advisory PKSA-x6zg-wxpr-hcw1 (4.2.6 -> 4.2.7 in-constraint);
+audit clean zero ignored.
+Parent uploads PR #45 + Nila re-review; MH merge approval
+still required)
+
+Updated: 2026-12-29 (dependency security: 7 new advisories across
+egulias/email-validator, league/commonmark, livewire (critical),
+nette/php-generator, nette/utils, predis fixed by targeted
+in-constraint updates only; composer.json unchanged, audit clean
+zero ignored. Parent uploads PR #45; no merge)
+
+Updated: 2026-12-29 (P3-02a stock deduction engine, plan
+sections 1/3/4.1/4.2: migration 000028 stock_batches
+(preserved batch_value_paisa, allocated milli/value),
+append-only stock_movements (model + DB trigger, PG+SQLite),
+stock_deductions (order_item unique, tenant idempotency key),
+stock_allocations, stock_shortages; branches gain
+inventory_strict_mode default off + timezone. Manual/opening
+receipt action requires purchasing.receipts.record
+owner/manager — NOT inventory.movements.record (waste ability
+must not mint valued stock) and not recipes.manage (wrong
+meaning); cashier receipt config stays default-off per plan
+10.4. Deduction posts inside KitchenActions moveItem — the
+only served transition, serveTicket funnels through it — in
+the same tx after session->order->item->ticket locks, batches
+locked ingredient-id order + FEFO (expiry nulls last,
+received_at, id), expired excluded by branch-local date /
+expires_at re-checked in tx, cumulative proportional rounding
+bcmath (Fixtures A/B/E2 exact), wastage_bp ceil to milli +
+versioned modifier add/remove (remove clamps 0) x item qty,
+missing recipe = no_recipe deduction, uncovered = shortage
+movement (batch null, negative demand, excluded from physical
+reconciliation) + unresolved stock_shortages, strict mode
+read fresh in tx and aborts serve atomically, retried serve
+exactly-once (legacy served-without-deduction posts on
+retry). No UI/counts/transfers/waste/shortage-resolution —
+later P3-02 slices. Local: PG 384 passed/1 skipped/1,902
+assertions, SQLite 353 passed/32 skipped/1,766, Pint pass,
+Larastan clean. Parent uploads; no merge/deploy)
+
 Updated: 2026-12-27 (OpenSpout exception RETIRED: openspout
 4.33.0 -> 4.33.1 backport fix, config.audit.ignore removed,
 scripts/security-audit.sh now unfiltered composer audit
