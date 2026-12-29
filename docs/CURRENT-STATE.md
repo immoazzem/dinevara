@@ -1,5 +1,28 @@
 # Current State
 
+Updated: 2026-12-29 (PR #45 corrective, Nila CHANGES REQUIRED
+at c44d0d2 — all findings fixed in scope, no merge: offset
+expires_at/received_at normalised to UTC before naive storage
++ hashing, expiry re-checked with a fresh clock after batch
+locks; historical pre-engine served items (served, no
+deduction) retry as no-op, never deduct new stock; receipt
+replay precedes expiry/deactivation validation and reason is
+in the payload hash; modifier effects net as a bcmath signed
+sum clamped once, overflow is a checked validation error;
+canonical per-(tenant,branch,ingredient) advisory xact gates
+in ingredient-id order serialise receipts against
+multi-ingredient serve decisions (genuine PG race proves the
+receipt blocks via pg_blocking_pids, plus expiry-while-
+lock-blocked race); stock_movements.actor_membership_id is a
+plain historical id, no FK — SET NULL would UPDATE the
+append-only ledger and make staff undeletable; ext-bcmath
+declared in composer.json/lock; receipt-expiry test frozen.
+Also fixed a newly reported nette/php-generator
+advisory PKSA-x6zg-wxpr-hcw1 (4.2.6 -> 4.2.7 in-constraint);
+audit clean zero ignored.
+Parent uploads PR #45 + Nila re-review; MH merge approval
+still required)
+
 Updated: 2026-12-29 (dependency security: 7 new advisories across
 egulias/email-validator, league/commonmark, livewire (critical),
 nette/php-generator, nette/utils, predis fixed by targeted

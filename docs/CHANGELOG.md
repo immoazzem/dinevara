@@ -1,5 +1,42 @@
 # Changelog
 
+## 2026-12-29 — PR #45 corrective (Nila review)
+
+- Expired stock can no longer be consumed: offset
+  `expires_at`/`received_at` are normalised to UTC before
+  storage in the naive timestamp columns and before payload
+  hashing (equivalent offsets replay), and expiry is
+  re-checked with a fresh clock after batch locks are held,
+  so a batch expiring while a serve waits for its lock is
+  excluded.
+- Historical items served before the stock engine (served
+  with no deduction row) retry as a no-op; they never deduct
+  current stock.
+- Receipt idempotency: exact replay returns the original
+  batch even after expiry or ingredient deactivation, and
+  `reason` is part of the payload hash (changed reason under
+  the same key conflicts). Active/expiry are re-validated
+  after any gate wait for genuinely new receipts.
+- Modifier recipe effects net as a signed bcmath sum per
+  ingredient, clamped at zero once — deterministic regardless
+  of effect order; overflow is a checked validation error.
+- Canonical per-(tenant, branch, ingredient) PostgreSQL
+  advisory transaction gates, taken in ingredient-id order by
+  both receipts and serves, serialise receipts against
+  multi-ingredient serve decisions (one consistent snapshot).
+  Genuine forked PG races cover receipt-vs-serve blocking
+  (verified with `pg_blocking_pids`) and expiry while
+  lock-blocked.
+- `stock_movements.actor_membership_id` is a plain historical
+  id without a foreign key: SET NULL on staff deletion would
+  UPDATE the append-only ledger and trip its guard trigger.
+  Staff are deletable; attribution stays as recorded.
+- `ext-bcmath` declared in composer.json (lock refreshed);
+  receipt-expiry test time frozen so it cannot rot.
+- Newly reported nette/php-generator advisory
+  PKSA-x6zg-wxpr-hcw1 fixed in-constraint (4.2.6 -> 4.2.7);
+  `composer audit --locked` clean, zero ignored.
+
 ## 2026-12-29 — Dependency security updates
 
 - Targeted in-constraint updates fixing 7 advisories:
