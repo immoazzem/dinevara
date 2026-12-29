@@ -26,6 +26,7 @@ class StockMovement extends Model
         'tenant_id', 'branch_id', 'ingredient_id', 'batch_id', 'deduction_id', 'type',
         'quantity_milli', 'cost_paisa', 'reference_type', 'reference_id',
         'actor_membership_id', 'business_date', 'reason', 'created_at',
+        'movement_group_id', 'idempotency_key', 'payload_hash',
     ];
 
     protected function casts(): array
