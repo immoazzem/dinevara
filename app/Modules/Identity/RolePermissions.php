@@ -47,6 +47,11 @@ class RolePermissions
         // are absent here; inventory.movements.record (waste) must
         // never mint valued stock.
         'purchasing.receipts.record' => ['owner', 'manager'],
+        // Plan 10.4: waste/spoilage recording within the BDT 500
+        // operational threshold; above it inventory.writeoff
+        // (manager to the BDT 5,000 ceiling, owner above).
+        'inventory.movements.record' => ['owner', 'manager', 'cashier', 'kitchen'],
+        'inventory.writeoff' => ['owner', 'manager'],
     ];
 
     public static function allows(?TenantMembership $membership, string $ability): bool
