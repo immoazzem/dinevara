@@ -1,5 +1,34 @@
 # Current State
 
+Updated: 2026-12-29 (P3-02a stock deduction engine, plan
+sections 1/3/4.1/4.2: migration 000028 stock_batches
+(preserved batch_value_paisa, allocated milli/value),
+append-only stock_movements (model + DB trigger, PG+SQLite),
+stock_deductions (order_item unique, tenant idempotency key),
+stock_allocations, stock_shortages; branches gain
+inventory_strict_mode default off + timezone. Manual/opening
+receipt action requires purchasing.receipts.record
+owner/manager — NOT inventory.movements.record (waste ability
+must not mint valued stock) and not recipes.manage (wrong
+meaning); cashier receipt config stays default-off per plan
+10.4. Deduction posts inside KitchenActions moveItem — the
+only served transition, serveTicket funnels through it — in
+the same tx after session->order->item->ticket locks, batches
+locked ingredient-id order + FEFO (expiry nulls last,
+received_at, id), expired excluded by branch-local date /
+expires_at re-checked in tx, cumulative proportional rounding
+bcmath (Fixtures A/B/E2 exact), wastage_bp ceil to milli +
+versioned modifier add/remove (remove clamps 0) x item qty,
+missing recipe = no_recipe deduction, uncovered = shortage
+movement (batch null, negative demand, excluded from physical
+reconciliation) + unresolved stock_shortages, strict mode
+read fresh in tx and aborts serve atomically, retried serve
+exactly-once (legacy served-without-deduction posts on
+retry). No UI/counts/transfers/waste/shortage-resolution —
+later P3-02 slices. Local: PG 384 passed/1 skipped/1,902
+assertions, SQLite 353 passed/32 skipped/1,766, Pint pass,
+Larastan clean. Parent uploads; no merge/deploy)
+
 Updated: 2026-12-27 (OpenSpout exception RETIRED: openspout
 4.33.0 -> 4.33.1 backport fix, config.audit.ignore removed,
 scripts/security-audit.sh now unfiltered composer audit

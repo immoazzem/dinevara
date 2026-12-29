@@ -1,5 +1,37 @@
 # Changelog
 
+## 2026-12-29 — Phase 3 P3-02a: stock deduction engine
+
+- Migration 000028: `stock_batches`, append-only
+  `stock_movements` (Eloquent guard + DB trigger on
+  PostgreSQL and SQLite), `stock_deductions` (unique per order
+  item + tenant-scoped idempotency key), `stock_allocations`,
+  `stock_shortages`; `branches.inventory_strict_mode`
+  (default off) and `branches.timezone` (expiry calendar;
+  falls back to tenant timezone, then Asia/Dhaka).
+- Manual/opening batch receipt (`StockActions::receiveBatch`)
+  requires `purchasing.receipts.record` (owner/manager).
+  Deliberately not `inventory.movements.record`: that is the
+  cashier/kitchen waste ability and must not mint valued
+  stock. Receipts are idempotent per key; a different payload
+  under the same key is rejected. Purchasing receipts proper
+  arrive in P3-03.
+- Serve + deduction are atomic: `KitchenActions::moveItem`
+  (the only served transition; serve-all funnels through it)
+  posts the FEFO deduction in the same transaction. FEFO is
+  expiry ASC NULLS LAST, received_at, id; expired batches are
+  excluded by branch-local expiry date / `expires_at`,
+  re-checked inside the transaction. Allocation costs use
+  cumulative proportional rounding in bcmath (Fixtures A, B
+  and overflow E2 reproduce exactly). Wastage bp and
+  versioned modifier effects shape quantities; missing recipe
+  posts a `no_recipe` deduction; uncovered quantity posts a
+  shortage movement + unresolved shortage; strict mode
+  (per-branch, default off) blocks the serve with no partial
+  deduction. Retried serves deduct exactly once.
+- No UI, counts, transfers, waste recording or shortage
+  resolution in this slice — later P3-02 slices.
+
 ## 2026-12-27 — OpenSpout exception retired (openspout 4.33.1)
 
 - openspout/openspout 4.33.0 -> 4.33.1 (4.x backport of the
