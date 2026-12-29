@@ -423,16 +423,34 @@ class StockActions
         $marked = 0;
         foreach ($branches as $candidate) {
             $tz = $this->branchTimezone($candidate);
+            // Due-only, evaluated fresh on each call: expiry_date
+            // before the branch-local today, or expires_at at or
+            // before now (UTC) — the same rule isExpired applies.
+            $due = function ($query) use ($tz) {
+                $branchToday = CarbonImmutable::now($tz)->toDateString();
+                $now = CarbonImmutable::now('UTC');
+                $query->where(fn ($q) => $q->whereNotNull('expiry_date')->where('expiry_date', '<', $branchToday))
+                    ->orWhere(fn ($q) => $q->whereNotNull('expires_at')->where('expires_at', '<=', $now));
+            };
             // Canonical lock order, same as every other stock
             // writer: ingredient gates (id order) before batch
             // row locks. Locking batches first inverted against
             // serves/resolutions holding a gate and waiting on
-            // a batch (deadlock).
+            // a batch (deadlock). The snapshot is due-only, and
+            // the locked query below is restricted to exactly
+            // those gated ingredients: a due batch for an
+            // ingredient that appears after the snapshot was
+            // never gated, so locking it would break the order
+            // (concurrent sweeps with disjoint stale snapshots
+            // deadlock on each other's ungated batches). It
+            // waits for the next sweep; allocation re-checks
+            // expiry independently meanwhile.
             $ingredientIds = StockBatch::withoutTenantScope()
+                ->where('tenant_id', $candidate->tenant_id)
                 ->where('branch_id', $candidate->id)
                 ->where('status', 'active')
                 ->where('remaining_milli', '>', 0)
-                ->where(fn ($q) => $q->whereNotNull('expiry_date')->orWhereNotNull('expires_at'))
+                ->where($due)
                 ->distinct()
                 ->pluck('ingredient_id')
                 ->map(fn ($id) => (int) $id)
@@ -440,13 +458,15 @@ class StockActions
             if ($ingredientIds === []) {
                 continue;
             }
-            $marked += DB::transaction(function () use ($candidate, $tz, $ingredientIds) {
+            $marked += DB::transaction(function () use ($candidate, $tz, $ingredientIds, $due) {
                 $this->lockIngredientGates($candidate->tenant_id, $candidate->id, $ingredientIds);
                 $batches = StockBatch::withoutTenantScope()
+                    ->where('tenant_id', $candidate->tenant_id)
                     ->where('branch_id', $candidate->id)
+                    ->whereIn('ingredient_id', $ingredientIds)
                     ->where('status', 'active')
                     ->where('remaining_milli', '>', 0)
-                    ->where(fn ($q) => $q->whereNotNull('expiry_date')->orWhereNotNull('expires_at'))
+                    ->where($due)
                     ->orderBy('ingredient_id')
                     ->orderBy('id')
                     ->lockForUpdate()
