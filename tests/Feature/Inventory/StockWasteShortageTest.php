@@ -11,6 +11,7 @@ use App\Modules\Inventory\Models\StockShortage;
 use App\Modules\Tenancy\TenantSettings;
 use Carbon\Carbon;
 use Illuminate\Auth\Access\AuthorizationException;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
@@ -325,6 +326,98 @@ test('scheduled expiry sweep command marks expired batches', function () {
     $this->artisan('inventory:mark-expired-batches')->assertSuccessful();
     expect($expired->fresh()->status)->toBe('expired');
     $this->artisan('schedule:list')->expectsOutputToContain('inventory:mark-expired-batches')->assertSuccessful();
+});
+
+test('registry backfill classifies expiry write-offs and never lets legacy reserved keys block serves', function () {
+    [$tenant, $branch, $product, $manager] = stockWorld();
+    $rice = wasteIngredient($manager);
+    stockRecipe($manager, $product, [['ingredient_id' => $rice->id, 'quantity_milli' => 500_000]]);
+    stockServe($branch, $product); // shortage + deduction with internal serve: key
+    $deduction = StockDeduction::query()->sole();
+    $shortage = StockShortage::query()->sole();
+    // Legacy rows written before the serve: prefix was reserved
+    // for internal deductions (and before the registry existed).
+    $shortage->forceFill([
+        'resolution_idempotency_key' => 'serve:legacy-resolution',
+        'resolution_payload_hash' => 'legacy-resolution-hash',
+    ])->save();
+
+    $legacyBatch = function (?string $key, string $hash, array $extra = []) use ($tenant, $branch, $rice) {
+        return StockBatch::create(array_merge([
+            'tenant_id' => $tenant->id, 'branch_id' => $branch->id, 'ingredient_id' => $rice->id,
+            'received_at' => now()->subDays(5),
+            'quantity_milli' => 1_000, 'remaining_milli' => 1_000,
+            'unit_cost_micro' => 1, 'batch_value_paisa' => 100,
+            'status' => 'active', 'source_type' => 'opening',
+            'idempotency_key' => $key, 'payload_hash' => $hash,
+        ], $extra));
+    };
+    $legacyBatch('legacy-receipt', 'receipt-hash');
+    $legacyBatch('serve:order-item:999999', 'future-reserved-hash');
+    $legacyBatch($deduction->idempotency_key, 'reserved-collision-hash');
+    $expiredBatch = $legacyBatch('legacy-expiry-batch', 'expiry-batch-hash', [
+        'expiry_date' => Carbon::now('Asia/Dhaka')->subDay()->toDateString(),
+        'remaining_milli' => 0, 'allocated_milli' => 1_000,
+        'allocated_value_paisa' => 100, 'status' => 'written_off',
+    ]);
+
+    $legacyMovement = function (array $attrs) use ($tenant, $branch, $rice) {
+        return StockMovement::create(array_merge([
+            'tenant_id' => $tenant->id, 'branch_id' => $branch->id, 'ingredient_id' => $rice->id,
+            'batch_id' => null, 'quantity_milli' => 0, 'cost_paisa' => 0,
+            'business_date' => now('Asia/Dhaka')->toDateString(),
+            'created_at' => now(),
+        ], $attrs));
+    };
+    $expiryMovement = $legacyMovement([
+        'batch_id' => $expiredBatch->id, 'type' => 'spoilage', 'reason' => 'expiry',
+        'quantity_milli' => -1_000, 'cost_paisa' => -100,
+        'reference_type' => 'stock_batch', 'reference_id' => $expiredBatch->id,
+        'idempotency_key' => 'legacy-expiry',
+        'payload_hash' => hash('sha256', json_encode(['expiry_writeoff', $expiredBatch->id, 'expiry'], JSON_THROW_ON_ERROR)),
+    ]);
+    $legacyMovement([
+        'type' => 'shortage_resolution', 'reason' => 'found stock',
+        'reference_type' => 'stock_shortage', 'reference_id' => $shortage->id,
+        'idempotency_key' => 'legacy-resolution-movement', 'payload_hash' => 'resolution-movement-hash',
+    ]);
+    $legacyMovement([
+        'type' => 'waste', 'reason' => 'dropped',
+        'idempotency_key' => 'legacy-waste', 'payload_hash' => 'waste-hash',
+    ]);
+    $legacyMovement([
+        'type' => 'waste', 'reason' => 'dropped',
+        'idempotency_key' => 'serve:legacy-movement', 'payload_hash' => 'reserved-movement-hash',
+    ]);
+
+    $migration = require database_path('migrations/2026_12_29_000030_create_stock_idempotency_keys_table.php');
+    $migration->down();
+    $migration->up();
+
+    $registry = DB::table('stock_idempotency_keys')
+        ->where('tenant_id', $tenant->id)
+        ->pluck('action', 'idempotency_key')
+        ->all();
+    expect($registry['legacy-expiry'] ?? null)->toBe('expiry_writeoff')
+        ->and($registry['legacy-resolution-movement'] ?? null)->toBe('shortage_resolution')
+        ->and($registry['legacy-waste'] ?? null)->toBe('movement')
+        ->and($registry['legacy-receipt'] ?? null)->toBe('receipt')
+        ->and($registry[$deduction->idempotency_key] ?? null)->toBe('serve_deduction')
+        // External legacy serve: keys are not backfilled: they
+        // can never replay (reserved prefix) and must not block
+        // a future internal serve deduction claiming its key.
+        ->and(array_key_exists('serve:order-item:999999', $registry))->toBeFalse()
+        ->and(array_key_exists('serve:legacy-resolution', $registry))->toBeFalse()
+        ->and(array_key_exists('serve:legacy-movement', $registry))->toBeFalse()
+        ->and(collect(array_keys($registry))->filter(fn ($key) => str_starts_with($key, 'serve:'))->values()->all())
+        ->toBe([$deduction->idempotency_key]);
+
+    // The backfilled expiry classification keeps the original
+    // write-off replayable under its own action.
+    $replay = app(StockActions::class)->writeOffExpiredBatch($manager, $expiredBatch->fresh(), [
+        'idempotency_key' => 'legacy-expiry',
+    ]);
+    expect($replay->id)->toBe($expiryMovement->id);
 });
 
 test('migration 000029 rolls back and reapplies on this database', function () {

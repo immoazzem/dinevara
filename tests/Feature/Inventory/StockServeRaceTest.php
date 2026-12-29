@@ -628,3 +628,109 @@ test('concurrent cross-action reuse of one tenant key: exactly one action posts'
         ->and(DB::table('stock_movements')->where('idempotency_key', 'cross-race-key')->count()
             + DB::table('stock_batches')->where('idempotency_key', 'cross-race-key')->count())->toBe(1);
 });
+
+test('expiry sweep leaves a due batch whose ingredient appeared after its gate snapshot', function () {
+    [, $branch, , $manager, $rice] = stockRaceWorld();
+    $egg = app(RecipeActions::class)->createIngredient($manager, ['name_en' => 'Egg', 'canonical_unit' => 'pcs']);
+    $riceBatch = app(StockActions::class)->receiveBatch($manager, $branch, $rice, [
+        'quantity_milli' => 600_000, 'batch_value_paisa' => 6_000,
+        'source_type' => 'opening', 'idempotency_key' => 'sweep-snapshot-rice',
+        'expires_at' => now()->addHour()->toIso8601String(),
+    ]);
+    DB::table('stock_batches')->where('id', $riceBatch->id)->update(['expires_at' => now()->subHour()]);
+    [$tenantId, $branchId, $riceId, $eggId] = [$branch->tenant_id, $branch->id, $rice->id, $egg->id];
+
+    // Hold the rice gate so the sweep is provably past its
+    // ingredient snapshot and blocked acquiring gates. A due
+    // egg batch appearing now belongs to an ingredient the
+    // sweep never gated: locking/marking it anyway inverts the
+    // canonical gate -> batch order (concurrent sweeps with
+    // disjoint stale snapshots can deadlock on each other's
+    // ungated batches). It must wait for the next sweep.
+    DB::commit();
+    DB::disconnect();
+    $dir = sys_get_temp_dir().'/dinevara-sweep-snapshot-'.getmypid().'-'.uniqid();
+    mkdir($dir, 0777, true);
+    $holder = stockRaceChild($dir, 'holder', function () use ($dir, $tenantId, $branchId, $riceId) {
+        DB::beginTransaction();
+        DB::select('SELECT pg_advisory_xact_lock(hashtextextended(?, 0))', ["dinevara-stock:{$tenantId}:{$branchId}:{$riceId}"]);
+        file_put_contents("{$dir}/locked", '1');
+        stockRaceWaitFile("{$dir}/release");
+        DB::commit();
+    });
+    $sweep = stockRaceChild($dir, 'sweep', function () use ($branchId) {
+        app(StockActions::class)->markExpiredBatches(Branch::withoutTenantScope()->findOrFail($branchId));
+    });
+    DB::reconnect();
+    touch("{$dir}/holder.go");
+    stockRaceWaitFile("{$dir}/locked");
+    touch("{$dir}/sweep.go");
+    $blocked = stockRaceWaitBlocked($dir, 'sweep', 5);
+    $eggBatchId = DB::table('stock_batches')->insertGetId([
+        'tenant_id' => $tenantId, 'branch_id' => $branchId, 'ingredient_id' => $eggId,
+        'received_at' => now()->subDays(5),
+        'expiry_date' => now('Asia/Dhaka')->subDay()->toDateString(),
+        'quantity_milli' => 1_000, 'remaining_milli' => 1_000,
+        'unit_cost_micro' => 1, 'batch_value_paisa' => 100,
+        'status' => 'active', 'source_type' => 'opening',
+        'created_at' => now(), 'updated_at' => now(),
+    ]);
+    touch("{$dir}/release");
+    pcntl_waitpid($holder, $status);
+    pcntl_waitpid($sweep, $status);
+    $result = (string) @file_get_contents("{$dir}/sweep.txt");
+    DB::beginTransaction();
+
+    expect($blocked)->toBeTrue()
+        ->and($result)->toBe('done')
+        ->and(DB::table('stock_batches')->where('id', $riceBatch->id)->value('status'))->toBe('expired')
+        ->and(DB::table('stock_batches')->where('id', $eggBatchId)->value('status'))->toBe('active');
+
+    // The next sweep gates egg and marks it.
+    expect(app(StockActions::class)->markExpiredBatches(Branch::withoutTenantScope()->findOrFail($branchId)))->toBe(1)
+        ->and(DB::table('stock_batches')->where('id', $eggBatchId)->value('status'))->toBe('expired');
+});
+
+test('expiry sweep does not lock batches that are not due yet', function () {
+    [, $branch, , $manager, $rice] = stockRaceWorld();
+    $egg = app(RecipeActions::class)->createIngredient($manager, ['name_en' => 'Egg', 'canonical_unit' => 'pcs']);
+    $riceBatch = app(StockActions::class)->receiveBatch($manager, $branch, $rice, [
+        'quantity_milli' => 600_000, 'batch_value_paisa' => 6_000,
+        'source_type' => 'opening', 'idempotency_key' => 'sweep-due-rice',
+        'expires_at' => now()->addHour()->toIso8601String(),
+    ]);
+    DB::table('stock_batches')->where('id', $riceBatch->id)->update(['expires_at' => now()->subHour()]);
+    $futureBatch = app(StockActions::class)->receiveBatch($manager, $branch, $egg, [
+        'quantity_milli' => 10_000, 'batch_value_paisa' => 500,
+        'source_type' => 'opening', 'idempotency_key' => 'sweep-future-egg',
+        'expiry_date' => now('Asia/Dhaka')->addDay()->toDateString(),
+    ]);
+    $branchId = $branch->id;
+
+    // A lock-holder holds the not-yet-due egg batch row. The
+    // sweep only needs due batches, so it must finish marking
+    // the rice without ever waiting on the future batch lock.
+    DB::commit();
+    DB::disconnect();
+    $dir = sys_get_temp_dir().'/dinevara-sweep-due-'.getmypid().'-'.uniqid();
+    mkdir($dir, 0777, true);
+    $holder = stockRaceChild($dir, 'holder', stockRaceLockHolder($dir, $futureBatch->id));
+    $sweep = stockRaceChild($dir, 'sweep', function () use ($branchId) {
+        app(StockActions::class)->markExpiredBatches(Branch::withoutTenantScope()->findOrFail($branchId));
+    });
+    DB::reconnect();
+    touch("{$dir}/holder.go");
+    stockRaceWaitFile("{$dir}/locked");
+    touch("{$dir}/sweep.go");
+    $doneWhileFutureLocked = stockRaceWaitFile("{$dir}/sweep.txt", 5);
+    touch("{$dir}/release");
+    pcntl_waitpid($holder, $status);
+    pcntl_waitpid($sweep, $status);
+    $result = (string) @file_get_contents("{$dir}/sweep.txt");
+    DB::beginTransaction();
+
+    expect($doneWhileFutureLocked)->toBeTrue()
+        ->and($result)->toBe('done')
+        ->and(DB::table('stock_batches')->where('id', $riceBatch->id)->value('status'))->toBe('expired')
+        ->and(DB::table('stock_batches')->where('id', $futureBatch->id)->value('status'))->toBe('active');
+});
