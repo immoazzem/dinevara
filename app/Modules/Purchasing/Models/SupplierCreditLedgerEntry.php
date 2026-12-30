@@ -5,6 +5,7 @@ namespace App\Modules\Purchasing\Models;
 use App\Modules\Tenancy\BelongsToTenant;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use RuntimeException;
 
 /**
  * Append-only supplier credit ledger (plan 5.2): the credit
@@ -29,6 +30,13 @@ class SupplierCreditLedgerEntry extends Model
     protected function casts(): array
     {
         return ['amount_paisa' => 'integer'];
+    }
+
+    /** Append-only evidence; migration 000035 triggers mirror this for bulk writes. */
+    protected static function booted(): void
+    {
+        static::updating(fn () => throw new RuntimeException('Supplier credit ledger entries are append-only.'));
+        static::deleting(fn () => throw new RuntimeException('Supplier credit ledger entries are append-only.'));
     }
 
     /** @return BelongsTo<Supplier, $this> */

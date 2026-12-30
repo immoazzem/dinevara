@@ -6,6 +6,7 @@ use App\Modules\Inventory\Models\Ingredient;
 use App\Modules\Tenancy\BelongsToTenant;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use RuntimeException;
 
 /**
  * One ordered ingredient with its immutable unit-price
@@ -36,6 +37,48 @@ class PurchaseOrderLine extends Model
             'line_value_paisa' => 'integer', 'received_milli' => 'integer',
             'damaged_milli' => 'integer', 'returned_milli' => 'integer',
         ];
+    }
+
+    /**
+     * The snapshot (tenant, order, ingredient, ordered
+     * quantity, unit price, line value) is immutable from
+     * creation and lines only join a draft order; only the
+     * cumulative received/damaged/returned quantities move.
+     * Database triggers in migration 000035 enforce the same
+     * rule for bulk writes bypassing Eloquent.
+     */
+    protected static function booted(): void
+    {
+        static::creating(function (PurchaseOrderLine $line) {
+            $status = PurchaseOrder::withoutTenantScope()
+                ->whereKey($line->purchase_order_id)->value('status');
+            if ($status !== 'draft') {
+                throw new RuntimeException('Purchase order lines can only be added to a draft purchase order.');
+            }
+            $expected = bcdiv(bcadd(
+                bcmul((string) $line->ordered_milli, (string) $line->unit_price_micro),
+                '500000000',
+            ), '1000000000', 0);
+            if ($line->ordered_milli <= 0 || $line->unit_price_micro < 0
+                || bccomp((string) $line->line_value_paisa, $expected) !== 0) {
+                throw new RuntimeException('Purchase order line value must equal its immutable price snapshot.');
+            }
+        });
+        static::updating(function (PurchaseOrderLine $line) {
+            if ($line->isDirty([
+                'tenant_id', 'purchase_order_id', 'ingredient_id',
+                'ordered_milli', 'unit_price_micro', 'line_value_paisa',
+            ])) {
+                throw new RuntimeException('Purchase order line snapshots are immutable.');
+            }
+        });
+        static::deleting(function (PurchaseOrderLine $line) {
+            $status = PurchaseOrder::withoutTenantScope()
+                ->whereKey($line->purchase_order_id)->value('status');
+            if ($status !== null && ! in_array($status, ['draft', 'cancelled'], true)) {
+                throw new RuntimeException('Lines of an ordered purchase order cannot be deleted.');
+            }
+        });
     }
 
     /** @return BelongsTo<PurchaseOrder, $this> */

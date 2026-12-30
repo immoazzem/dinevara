@@ -8,6 +8,7 @@ use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Support\Carbon;
+use RuntimeException;
 
 /**
  * Purchase order (plan 5.1): draft -> ordered ->
@@ -35,6 +36,42 @@ class PurchaseOrder extends Model
     protected function casts(): array
     {
         return ['ordered_at' => 'datetime', 'cancelled_at' => 'datetime', 'version' => 'integer'];
+    }
+
+    /**
+     * Identity and snapshot fields never change; the supplier
+     * invoice may be filled in once (first receipt) but never
+     * replaced, and order/cancel evidence is write-once.
+     * Status, version and cumulative line quantities are the
+     * moving parts. Migration 000035 triggers mirror this.
+     */
+    protected static function booted(): void
+    {
+        static::updating(function (PurchaseOrder $po) {
+            if ($po->isDirty([
+                'tenant_id', 'branch_id', 'supplier_id',
+                'created_by_membership_id',
+                'create_idempotency_key', 'create_payload_hash',
+            ])) {
+                throw new RuntimeException('Purchase order identity is immutable.');
+            }
+            foreach ([
+                'supplier_invoice_no',
+                'ordered_by_membership_id', 'ordered_at',
+                'order_idempotency_key', 'order_payload_hash',
+                'cancelled_by_membership_id', 'cancelled_at', 'cancel_reason',
+                'cancel_idempotency_key', 'cancel_payload_hash',
+            ] as $field) {
+                if ($po->getOriginal($field) !== null && $po->isDirty($field)) {
+                    throw new RuntimeException('Purchase order evidence is write-once.');
+                }
+            }
+        });
+        static::deleting(function (PurchaseOrder $po) {
+            if (! in_array($po->status, ['draft', 'cancelled'], true) || $po->ordered_at !== null) {
+                throw new RuntimeException('An ordered purchase order cannot be deleted.');
+            }
+        });
     }
 
     /** @return BelongsTo<Branch, $this> */

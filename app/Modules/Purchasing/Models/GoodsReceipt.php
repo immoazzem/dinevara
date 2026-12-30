@@ -7,6 +7,7 @@ use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
 use Illuminate\Support\Carbon;
+use RuntimeException;
 
 /**
  * One delivery against a purchase order (plan 5.1). A PO
@@ -30,6 +31,13 @@ class GoodsReceipt extends Model
     protected function casts(): array
     {
         return ['received_at' => 'datetime'];
+    }
+
+    /** Append-only evidence; migration 000035 triggers mirror this for bulk writes. */
+    protected static function booted(): void
+    {
+        static::updating(fn () => throw new RuntimeException('Goods receipts are append-only.'));
+        static::deleting(fn () => throw new RuntimeException('Goods receipts are append-only.'));
     }
 
     /** @return BelongsTo<PurchaseOrder, $this> */

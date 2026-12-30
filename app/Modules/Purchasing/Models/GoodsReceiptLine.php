@@ -6,6 +6,7 @@ use App\Modules\Inventory\Models\StockBatch;
 use App\Modules\Tenancy\BelongsToTenant;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
+use RuntimeException;
 
 /**
  * Delivered split for one PO line (plan 5.2): accepted
@@ -34,6 +35,13 @@ class GoodsReceiptLine extends Model
             'damaged_milli' => 'integer', 'accepted_value_paisa' => 'integer',
             'damaged_credit_paisa' => 'integer',
         ];
+    }
+
+    /** Append-only evidence; migration 000035 triggers mirror this for bulk writes. */
+    protected static function booted(): void
+    {
+        static::updating(fn () => throw new RuntimeException('Goods receipt lines are append-only.'));
+        static::deleting(fn () => throw new RuntimeException('Goods receipt lines are append-only.'));
     }
 
     /** @return BelongsTo<GoodsReceipt, $this> */
