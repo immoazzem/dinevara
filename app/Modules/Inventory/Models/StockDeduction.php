@@ -13,7 +13,7 @@ use Illuminate\Database\Eloquent\Relations\HasMany;
  * same transaction as the served transition.
  *
  * @property string $status pending|posted|shortage|no_recipe
- * @property int $total_cost_paisa
+ * @property int|null $total_cost_paisa
  */
 class StockDeduction extends Model
 {

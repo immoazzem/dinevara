@@ -11,7 +11,7 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
  *
  * @property int $batch_id
  * @property int $quantity_milli
- * @property int $cost_paisa
+ * @property int|null $cost_paisa
  */
 class StockAllocation extends Model
 {
