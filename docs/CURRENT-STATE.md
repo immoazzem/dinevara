@@ -1,5 +1,21 @@
 # Current State
 
+Updated: 2026-12-30 (PR #49 residual P1s, no merge:
+transfer cancel classification is exact — the reversal
+transfer_in carries the originally allocated paisa so the
+transfer pair nets to zero at tenant level, the batch still
+restores its cumulative valuation position, and the rounding
+delta an intervening consumption absorbed is reclassified by
+a separate zero-quantity valuation_adjustment movement
+(consumption expense, never transfer income/loss; unknown
+cost posts none). Migration 000034 rollback now refuses
+while any transfer is approved/in_transit — that stock is
+deducted at the source and held only by the transfer
+tables, so dropping them would strand it; receive or cancel
+first. Requested/cancelled/received roll back as before.
+Parent uploads PR #49 + Nila re-review; MH merge approval
+still required)
+
 Updated: 2026-12-30 (PR #49 corrective, Nila P1s, no merge:
 transfer cancel restores the source batch's cumulative
 valuation position (allocated value recomputed for the

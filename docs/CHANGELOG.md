@@ -1,5 +1,22 @@
 # Changelog
 
+## 2026-12-30 — PR #49 residual P1s (no merge)
+
+- Transfer cancel value classification: the reversal
+  `transfer_in` carries the originally allocated paisa, so
+  transfers net to zero at tenant level (plan 4.5), while the
+  source batch still returns to its cumulative valuation
+  position. The rounding delta absorbed by intervening
+  consumption is posted as a separate zero-quantity
+  `valuation_adjustment` movement (consumption expense), not
+  as phantom transfer income/loss; unknown-cost cancels post
+  no adjustment.
+- Migration 000034 rollback refuses while any transfer is
+  approved or in transit: that stock is already deducted at
+  the source and held only by the transfer tables, so
+  dropping them would strand it. Receive or cancel first;
+  requested/cancelled/received transfers roll back as before.
+
 ## 2026-12-30 — PR #49 corrective (Nila P1s, no merge)
 
 - Transfer cancel restores the source batch's cumulative
