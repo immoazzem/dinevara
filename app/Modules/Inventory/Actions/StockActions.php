@@ -1772,14 +1772,20 @@ class StockActions
      * transfer_in reversal movements at the source), so tenant
      * value is preserved. The batch returns to its cumulative
      * valuation position: allocated value is recomputed for
-     * the reduced allocated quantity and the reversal movement
-     * carries the value actually returned, which can differ
-     * from the originally allocated paisa by the rounding an
-     * intervening consumption absorbed — subtracting the
-     * original figure would strand that paisa in (or out of)
-     * allocated value and misvalue the restored stock. A
-     * received transfer cannot cancel — send a return
-     * transfer instead.
+     * the reduced allocated quantity, because subtracting the
+     * originally allocated paisa would strand the rounding an
+     * intervening consumption absorbed and misvalue the
+     * restored stock. Classification stays exact, though:
+     * the reversal carries the originally allocated paisa so
+     * the transfer pair nets to zero at tenant level (plan
+     * 4.5), and the rounding delta between that figure and
+     * the value actually returned is reclassified by a
+     * separate zero-quantity valuation_adjustment movement —
+     * it belongs to consumption expense, not to transfers,
+     * and booking it on the transfer_in would create phantom
+     * transfer income/loss and misstate expense. A received
+     * transfer cannot cancel — send a return transfer
+     * instead.
      *
      * @param  array{idempotency_key: string, reason?: string}  $attrs
      */
@@ -1847,8 +1853,10 @@ class StockActions
                             // Unknown cost stays unknown: no
                             // value returns, allocated value
                             // (zero on an unknown-cost batch)
-                            // is untouched.
+                            // is untouched, and there is no
+                            // rounding delta to reclassify.
                             $reversalValue = null;
+                            $roundingDelta = 0;
                             $allocatedValueAfter = $batch->allocated_value_paisa;
                         } else {
                             // Restore the cumulative position
@@ -1861,11 +1869,18 @@ class StockActions
                             // allocation skipped (or the
                             // reverse), and subtracting the
                             // original figure strands that
-                            // paisa. The reversal movement
-                            // carries the value actually
-                            // returned at this position.
+                            // paisa in allocated value. But the
+                            // reversal movement itself carries
+                            // the originally allocated paisa, so
+                            // transfer_out + transfer_in net to
+                            // zero; the delta between the value
+                            // actually returned at the restored
+                            // position and the original figure
+                            // is consumption-expense rounding
+                            // and is posted separately below.
                             $allocatedValueAfter = self::cumulativeValuePaisa($batch, $allocatedAfter);
-                            $reversalValue = $batch->allocated_value_paisa - $allocatedValueAfter;
+                            $reversalValue = $allocation->allocated_value_paisa;
+                            $roundingDelta = ($batch->allocated_value_paisa - $allocatedValueAfter) - $reversalValue;
                         }
                         StockMovement::create([
                             'tenant_id' => $from->tenant_id,
@@ -1882,6 +1897,31 @@ class StockActions
                             'reason' => $reason,
                             'created_at' => now(),
                         ]);
+                        if ($roundingDelta !== 0) {
+                            // Zero quantity: no stock moves.
+                            // This only reclassifies the
+                            // rounding paisa between transfer
+                            // value (netted above) and the
+                            // consumption expense that absorbed
+                            // it, so expense and the batch's
+                            // cumulative allocated value both
+                            // reconcile exactly.
+                            StockMovement::create([
+                                'tenant_id' => $from->tenant_id,
+                                'branch_id' => $from->id,
+                                'ingredient_id' => $line->ingredient_id,
+                                'batch_id' => $batch->id,
+                                'type' => 'valuation_adjustment',
+                                'quantity_milli' => 0,
+                                'cost_paisa' => $roundingDelta,
+                                'reference_type' => 'stock_transfer',
+                                'reference_id' => $locked->id,
+                                'actor_membership_id' => $actor->id,
+                                'business_date' => BusinessDate::forBranch($from),
+                                'reason' => 'transfer_cancel_rounding',
+                                'created_at' => now(),
+                            ]);
+                        }
                         $remaining = self::toInt(bcadd((string) $batch->remaining_milli, (string) $allocation->quantity_milli));
                         $batch->forceFill([
                             'remaining_milli' => $remaining,
