@@ -1806,3 +1806,91 @@ test('concurrent goods receipt and PO cancel: exactly one wins', function () {
             ->and(DB::table('goods_receipts')->count())->toBe(0);
     }
 });
+
+/** Draft PO for 1,000g rice in the race world; returns [poId, lineId]. */
+function purchasingRaceDraft($manager, $branch, $rice, string $tag): array
+{
+    $actions = app(StockActions::class);
+    $supplier = $actions->createSupplier($manager, [
+        'name' => 'Race Draft Supplier '.$tag, 'idempotency_key' => 'po-race-draft-supplier-'.$tag,
+    ]);
+    $po = $actions->createPurchaseOrder($manager, $branch, $supplier, [
+        ['ingredient_id' => $rice->id, 'ordered_milli' => 1_000_000, 'unit_price_micro' => 4_600_000],
+    ], ['idempotency_key' => 'po-race-draft-'.$tag]);
+
+    return [$po->id, $po->lines->sole()->id];
+}
+
+/**
+ * Race a bulk PO-line mutation against an ordering transaction
+ * that has already flipped the PO to ordered but not committed.
+ * The line trigger must lock the parent row, block behind the
+ * ordering transaction (pg_blocking_pids), then re-read the
+ * ordered status and reject — never pass on the stale draft
+ * snapshot. Returns [mutator result, blocked flag].
+ */
+function purchasingLineRaceAgainstOrdering(int $poId, callable $mutate): array
+{
+    DB::commit();
+    DB::disconnect();
+    $dir = sys_get_temp_dir().'/dinevara-po-line-race-'.getmypid().'-'.uniqid();
+    mkdir($dir, 0777, true);
+    $holder = stockRaceChild($dir, 'holder', function () use ($dir, $poId) {
+        DB::beginTransaction();
+        DB::table('purchase_orders')->where('id', $poId)->lockForUpdate()->first();
+        DB::table('purchase_orders')->where('id', $poId)->update([
+            'status' => 'ordered', 'ordered_at' => now(),
+        ]);
+        file_put_contents("{$dir}/locked", '1');
+        stockRaceWaitFile("{$dir}/release");
+        DB::commit();
+    });
+    $mutator = stockRaceChild($dir, 'mutator', $mutate);
+    DB::reconnect();
+    touch("{$dir}/holder.go");
+    stockRaceWaitFile("{$dir}/locked");
+    touch("{$dir}/mutator.go");
+    $blocked = stockRaceWaitBlocked($dir, 'mutator');
+    touch("{$dir}/release");
+    pcntl_waitpid($holder, $status);
+    pcntl_waitpid($mutator, $status);
+    $result = (string) @file_get_contents("{$dir}/mutator.txt");
+    DB::beginTransaction();
+
+    return [$result, $blocked];
+}
+
+test('bulk PO line insert racing ordering blocks on the parent lock and is rejected', function () {
+    [$tenant, $branch, , $manager, $rice] = stockRaceWorld();
+    $egg = app(RecipeActions::class)->createIngredient($manager, ['name_en' => 'Egg', 'canonical_unit' => 'pcs']);
+    [$poId] = purchasingRaceDraft($manager, $branch, $rice, 'insert');
+    [$tenantId, $eggId] = [$tenant->id, $egg->id];
+
+    [$result, $blocked] = purchasingLineRaceAgainstOrdering($poId, function () use ($tenantId, $poId, $eggId) {
+        DB::table('purchase_order_lines')->insert([
+            'tenant_id' => $tenantId, 'purchase_order_id' => $poId,
+            'ingredient_id' => $eggId, 'ordered_milli' => 1_000,
+            'unit_price_micro' => 1_000_000, 'line_value_paisa' => 1,
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+    });
+
+    expect($blocked)->toBeTrue()
+        ->and($result)->toStartWith('error:')
+        ->and(DB::table('purchase_orders')->where('id', $poId)->value('status'))->toBe('ordered')
+        ->and(DB::table('purchase_order_lines')->where('purchase_order_id', $poId)->count())->toBe(1);
+});
+
+test('bulk PO line delete racing ordering blocks on the parent lock and is rejected', function () {
+    [, $branch, , $manager, $rice] = stockRaceWorld();
+    [$poId, $lineId] = purchasingRaceDraft($manager, $branch, $rice, 'delete');
+
+    [$result, $blocked] = purchasingLineRaceAgainstOrdering($poId, function () use ($lineId) {
+        DB::table('purchase_order_lines')->where('id', $lineId)->delete();
+    });
+
+    expect($blocked)->toBeTrue()
+        ->and($result)->toStartWith('error:')
+        ->and(DB::table('purchase_orders')->where('id', $poId)->value('status'))->toBe('ordered')
+        ->and(DB::table('purchase_order_lines')->where('id', $lineId)->exists())->toBeTrue();
+});

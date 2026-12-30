@@ -376,3 +376,55 @@ test('draft creation replay returns the original after supplier and ingredient d
     expect(app(StockActions::class)->orderPurchaseOrder($manager, $po, ['idempotency_key' => 'po-replay-order'])->status)
         ->toBe('ordered');
 });
+
+test('actor attribution is historical: deleting the membership keeps PO and receipt actor ids', function () {
+    [, $branch, $manager, , $rice, $supplier] = purchasingWorld();
+    $po = purchasingOrder($manager, $branch, $supplier, $rice);
+    app(StockActions::class)->orderPurchaseOrder($manager, $po, ['idempotency_key' => 'po-actor-order']);
+    $receipt = purchasingReceive($manager, $po, [
+        ['purchase_order_line_id' => $po->lines->sole()->id, 'accepted_milli' => 1_000_000],
+    ]);
+    $cancelled = purchasingOrder($manager, $branch, $supplier, $rice);
+    app(StockActions::class)->cancelPurchaseOrder($manager, $cancelled, ['idempotency_key' => 'po-actor-cancel']);
+    $managerId = $manager->id;
+    expect($po->fresh()->created_by_membership_id)->toBe($managerId)
+        ->and($po->fresh()->ordered_by_membership_id)->toBe($managerId)
+        ->and($receipt->received_by_membership_id)->toBe($managerId)
+        ->and($cancelled->fresh()->cancelled_by_membership_id)->toBe($managerId);
+
+    // The actor columns sit on immutable/append-only evidence:
+    // an ON DELETE SET NULL foreign key would UPDATE that
+    // evidence and trip its guard trigger, making the staff
+    // membership undeletable. Like stock_movements, the ids
+    // are historical attribution with no FK, so the membership
+    // deletes cleanly and the recorded ids stay as recorded.
+    DB::table('tenant_memberships')->where('id', $managerId)->delete();
+
+    expect(DB::table('tenant_memberships')->where('id', $managerId)->exists())->toBeFalse()
+        ->and($po->fresh()->created_by_membership_id)->toBe($managerId)
+        ->and($po->fresh()->ordered_by_membership_id)->toBe($managerId)
+        ->and($receipt->fresh()->received_by_membership_id)->toBe($managerId)
+        ->and($cancelled->fresh()->cancelled_by_membership_id)->toBe($managerId);
+});
+
+test('lines of a cancelled-after-ordering PO cannot be deleted; never-ordered cancelled lines can', function () {
+    [, $branch, $manager, , $rice, $supplier] = purchasingWorld();
+    $ordered = purchasingOrder($manager, $branch, $supplier, $rice);
+    app(StockActions::class)->orderPurchaseOrder($manager, $ordered, ['idempotency_key' => 'po-line-del-order']);
+    app(StockActions::class)->cancelPurchaseOrder($manager, $ordered, ['idempotency_key' => 'po-line-del-cancel']);
+    $orderedLineId = $ordered->lines->sole()->id;
+
+    // Cancelling after ordering does not erase the snapshot
+    // evidence the supplier saw (same rule as PO deletion).
+    expect(fn () => DB::transaction(
+        fn () => DB::table('purchase_order_lines')->where('id', $orderedLineId)->delete()
+    ))->toThrow(Exception::class);
+    expect(PurchaseOrderLine::query()->whereKey($orderedLineId)->exists())->toBeTrue()
+        ->and(fn () => PurchaseOrderLine::query()->findOrFail($orderedLineId)->delete())
+        ->toThrow(RuntimeException::class);
+
+    $neverOrdered = purchasingOrder($manager, $branch, $supplier, $rice);
+    app(StockActions::class)->cancelPurchaseOrder($manager, $neverOrdered, ['idempotency_key' => 'po-line-del-never']);
+    DB::table('purchase_order_lines')->where('id', $neverOrdered->lines->sole()->id)->delete();
+    expect(PurchaseOrderLine::query()->where('purchase_order_id', $neverOrdered->id)->exists())->toBeFalse();
+});
