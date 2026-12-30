@@ -1,5 +1,19 @@
 # Current State
 
+Updated: 2026-12-30 (PR #48 residuals, no merge: a count
+approval returned for re-review persists that outcome on its
+idempotency registry key (migration 000033 outcome), so a
+same-key retry replays re-review even after later movements
+drop the trigger — concurrent same-key retries proven with
+pg_blocking_pids; a fresh attempt may then approve.
+Unknown-cost batches stay unknown through every consumer:
+serve allocation/movement/deduction total, waste, expiry
+write-off and shortage allocate-resolution all record null
+cost (allocations/deduction total now nullable), and unknown
+write-off value needs the owner since it cannot be shown
+under any threshold. Parent uploads PR #48 + Nila
+re-review; MH merge approval still required)
+
 Updated: 2026-12-30 (PR #48 corrective, no merge: re-review
 cannot be bypassed by retry — approval after a return for
 re-review requires acknowledging the exact pinned

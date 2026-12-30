@@ -1,5 +1,17 @@
 # Changelog
 
+## 2026-12-30 — PR #48 residuals
+
+- Re-review outcome persisted on the idempotency registry
+  (migration 000033): a same-key approval retry replays the
+  re-review return even after the trigger drops; only a
+  fresh attempt can approve the smaller figures.
+- Unknown-cost consumption is null-valued everywhere:
+  serve allocations/movements/deduction totals, waste,
+  expiry write-off and shortage allocation no longer record
+  known zero, and unknown write-off value requires the
+  owner.
+
 ## 2026-12-30 — PR #48 corrective (stock counts review)
 
 - Re-review acknowledgement: after approval returns a count
