@@ -8,6 +8,7 @@ use App\Modules\Inventory\Models\Ingredient;
 use App\Modules\Inventory\Models\Recipe;
 use App\Modules\Inventory\Models\StockCount;
 use App\Modules\Inventory\Models\StockShortage;
+use App\Modules\Inventory\Models\StockTransfer;
 use App\Modules\Kitchen\Actions\KitchenActions;
 use App\Modules\Kitchen\Models\KitchenTicketItem;
 use App\Modules\Menu\Models\Category;
@@ -47,7 +48,7 @@ afterEach(function () {
     // cleanup must bypass its guard trigger.
     DB::statement("SET session_replication_role = 'replica'");
     foreach ([
-        'domain_event_outbox', 'stock_alerts', 'branch_ingredient_reorder_points', 'stock_count_lines', 'stock_counts', 'stock_idempotency_keys', 'stock_shortages', 'stock_movements', 'stock_allocations', 'stock_deductions', 'stock_batches',
+        'domain_event_outbox', 'stock_transfer_allocations', 'stock_transfer_lines', 'stock_transfers', 'stock_alerts', 'branch_ingredient_reorder_points', 'stock_count_lines', 'stock_counts', 'stock_idempotency_keys', 'stock_shortages', 'stock_movements', 'stock_allocations', 'stock_deductions', 'stock_batches',
         'kitchen_ticket_items', 'kitchen_tickets', 'order_item_modifiers', 'order_items', 'order_events', 'orders',
         'modifier_recipe_effects', 'recipe_version_lines', 'recipe_versions', 'recipes', 'ingredients',
         'branch_products', 'products', 'categories', 'branches', 'tenant_memberships', 'tenant_settings',
@@ -1293,4 +1294,86 @@ test('concurrent same-key separation-denied retries replay the outcome after the
         ['idempotency_key' => 'denied-drop-race-fresh'],
     );
     expect(DB::table('stock_counts')->where('id', $countId)->value('status'))->toBe('approved');
+});
+
+test('transfer approval and waste competing for the last batch: exactly one wins', function () {
+    [$tenant, $branch, , $manager, $rice] = stockRaceWorld();
+    $banani = $tenant->branches()->create(['name' => 'Banani', 'slug' => 'banani', 'is_active' => true]);
+    $batch = app(StockActions::class)->receiveBatch($manager, $branch, $rice, [
+        'quantity_milli' => 600_000, 'batch_value_paisa' => 6_000,
+        'source_type' => 'opening', 'idempotency_key' => 'transfer-race-batch',
+    ]);
+    $transfer = app(StockActions::class)->requestStockTransfer($manager, $branch, $banani, [$rice->id => 600_000], [
+        'idempotency_key' => 'transfer-race-request',
+    ]);
+    [$managerId, $branchId, $riceId, $transferId] = [$manager->id, $branch->id, $rice->id, $transfer->id];
+
+    [$results, $blocked] = stockRaceTwoWriters($batch->id,
+        function () use ($managerId, $transferId) {
+            app(StockActions::class)->approveStockTransfer(
+                TenantMembership::query()->findOrFail($managerId),
+                StockTransfer::withoutTenantScope()->findOrFail($transferId),
+                ['idempotency_key' => 'transfer-race-approve'],
+            );
+        },
+        function () use ($managerId, $branchId, $riceId) {
+            app(StockActions::class)->recordMovement(
+                TenantMembership::query()->findOrFail($managerId),
+                Branch::withoutTenantScope()->findOrFail($branchId),
+                Ingredient::withoutTenantScope()->findOrFail($riceId),
+                ['type' => 'waste', 'quantity_milli' => 600_000, 'reason' => 'dropped', 'idempotency_key' => 'transfer-race-waste'],
+            );
+        },
+    );
+
+    // Exactly one consumer takes the 600g; never both, never
+    // negative, allocation value preserved if transfer won.
+    $outQty = -(int) DB::table('stock_movements')->where('type', 'transfer_out')->sum('quantity_milli');
+    $wasteQty = -(int) DB::table('stock_movements')->where('type', 'waste')->sum('quantity_milli');
+    expect($blocked)->toBe([true, true])
+        ->and($outQty + $wasteQty)->toBe(600_000)
+        ->and((int) DB::table('stock_batches')->where('id', $batch->id)->value('remaining_milli'))->toBe(0)
+        ->and(DB::table('stock_transfer_allocations')->count())->toBe($outQty > 0 ? 1 : 0);
+    if ($outQty > 0) {
+        expect((int) DB::table('stock_transfer_allocations')->value('allocated_value_paisa'))->toBe(6_000)
+            ->and($results[0])->toBe('done');
+    } else {
+        expect($results[1])->toBe('done');
+    }
+});
+
+test('concurrent receives of one transfer create destination batches exactly once', function () {
+    [$tenant, $branch, , $manager, $rice] = stockRaceWorld();
+    $banani = $tenant->branches()->create(['name' => 'Banani', 'slug' => 'banani', 'is_active' => true]);
+    app(StockActions::class)->receiveBatch($manager, $branch, $rice, [
+        'quantity_milli' => 600_000, 'batch_value_paisa' => 6_000,
+        'source_type' => 'opening', 'idempotency_key' => 'transfer-receive-race-batch',
+    ]);
+    $actions = app(StockActions::class);
+    $transfer = $actions->requestStockTransfer($manager, $branch, $banani, [$rice->id => 600_000], [
+        'idempotency_key' => 'transfer-receive-race-request',
+    ]);
+    $actions->approveStockTransfer($manager, $transfer, ['idempotency_key' => 'transfer-receive-race-approve']);
+    $actions->dispatchStockTransfer($manager, $transfer, ['idempotency_key' => 'transfer-receive-race-dispatch']);
+    [$managerId, $transferId, $bananiId] = [$manager->id, $transfer->id, $banani->id];
+
+    $receive = fn (string $key) => function () use ($managerId, $transferId, $key) {
+        app(StockActions::class)->receiveStockTransfer(
+            TenantMembership::query()->findOrFail($managerId),
+            StockTransfer::withoutTenantScope()->findOrFail($transferId),
+            ['idempotency_key' => $key],
+        );
+    };
+    [$results, $blocked] = stockRaceTwoWriters(
+        $transferId,
+        $receive('transfer-receive-race-1'),
+        $receive('transfer-receive-race-2'),
+        'stock_transfers',
+    );
+
+    expect($blocked)->toBe([true, true])
+        ->and(collect($results)->filter(fn ($r) => $r === 'done')->count())->toBe(1)
+        ->and(DB::table('stock_batches')->where('branch_id', $bananiId)->count())->toBe(1)
+        ->and(DB::table('stock_movements')->where('type', 'transfer_in')->count())->toBe(1)
+        ->and(DB::table('stock_transfers')->where('id', $transferId)->value('status'))->toBe('received');
 });
