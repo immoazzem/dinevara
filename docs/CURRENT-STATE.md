@@ -1,5 +1,75 @@
 # Current State
 
+Updated: 2026-12-31 (PR #50 residual P1s, no merge: the
+PO-line trigger now locks the parent purchase-order row
+before reading its status, so bulk line insert/delete
+serializes against ordering instead of passing on a stale
+draft snapshot and committing into an ordered order —
+genuine PG races proven blocked via pg_blocking_pids, then
+rejected. Lines of a cancelled-after-ordering PO can no
+longer be deleted (model + trigger, ordered_at evidence),
+matching PO deletion; never-ordered cancelled lines still
+can. Actor ids on immutable purchasing evidence (PO
+created/ordered/cancelled, goods-receipt received-by) are
+historical attribution with no foreign key, like
+stock_movements: ON DELETE SET NULL would UPDATE the
+evidence and trip its guard trigger, making staff
+undeletable; deleting the membership now succeeds and the
+recorded ids stay. Price-history goods_receipt_id is the
+same historical-reference sibling. Parent uploads PR #50 +
+Nila re-review; MH merge approval still required)
+
+Updated: 2026-12-31 (PR #50 corrective, Nila P1/P2, no
+merge: PO snapshots and purchasing evidence are immutable
+at model and database level — line snapshot fields never
+change, lines only join a draft order with a line value
+equal to the snapshot arithmetic, PO identity/invoice/
+order-cancel evidence is write-once (invoice fills in once
+at first receipt), and goods receipts/lines, the supplier
+credit ledger and price history are append-only including
+bulk writes. Migration 000035 rollback now refuses while
+any receipt/credit/price-history/purchase-batch evidence
+or ever-ordered PO exists, instead of destroying the
+duplicate-prevention evidence while received stock
+survives; draft/never-ordered-cancelled paperwork rolls
+back and re-applies. Draft creation replay returns the
+original after supplier/ingredient deactivation (activity
+checks moved after the replay lookup); ordering re-checks
+ingredient activity like the supplier's. Parent uploads
+PR #50 + Nila re-review; MH merge approval still required)
+
+Updated: 2026-12-30 (PR #50 T3 test-isolation fix, no
+merge: the recurring Phase2c "Table T3 already has an
+active session" CI flake was the shared-table loyalty test
+picking a seeded table with an unordered firstOrFail() —
+ScreenshotSeeder leaves T3/T5 occupied and PostgreSQL
+guarantees no row order without ORDER BY, so full-suite
+heap churn intermittently returned T3. The test now owns a
+dedicated table; sibling table picks scoped/ordered
+(Livewire T3 to dhaka-darbar/main, POS T1 to its branch,
+waitlist pick ordered). Test-only change, no app code.
+Parent uploads PR #50; MH merge approval still required)
+
+Updated: 2026-12-30 (P3-03a suppliers & purchases, plan 5,
+after transfers merged: migration 000035 adds suppliers,
+purchase_orders/lines (immutable unit-price snapshots, exact
+line values), goods_receipts/lines, supplier_credit_ledger
+and append-only purchase_price_history. Draft PO moves
+nothing; ordering requires an active supplier; partial
+receipts create one batch per line at cumulative
+proportional value against the snapshot with receipt
+movements, price-history rows and paired low-stock
+evaluation; damaged goods never enter stock and grant
+supplier credit from the snapshot (balance derivable from
+the ledger); a replacement delivery fills the accepted
+quantity. Over-receipt beyond the tenant tolerance
+(purchasing.over_receipt_tolerance_bp, default 0%) rejects
+whole. (Supplier, invoice) unique on POs; partial receipts
+share the PO invoice. purchasing.orders.manage /
+purchasing.view added (owner/manager, accountant read-only).
+Returns and credit application are P3-03b; no UI yet.
+Parent branch/PR/Nila; no merge)
+
 Updated: 2026-12-30 (PR #49 residual P1s, no merge:
 transfer cancel classification is exact — the reversal
 transfer_in carries the originally allocated paisa so the

@@ -25,6 +25,13 @@ use App\Modules\Inventory\Models\StockTransferLine;
 use App\Modules\Ordering\Models\Order;
 use App\Modules\Ordering\Models\OrderItem;
 use App\Modules\Platform\Models\Tenant;
+use App\Modules\Purchasing\Models\GoodsReceipt;
+use App\Modules\Purchasing\Models\GoodsReceiptLine;
+use App\Modules\Purchasing\Models\PurchaseOrder;
+use App\Modules\Purchasing\Models\PurchaseOrderLine;
+use App\Modules\Purchasing\Models\PurchasePriceHistory;
+use App\Modules\Purchasing\Models\Supplier;
+use App\Modules\Purchasing\Models\SupplierCreditLedgerEntry;
 use App\Modules\Tenancy\Models\TenantSetting;
 use App\Modules\Tenancy\TenantContext;
 use App\Support\BusinessDate;
@@ -47,6 +54,8 @@ use Illuminate\Validation\ValidationException;
  * evaluated inside every availability-changing transaction
  * and delivered via the outbox. P3-02d adds stock counts
  * (plan 4.4). P3-02e adds branch transfers (plan 4.5).
+ * P3-03a adds suppliers, purchase orders and partial goods
+ * receipts with damaged-goods supplier credit (plan 5).
  * No UI yet — later slices.
  *
  * Permission choice for receipt: creating valued stock is a
@@ -1970,6 +1979,648 @@ class StockActions
 
             return $locked->load('lines.allocations');
         });
+    }
+
+    /**
+     * Create a supplier (plan 5.1, P3-03a). Tenant-wide:
+     * purchasing.orders.manage (owner/manager). Idempotent
+     * per tenant key.
+     *
+     * @param  array{name: string, contact?: string|null, idempotency_key: string}  $attrs
+     */
+    public function createSupplier(TenantMembership $actor, array $attrs): Supplier
+    {
+        if (! RolePermissions::allows($actor, 'purchasing.orders.manage')) {
+            throw new AuthorizationException('You cannot manage suppliers.');
+        }
+        $name = trim($attrs['name']);
+        $contact = trim((string) ($attrs['contact'] ?? '')) ?: null;
+        if ($name === '') {
+            throw ValidationException::withMessages(['name' => 'Supplier name is required.']);
+        }
+        $this->assertExternalIdempotencyKey($attrs['idempotency_key']);
+        $payloadHash = hash('sha256', json_encode([$name, $contact], JSON_THROW_ON_ERROR));
+
+        return DB::transaction(function () use ($actor, $name, $contact, $attrs, $payloadHash) {
+            $this->claimIdempotencyKey($actor->tenant_id, $attrs['idempotency_key'], 'supplier_create', $payloadHash);
+            $replay = Supplier::withoutTenantScope()
+                ->where('tenant_id', $actor->tenant_id)
+                ->where('idempotency_key', $attrs['idempotency_key'])
+                ->first();
+            if ($replay !== null) {
+                if (! hash_equals((string) $replay->payload_hash, $payloadHash)) {
+                    throw ValidationException::withMessages(['idempotency_key' => 'This key was already used for a different supplier.']);
+                }
+
+                return $replay;
+            }
+
+            return Supplier::create([
+                'tenant_id' => $actor->tenant_id,
+                'name' => $name,
+                'contact' => $contact,
+                'is_active' => true,
+                'idempotency_key' => $attrs['idempotency_key'],
+                'payload_hash' => $payloadHash,
+            ]);
+        });
+    }
+
+    /** Activate/deactivate a supplier; inactive takes no new orders. Naturally idempotent. */
+    public function setSupplierActive(TenantMembership $actor, Supplier $supplier, bool $active): Supplier
+    {
+        if ($actor->tenant_id !== $supplier->tenant_id
+            || ! RolePermissions::allows($actor, 'purchasing.orders.manage')) {
+            throw new AuthorizationException('You cannot manage suppliers.');
+        }
+
+        return DB::transaction(function () use ($supplier, $active) {
+            $locked = Supplier::withoutTenantScope()->whereKey($supplier->id)->lockForUpdate()->firstOrFail();
+            $locked->forceFill(['is_active' => $active])->save();
+
+            return $locked;
+        });
+    }
+
+    /**
+     * Create a draft purchase order with immutable unit-price
+     * snapshots (plan 5.1). Draft moves no stock. The line
+     * value is the valuation boundary: round-half-up of
+     * ordered_milli x unit_price_micro / 10^9, bcmath exact.
+     * Idempotent per tenant key; (supplier, invoice) unique.
+     *
+     * @param  list<array{ingredient_id: int, ordered_milli: int, unit_price_micro: int}>  $lines
+     * @param  array{idempotency_key: string, supplier_invoice_no?: string|null}  $attrs
+     */
+    public function createPurchaseOrder(TenantMembership $actor, Branch $branch, Supplier $supplier, array $lines, array $attrs): PurchaseOrder
+    {
+        $this->assertPurchasingActor($actor, $branch, 'purchasing.orders.manage');
+        if ($supplier->tenant_id !== $branch->tenant_id) {
+            throw ValidationException::withMessages(['supplier' => 'Supplier belongs to another restaurant.']);
+        }
+        $normalised = [];
+        foreach ($lines as $line) {
+            $ingredientId = $line['ingredient_id'];
+            $orderedMilli = $line['ordered_milli'];
+            $unitPriceMicro = $line['unit_price_micro'];
+            if ($ingredientId <= 0 || $orderedMilli <= 0 || $unitPriceMicro < 0
+                || isset($normalised[$ingredientId])) {
+                throw ValidationException::withMessages([
+                    'lines' => 'Each ingredient needs one line with a positive quantity and a non-negative unit price.',
+                ]);
+            }
+            $normalised[$ingredientId] = [$orderedMilli, $unitPriceMicro];
+        }
+        if ($normalised === []) {
+            throw ValidationException::withMessages(['lines' => 'Choose at least one ingredient to order.']);
+        }
+        ksort($normalised);
+        $ingredients = Ingredient::withoutTenantScope()
+            ->where('tenant_id', $branch->tenant_id)
+            ->whereIn('id', array_keys($normalised))
+            ->get();
+        if ($ingredients->count() !== count($normalised)) {
+            throw ValidationException::withMessages(['lines' => 'An ingredient belongs to another restaurant.']);
+        }
+        // Ingredient/supplier activity is checked inside the
+        // transaction after the replay lookup: an exact retry
+        // returns the original draft even if either was
+        // deactivated since (plan 10.5, manual-receipt rule).
+        $invoiceNo = trim((string) ($attrs['supplier_invoice_no'] ?? '')) ?: null;
+        $this->assertExternalIdempotencyKey($attrs['idempotency_key']);
+        $payloadHash = hash('sha256', json_encode(
+            [$branch->id, $supplier->id, $normalised, $invoiceNo], JSON_THROW_ON_ERROR,
+        ));
+
+        try {
+            return DB::transaction(function () use ($actor, $branch, $supplier, $normalised, $invoiceNo, $attrs, $payloadHash) {
+                $this->claimIdempotencyKey($branch->tenant_id, $attrs['idempotency_key'], 'purchase_order_create', $payloadHash);
+                // Supplier lock serialises invoice claims and
+                // active checks against concurrent orders.
+                $lockedSupplier = Supplier::withoutTenantScope()->whereKey($supplier->id)->lockForUpdate()->firstOrFail();
+                $replay = PurchaseOrder::withoutTenantScope()
+                    ->where('tenant_id', $branch->tenant_id)
+                    ->where('create_idempotency_key', $attrs['idempotency_key'])
+                    ->first();
+                if ($replay !== null) {
+                    if (! hash_equals((string) $replay->create_payload_hash, $payloadHash)) {
+                        throw ValidationException::withMessages(['idempotency_key' => 'This key was already used for a different purchase order.']);
+                    }
+
+                    return $replay->load('lines');
+                }
+                if (! $lockedSupplier->is_active) {
+                    throw ValidationException::withMessages(['supplier' => 'This supplier is inactive and cannot take new orders.']);
+                }
+                $lockedIngredients = Ingredient::withoutTenantScope()
+                    ->where('tenant_id', $branch->tenant_id)
+                    ->whereIn('id', array_keys($normalised))
+                    ->orderBy('id')
+                    ->lockForUpdate()
+                    ->get();
+                if ($lockedIngredients->count() !== count($normalised)
+                    || $lockedIngredients->contains(fn (Ingredient $i) => ! $i->is_active)) {
+                    throw ValidationException::withMessages(['lines' => 'An ingredient is inactive; reactivate it before ordering.']);
+                }
+                if ($invoiceNo !== null && PurchaseOrder::withoutTenantScope()
+                    ->where('supplier_id', $supplier->id)
+                    ->where('supplier_invoice_no', $invoiceNo)
+                    ->exists()) {
+                    throw ValidationException::withMessages([
+                        'supplier_invoice_no' => 'This supplier invoice is already on another purchase order.',
+                    ]);
+                }
+                $po = PurchaseOrder::create([
+                    'tenant_id' => $branch->tenant_id,
+                    'branch_id' => $branch->id,
+                    'supplier_id' => $supplier->id,
+                    'status' => 'draft',
+                    'supplier_invoice_no' => $invoiceNo,
+                    'created_by_membership_id' => $actor->id,
+                    'create_idempotency_key' => $attrs['idempotency_key'],
+                    'create_payload_hash' => $payloadHash,
+                ]);
+                foreach ($normalised as $ingredientId => [$orderedMilli, $unitPriceMicro]) {
+                    PurchaseOrderLine::create([
+                        'tenant_id' => $branch->tenant_id,
+                        'purchase_order_id' => $po->id,
+                        'ingredient_id' => $ingredientId,
+                        'ordered_milli' => $orderedMilli,
+                        'unit_price_micro' => $unitPriceMicro,
+                        'line_value_paisa' => self::toInt(self::roundHalfUpDiv(
+                            bcmul((string) $orderedMilli, (string) $unitPriceMicro),
+                            '1000000000',
+                        )),
+                    ]);
+                }
+
+                return $po->load('lines');
+            });
+        } catch (QueryException $e) {
+            $replay = PurchaseOrder::withoutTenantScope()
+                ->where('tenant_id', $branch->tenant_id)
+                ->where('create_idempotency_key', $attrs['idempotency_key'])
+                ->first();
+            if ($replay !== null && hash_equals((string) $replay->create_payload_hash, $payloadHash)) {
+                return $replay->load('lines');
+            }
+            throw $e;
+        }
+    }
+
+    /**
+     * Place a draft purchase order (draft -> ordered). The
+     * supplier must still be active. Idempotent per tenant key.
+     *
+     * @param  array{idempotency_key: string}  $attrs
+     */
+    public function orderPurchaseOrder(TenantMembership $actor, PurchaseOrder $po, array $attrs): PurchaseOrder
+    {
+        $branch = Branch::withoutTenantScope()->findOrFail($po->branch_id);
+        $this->assertPurchasingActor($actor, $branch, 'purchasing.orders.manage');
+        $this->assertExternalIdempotencyKey($attrs['idempotency_key']);
+        $payloadHash = hash('sha256', json_encode([$po->id], JSON_THROW_ON_ERROR));
+
+        return DB::transaction(function () use ($actor, $branch, $po, $attrs, $payloadHash) {
+            $this->claimIdempotencyKey($branch->tenant_id, $attrs['idempotency_key'], 'purchase_order_order', $payloadHash);
+            $supplier = Supplier::withoutTenantScope()->whereKey($po->supplier_id)->lockForUpdate()->firstOrFail();
+            $locked = PurchaseOrder::withoutTenantScope()->whereKey($po->id)->lockForUpdate()->firstOrFail();
+            if ($locked->status !== 'draft') {
+                if ($locked->order_idempotency_key === $attrs['idempotency_key']
+                    && hash_equals((string) $locked->order_payload_hash, $payloadHash)) {
+                    return $locked->load('lines');
+                }
+                throw ValidationException::withMessages(['purchase_order' => 'Only a draft purchase order can be placed.']);
+            }
+            if (! $supplier->is_active) {
+                throw ValidationException::withMessages(['supplier' => 'This supplier is inactive and cannot take new orders.']);
+            }
+            // Ingredient activity is re-checked at ordering,
+            // like the supplier's: either may have been
+            // deactivated while the order sat in draft. The
+            // replay path above returns before these checks.
+            $ingredientIds = PurchaseOrderLine::withoutTenantScope()
+                ->where('purchase_order_id', $locked->id)
+                ->orderBy('ingredient_id')
+                ->pluck('ingredient_id');
+            $ingredients = Ingredient::withoutTenantScope()
+                ->where('tenant_id', $branch->tenant_id)
+                ->whereIn('id', $ingredientIds)
+                ->orderBy('id')
+                ->lockForUpdate()
+                ->get();
+            if ($ingredients->count() !== $ingredientIds->count()
+                || $ingredients->contains(fn (Ingredient $i) => ! $i->is_active)) {
+                throw ValidationException::withMessages(['lines' => 'An ingredient is inactive; reactivate it before ordering.']);
+            }
+            $locked->forceFill([
+                'status' => 'ordered',
+                'ordered_by_membership_id' => $actor->id,
+                'ordered_at' => now(),
+                'order_idempotency_key' => $attrs['idempotency_key'],
+                'order_payload_hash' => $payloadHash,
+                'version' => $locked->version + 1,
+            ])->save();
+
+            return $locked->load('lines');
+        });
+    }
+
+    /**
+     * Cancel a draft/ordered purchase order with no receipts.
+     * Once anything has been received the order stands —
+     * returns (P3-03b) handle unwanted stock. Idempotent.
+     *
+     * @param  array{idempotency_key: string, reason?: string}  $attrs
+     */
+    public function cancelPurchaseOrder(TenantMembership $actor, PurchaseOrder $po, array $attrs): PurchaseOrder
+    {
+        $branch = Branch::withoutTenantScope()->findOrFail($po->branch_id);
+        $this->assertPurchasingActor($actor, $branch, 'purchasing.orders.manage');
+        $reason = trim((string) ($attrs['reason'] ?? '')) ?: 'cancelled';
+        $this->assertExternalIdempotencyKey($attrs['idempotency_key']);
+        $payloadHash = hash('sha256', json_encode([$po->id, $reason], JSON_THROW_ON_ERROR));
+
+        return DB::transaction(function () use ($actor, $branch, $po, $reason, $attrs, $payloadHash) {
+            $this->claimIdempotencyKey($branch->tenant_id, $attrs['idempotency_key'], 'purchase_order_cancel', $payloadHash);
+            $locked = PurchaseOrder::withoutTenantScope()->whereKey($po->id)->lockForUpdate()->firstOrFail();
+            if ($locked->status === 'cancelled'
+                && $locked->cancel_idempotency_key === $attrs['idempotency_key']
+                && hash_equals((string) $locked->cancel_payload_hash, $payloadHash)) {
+                return $locked->load('lines');
+            }
+            if (! in_array($locked->status, ['draft', 'ordered'], true)) {
+                throw ValidationException::withMessages([
+                    'purchase_order' => 'Only a draft or ordered purchase order with no receipts can be cancelled.',
+                ]);
+            }
+            $locked->forceFill([
+                'status' => 'cancelled',
+                'cancelled_by_membership_id' => $actor->id,
+                'cancelled_at' => now(),
+                'cancel_reason' => $reason,
+                'cancel_idempotency_key' => $attrs['idempotency_key'],
+                'cancel_payload_hash' => $payloadHash,
+                'version' => $locked->version + 1,
+            ])->save();
+
+            return $locked->load('lines');
+        });
+    }
+
+    /**
+     * Record a (partial) goods receipt against an ordered PO
+     * (plan 5.2). Accepted quantity creates one batch per line
+     * at cumulative proportional value against the immutable
+     * line snapshot, with a receipt movement, price-history
+     * row and paired low-stock evaluation like a manual
+     * receipt. Damaged quantity never enters stock; it grants
+     * supplier credit valued from the same snapshot (no batch
+     * exists for it). Over-receipt beyond the tenant tolerance
+     * (purchasing.over_receipt_tolerance_bp, default 0% per
+     * ADR-0012) rejects the whole receipt unchanged. A
+     * replacement delivery after damage fills the accepted
+     * quantity: capacity is ordered minus cumulative accepted.
+     * PO status derives from cumulative accepted quantities.
+     * Idempotent per tenant key; the same delivery submitted
+     * twice returns the original receipt.
+     *
+     * Lock order: registry claim -> ingredient gates ->
+     * supplier -> purchase order -> PO lines.
+     *
+     * @param  list<array{purchase_order_line_id: int, accepted_milli?: int, damaged_milli?: int, expiry_date?: string|null, expires_at?: string|null}>  $lines
+     * @param  array{idempotency_key: string, supplier_invoice_no?: string|null, received_at?: string|null}  $attrs
+     */
+    public function receivePurchaseOrder(TenantMembership $actor, PurchaseOrder $po, array $lines, array $attrs): GoodsReceipt
+    {
+        $branch = Branch::withoutTenantScope()->findOrFail($po->branch_id);
+        $this->assertPurchasingActor($actor, $branch, 'purchasing.receipts.record');
+        $tz = $this->branchTimezone($branch);
+
+        $poLines = PurchaseOrderLine::withoutTenantScope()
+            ->where('purchase_order_id', $po->id)
+            ->get()
+            ->keyBy('id');
+        $normalised = [];
+        foreach ($lines as $line) {
+            $lineId = $line['purchase_order_line_id'];
+            $accepted = (int) ($line['accepted_milli'] ?? 0);
+            $damaged = (int) ($line['damaged_milli'] ?? 0);
+            if (! $poLines->has($lineId) || isset($normalised[$lineId])
+                || $accepted < 0 || $damaged < 0 || $accepted + $damaged <= 0) {
+                throw ValidationException::withMessages([
+                    'lines' => 'Each receipt line must name one order line with a positive delivered quantity.',
+                ]);
+            }
+            $expiryDate = $line['expiry_date'] ?? null;
+            if ($expiryDate !== null && CarbonImmutable::createFromFormat('Y-m-d', $expiryDate)?->format('Y-m-d') !== $expiryDate) {
+                throw ValidationException::withMessages(['expiry_date' => 'Expiry date must be a valid Y-m-d date.']);
+            }
+            $expiresAt = isset($line['expires_at'])
+                ? CarbonImmutable::parse($line['expires_at'])->setTimezone('UTC')
+                : null;
+            if ($expiresAt !== null && $expiryDate === null) {
+                $expiryDate = $expiresAt->setTimezone($tz)->toDateString();
+            }
+            $normalised[$lineId] = [
+                'accepted_milli' => $accepted,
+                'damaged_milli' => $damaged,
+                'expiry_date' => $expiryDate,
+                'expires_at' => $expiresAt,
+            ];
+        }
+        if ($normalised === []) {
+            throw ValidationException::withMessages(['lines' => 'Choose at least one order line to receive.']);
+        }
+        ksort($normalised);
+        $ingredientIds = collect($normalised)->keys()
+            ->map(fn (int $lineId) => (int) $poLines[$lineId]->ingredient_id)
+            ->all();
+        $invoiceNo = trim((string) ($attrs['supplier_invoice_no'] ?? '')) ?: null;
+        $receivedAt = isset($attrs['received_at'])
+            ? CarbonImmutable::parse($attrs['received_at'])->setTimezone('UTC')
+            : CarbonImmutable::now('UTC');
+        $this->assertExternalIdempotencyKey($attrs['idempotency_key']);
+        $payloadHash = hash('sha256', json_encode([
+            $po->id,
+            collect($normalised)->map(fn (array $l) => [
+                $l['accepted_milli'], $l['damaged_milli'], $l['expiry_date'],
+                $l['expires_at']?->toIso8601String(),
+            ])->all(),
+            $invoiceNo,
+            isset($attrs['received_at']) ? $receivedAt->toIso8601String() : null,
+        ], JSON_THROW_ON_ERROR));
+
+        try {
+            return DB::transaction(function () use ($actor, $branch, $po, $normalised, $ingredientIds, $invoiceNo, $receivedAt, $attrs, $payloadHash, $tz) {
+                $this->claimIdempotencyKey($branch->tenant_id, $attrs['idempotency_key'], 'goods_receipt', $payloadHash);
+                $this->lockIngredientGates($branch->tenant_id, $branch->id, $ingredientIds);
+                Supplier::withoutTenantScope()->whereKey($po->supplier_id)->lockForUpdate()->firstOrFail();
+                $locked = PurchaseOrder::withoutTenantScope()->whereKey($po->id)->lockForUpdate()->firstOrFail();
+
+                $replay = GoodsReceipt::withoutTenantScope()
+                    ->where('tenant_id', $branch->tenant_id)
+                    ->where('idempotency_key', $attrs['idempotency_key'])
+                    ->first();
+                if ($replay !== null) {
+                    if (! hash_equals((string) $replay->payload_hash, $payloadHash)) {
+                        throw ValidationException::withMessages(['idempotency_key' => 'This key was already used for a different goods receipt.']);
+                    }
+                    foreach ($ingredientIds as $ingredientId) {
+                        $this->evaluateLowStockAlert($branch, $ingredientId);
+                    }
+
+                    return $replay->load('lines');
+                }
+                if (! in_array($locked->status, ['ordered', 'partially_received'], true)) {
+                    throw ValidationException::withMessages([
+                        'purchase_order' => 'Only an ordered purchase order can receive goods.',
+                    ]);
+                }
+                if ($invoiceNo !== null) {
+                    if ($locked->supplier_invoice_no !== null && $locked->supplier_invoice_no !== $invoiceNo) {
+                        throw ValidationException::withMessages([
+                            'supplier_invoice_no' => 'This delivery invoice does not match the purchase order invoice.',
+                        ]);
+                    }
+                    if (PurchaseOrder::withoutTenantScope()
+                        ->where('supplier_id', $locked->supplier_id)
+                        ->where('supplier_invoice_no', $invoiceNo)
+                        ->whereKeyNot($locked->id)
+                        ->exists()) {
+                        throw ValidationException::withMessages([
+                            'supplier_invoice_no' => 'This supplier invoice is already on another purchase order.',
+                        ]);
+                    }
+                }
+
+                $lockedLines = PurchaseOrderLine::withoutTenantScope()
+                    ->where('purchase_order_id', $locked->id)
+                    ->orderBy('ingredient_id')
+                    ->lockForUpdate()
+                    ->get()
+                    ->keyBy('id');
+                $toleranceBp = min(10_000, $this->inventorySetting(
+                    $branch, 'purchasing.over_receipt_tolerance_bp', 0,
+                ));
+
+                // Plan every line before posting any: an
+                // over-receipt on one line rejects the whole
+                // delivery unchanged.
+                $plans = [];
+                foreach ($normalised as $lineId => $input) {
+                    $line = $lockedLines[$lineId];
+                    $allowed = bcadd((string) $line->ordered_milli, bcdiv(
+                        bcmul((string) $line->ordered_milli, (string) $toleranceBp), '10000', 0,
+                    ));
+                    $capacity = bcsub($allowed, (string) $line->received_milli);
+                    $delivered = bcadd((string) $input['accepted_milli'], (string) $input['damaged_milli']);
+                    if (bccomp($delivered, $capacity) > 0) {
+                        throw ValidationException::withMessages([
+                            'lines' => 'Delivered quantity exceeds the ordered quantity beyond the over-receipt tolerance.',
+                        ]);
+                    }
+                    if ($input['accepted_milli'] > 0) {
+                        $this->assertNotExpired($input['expiry_date'], $input['expires_at'], $tz);
+                    }
+                    $plans[$lineId] = [
+                        'line' => $line,
+                        'input' => $input,
+                        'accepted_value' => self::cumulativeLineValue($line, $line->received_milli + $input['accepted_milli'])
+                            - self::cumulativeLineValue($line, $line->received_milli),
+                        'damaged_credit' => self::cumulativeLineValue($line, $line->damaged_milli + $input['damaged_milli'])
+                            - self::cumulativeLineValue($line, $line->damaged_milli),
+                    ];
+                }
+
+                // Pre-receipt evaluation so a clock-only expiry
+                // crossing opens its alert before arriving stock
+                // can mask it (paired post evaluations below).
+                foreach ($ingredientIds as $ingredientId) {
+                    $this->evaluateLowStockAlert($branch, $ingredientId);
+                }
+
+                if ($invoiceNo !== null && $locked->supplier_invoice_no === null) {
+                    $locked->forceFill(['supplier_invoice_no' => $invoiceNo])->save();
+                }
+                $receipt = GoodsReceipt::create([
+                    'tenant_id' => $branch->tenant_id,
+                    'branch_id' => $branch->id,
+                    'purchase_order_id' => $locked->id,
+                    'supplier_id' => $locked->supplier_id,
+                    'received_by_membership_id' => $actor->id,
+                    'received_at' => $receivedAt,
+                    'supplier_invoice_no' => $invoiceNo ?? $locked->supplier_invoice_no,
+                    'idempotency_key' => $attrs['idempotency_key'],
+                    'payload_hash' => $payloadHash,
+                ]);
+
+                $createdBatchIds = [];
+                foreach ($plans as $plan) {
+                    $line = $plan['line'];
+                    $input = $plan['input'];
+                    $batch = null;
+                    if ($input['accepted_milli'] > 0) {
+                        $batch = StockBatch::create([
+                            'tenant_id' => $branch->tenant_id,
+                            'branch_id' => $branch->id,
+                            'ingredient_id' => $line->ingredient_id,
+                            'received_at' => $receivedAt,
+                            'expiry_date' => $input['expiry_date'],
+                            'expires_at' => $input['expires_at'],
+                            'quantity_milli' => $input['accepted_milli'],
+                            'remaining_milli' => $input['accepted_milli'],
+                            'allocated_milli' => 0,
+                            'unit_cost_micro' => self::unitCostMicro($input['accepted_milli'], $plan['accepted_value']),
+                            'batch_value_paisa' => $plan['accepted_value'],
+                            'allocated_value_paisa' => 0,
+                            'source_type' => 'purchase',
+                            'status' => 'active',
+                        ]);
+                        $createdBatchIds[$line->ingredient_id][] = $batch->id;
+                        StockMovement::create([
+                            'tenant_id' => $branch->tenant_id,
+                            'branch_id' => $branch->id,
+                            'ingredient_id' => $line->ingredient_id,
+                            'batch_id' => $batch->id,
+                            'type' => 'receipt',
+                            'quantity_milli' => $input['accepted_milli'],
+                            'cost_paisa' => $plan['accepted_value'],
+                            'reference_type' => 'goods_receipt',
+                            'reference_id' => $receipt->id,
+                            'actor_membership_id' => $actor->id,
+                            'business_date' => BusinessDate::forBranch($branch),
+                            'reason' => 'purchase',
+                            'created_at' => now(),
+                        ]);
+                        PurchasePriceHistory::create([
+                            'tenant_id' => $branch->tenant_id,
+                            'ingredient_id' => $line->ingredient_id,
+                            'supplier_id' => $locked->supplier_id,
+                            'unit_cost_micro' => $line->unit_price_micro,
+                            'effective_at' => $receivedAt,
+                            'goods_receipt_id' => $receipt->id,
+                        ]);
+                    }
+                    $receiptLine = GoodsReceiptLine::create([
+                        'tenant_id' => $branch->tenant_id,
+                        'goods_receipt_id' => $receipt->id,
+                        'purchase_order_line_id' => $line->id,
+                        'received_milli' => $input['accepted_milli'] + $input['damaged_milli'],
+                        'accepted_milli' => $input['accepted_milli'],
+                        'damaged_milli' => $input['damaged_milli'],
+                        'accepted_value_paisa' => $plan['accepted_value'],
+                        'damaged_credit_paisa' => $plan['damaged_credit'],
+                        'batch_id' => $batch?->id,
+                    ]);
+                    if ($batch !== null) {
+                        $batch->forceFill(['source_id' => $receiptLine->id])->save();
+                    }
+                    if ($plan['damaged_credit'] > 0) {
+                        SupplierCreditLedgerEntry::create([
+                            'tenant_id' => $branch->tenant_id,
+                            'supplier_id' => $locked->supplier_id,
+                            'entry_type' => 'credit_grant',
+                            'amount_paisa' => $plan['damaged_credit'],
+                            'source_type' => 'goods_receipt_line',
+                            'source_id' => $receiptLine->id,
+                            'idempotency_key' => 'damaged-credit:goods-receipt-line:'.$receiptLine->id,
+                            'payload_hash' => hash('sha256', json_encode(
+                                [$receiptLine->id, $plan['damaged_credit']], JSON_THROW_ON_ERROR,
+                            )),
+                        ]);
+                    }
+                    $line->forceFill([
+                        'received_milli' => $line->received_milli + $input['accepted_milli'],
+                        'damaged_milli' => $line->damaged_milli + $input['damaged_milli'],
+                    ])->save();
+                }
+
+                $allReceived = $lockedLines->every(
+                    fn (PurchaseOrderLine $l) => $l->received_milli >= $l->ordered_milli,
+                );
+                $locked->forceFill([
+                    'status' => $allReceived ? 'received' : 'partially_received',
+                    'version' => $locked->version + 1,
+                ])->save();
+
+                // Paired excluding/including evaluations at one
+                // instant, like a manual receipt: expiry during
+                // the insert wait cannot be masked.
+                $evaluationInstant = CarbonImmutable::now('UTC');
+                foreach ($ingredientIds as $ingredientId) {
+                    $this->evaluateLowStockAlert(
+                        $branch, $ingredientId, $createdBatchIds[$ingredientId] ?? null, $evaluationInstant,
+                    );
+                    $this->evaluateLowStockAlert($branch, $ingredientId, null, $evaluationInstant);
+                }
+
+                return $receipt->load('lines');
+            });
+        } catch (QueryException $e) {
+            $replay = GoodsReceipt::withoutTenantScope()
+                ->where('tenant_id', $branch->tenant_id)
+                ->where('idempotency_key', $attrs['idempotency_key'])
+                ->first();
+            if ($replay !== null && hash_equals((string) $replay->payload_hash, $payloadHash)) {
+                return $replay->load('lines');
+            }
+            throw $e;
+        }
+    }
+
+    /** Supplier credit balance derivable from the ledger (plan 5.2). */
+    public function supplierCreditBalancePaisa(Supplier $supplier): int
+    {
+        $balance = '0';
+        $entries = SupplierCreditLedgerEntry::withoutTenantScope()
+            ->where('tenant_id', $supplier->tenant_id)
+            ->where('supplier_id', $supplier->id)
+            ->get(['entry_type', 'amount_paisa']);
+        foreach ($entries as $entry) {
+            $balance = $entry->entry_type === 'credit_applied'
+                ? bcsub($balance, (string) $entry->amount_paisa)
+                : bcadd($balance, (string) $entry->amount_paisa);
+        }
+
+        return self::toInt($balance);
+    }
+
+    /** Latest purchase unit price (micro-paisa) for an ingredient as of an instant, or null. */
+    public function purchaseUnitPriceMicroAsOf(Ingredient $ingredient, string $at): ?int
+    {
+        $row = PurchasePriceHistory::withoutTenantScope()
+            ->where('tenant_id', $ingredient->tenant_id)
+            ->where('ingredient_id', $ingredient->id)
+            ->where('effective_at', '<=', CarbonImmutable::parse($at)->setTimezone('UTC'))
+            ->orderByDesc('effective_at')
+            ->orderByDesc('id')
+            ->first();
+
+        return $row === null ? null : (int) $row->unit_cost_micro;
+    }
+
+    /**
+     * Cumulative proportional value of a quantity against a PO
+     * line snapshot: round_half_up(qty x line_value / ordered).
+     * Accepted batches and damaged credits both draw on this,
+     * so partial receipts reconcile to the line value exactly.
+     */
+    private static function cumulativeLineValue(PurchaseOrderLine $line, int $quantityMilli): int
+    {
+        return self::toInt(self::roundHalfUpDiv(
+            bcmul((string) $quantityMilli, (string) $line->line_value_paisa),
+            (string) $line->ordered_milli,
+        ));
+    }
+
+    private function assertPurchasingActor(TenantMembership $actor, Branch $branch, string $ability): void
+    {
+        if ($actor->tenant_id !== $branch->tenant_id
+            || ($actor->branch_id !== null && (int) $actor->branch_id !== (int) $branch->id)
+            || ! RolePermissions::allows($actor, $ability)) {
+            throw new AuthorizationException('You cannot manage purchasing for this branch.');
+        }
     }
 
     /**

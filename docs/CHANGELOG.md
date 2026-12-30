@@ -1,5 +1,101 @@
 # Changelog
 
+## 2026-12-31 — PR #50 residual P1s (no merge)
+
+- PO-line trigger parent lock: the migration 000035 line
+  guard read the parent PO status without locking, so a
+  bulk line insert/delete could pass the draft check while
+  ordering was in flight and commit into an ordered order.
+  The trigger now locks the parent row first (ordering
+  locks the same row), blocks, re-reads the committed
+  status and rejects — proven with genuine PostgreSQL
+  races (pg_blocking_pids) for both insert and delete.
+  Lines of a cancelled-after-ordering PO are also no
+  longer deletable (model + trigger); never-ordered
+  cancelled paperwork still is.
+- Immutable-evidence actor ids are historical attribution
+  with no foreign key (PO created/ordered/cancelled,
+  goods-receipt received-by; price-history goods_receipt_id
+  likewise), like stock_movements: ON DELETE SET NULL
+  would UPDATE immutable/append-only evidence and trip its
+  guard trigger, making staff memberships undeletable.
+  Deleting the membership now succeeds and the recorded
+  ids stay as recorded.
+
+## 2026-12-31 — PR #50 corrective (Nila P1/P2, no merge)
+
+- Immutable PO snapshots enforced, not just documented:
+  model guards plus migration 000035 database triggers
+  (PostgreSQL + SQLite) refuse snapshot tampering and bulk
+  writes — PO line tenant/order/ingredient/ordered
+  quantity/unit price/line value never change, lines only
+  join a draft order and their value must equal the
+  snapshot arithmetic, PO identity is fixed and
+  invoice/order/cancel evidence is write-once (the invoice
+  still fills in once at first receipt), and goods
+  receipts, receipt lines, the supplier credit ledger and
+  purchase price history are append-only. Supplier
+  name/contact/active stay editable; cumulative
+  received/damaged quantities still move via receipts.
+- Populated rollback of 000035 refuses while any goods
+  receipt, credit-ledger or price-history row, purchase
+  batch, or ever-ordered purchase order (including
+  cancelled after ordering) exists: dropping the tables
+  would destroy invoice/idempotency duplicate evidence and
+  the credit balance while received batches/movements
+  survive pointing at receipt ids a re-apply would reuse.
+  Draft / never-ordered cancelled paperwork and suppliers
+  alone roll back and re-apply cleanly.
+- Draft creation replay returns the original draft after
+  the supplier or an ingredient is deactivated — activity
+  checks now run after the replay lookup, inside the
+  transaction, like the manual-receipt rule. Ordering a
+  draft re-checks ingredient activity as well as the
+  supplier's.
+
+## 2026-12-30 — PR #50 T3 test-isolation fix (no merge)
+
+- Root-caused the recurring Phase2c CI flake ("Table T3
+  already has an active session"): the shared-table loyalty
+  test took `DiningTable::where(branch)->firstOrFail()` with
+  no ORDER BY from a seeded floor where T3/T5 already have
+  active sessions. PostgreSQL row order is unspecified, and
+  full-suite heap churn (committed/deleted concurrency rows)
+  intermittently returned occupied T3. Reproduced
+  deterministically on PG by churning the free tables' row
+  versions and forcing a seq scan (picked T3, active).
+- The test now creates its own dedicated table. Sibling
+  unordered table picks fixed the same way: Livewire-update
+  T3 scoped to dhaka-darbar/main, POS T1 scoped to its
+  branch and ordered, reservation waitlist pick ordered.
+  Remaining table picks already use name + ORDER BY id or
+  create their own table. Test-only; no app code changes.
+
+## 2026-12-30 — P3-03a suppliers & purchases (plan 5)
+
+- Migration 000035: `suppliers`, `purchase_orders` +
+  `purchase_order_lines` (immutable unit-price snapshots,
+  exact line values, cumulative accepted/damaged),
+  `goods_receipts` + `goods_receipt_lines`,
+  `supplier_credit_ledger`, append-only
+  `purchase_price_history`.
+- Draft → ordered (active supplier required) → partial
+  receipts → received, status derived from cumulative
+  accepted quantities; cancel only before any receipt.
+  Accepted goods create batches at cumulative proportional
+  value against the snapshot (partial receipts reconcile to
+  the line value exactly); damaged goods never enter stock
+  and grant supplier credit valued from the snapshot, and a
+  replacement delivery fills the accepted quantity.
+  Over-receipt beyond the tenant tolerance (default 0%)
+  rejects the whole delivery unchanged.
+- Duplicate prevention: tenant idempotency keys per action
+  in the cross-action registry; (supplier, invoice) unique
+  on purchase orders, partial receipts share the PO invoice.
+  `purchasing.orders.manage` / `purchasing.view` added
+  (owner/manager; accountant read-only). Returns and credit
+  application follow in P3-03b; no UI yet.
+
 ## 2026-12-30 — PR #49 residual P1s (no merge)
 
 - Transfer cancel value classification: the reversal
