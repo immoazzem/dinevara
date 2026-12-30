@@ -1377,3 +1377,335 @@ test('concurrent receives of one transfer create destination batches exactly onc
         ->and(DB::table('stock_movements')->where('type', 'transfer_in')->count())->toBe(1)
         ->and(DB::table('stock_transfers')->where('id', $transferId)->value('status'))->toBe('received');
 });
+
+test('concurrent receive and cancel of one transfer: exactly one wins', function () {
+    [$tenant, $branch, , $manager, $rice] = stockRaceWorld();
+    $banani = $tenant->branches()->create(['name' => 'Banani', 'slug' => 'banani', 'is_active' => true]);
+    $batch = app(StockActions::class)->receiveBatch($manager, $branch, $rice, [
+        'quantity_milli' => 600_000, 'batch_value_paisa' => 6_000,
+        'source_type' => 'opening', 'idempotency_key' => 'transfer-rc-race-batch',
+    ]);
+    $actions = app(StockActions::class);
+    $transfer = $actions->requestStockTransfer($manager, $branch, $banani, [$rice->id => 600_000], [
+        'idempotency_key' => 'transfer-rc-race-request',
+    ]);
+    $actions->approveStockTransfer($manager, $transfer, ['idempotency_key' => 'transfer-rc-race-approve']);
+    $actions->dispatchStockTransfer($manager, $transfer, ['idempotency_key' => 'transfer-rc-race-dispatch']);
+    [$managerId, $transferId, $branchId, $bananiId] = [$manager->id, $transfer->id, $branch->id, $banani->id];
+
+    [$results, $blocked] = stockRaceTwoWriters($transferId,
+        function () use ($managerId, $transferId) {
+            app(StockActions::class)->receiveStockTransfer(
+                TenantMembership::query()->findOrFail($managerId),
+                StockTransfer::withoutTenantScope()->findOrFail($transferId),
+                ['idempotency_key' => 'transfer-rc-race-receive'],
+            );
+        },
+        function () use ($managerId, $transferId) {
+            app(StockActions::class)->cancelStockTransfer(
+                TenantMembership::query()->findOrFail($managerId),
+                StockTransfer::withoutTenantScope()->findOrFail($transferId),
+                ['idempotency_key' => 'transfer-rc-race-cancel', 'reason' => 'truck broke down'],
+            );
+        },
+        'stock_transfers',
+    );
+
+    // Exactly one terminal outcome, and the stock sits at
+    // exactly one branch: received at Banani xor restored at
+    // Main — never both, never neither, one transfer_in total.
+    $status = DB::table('stock_transfers')->where('id', $transferId)->value('status');
+    expect($blocked)->toBe([true, true])
+        ->and(collect($results)->filter(fn ($r) => $r === 'done')->count())->toBe(1)
+        ->and(DB::table('stock_movements')->where('type', 'transfer_in')->count())->toBe(1);
+    if ($status === 'received') {
+        expect($results[0])->toBe('done')
+            ->and(DB::table('stock_batches')->where('branch_id', $bananiId)->count())->toBe(1)
+            ->and((int) DB::table('stock_batches')->where('id', $batch->id)->value('remaining_milli'))->toBe(0)
+            ->and((int) DB::table('stock_movements')->where('type', 'transfer_in')->value('branch_id'))->toBe($bananiId);
+    } else {
+        expect($status)->toBe('cancelled')
+            ->and($results[1])->toBe('done')
+            ->and(DB::table('stock_batches')->where('branch_id', $bananiId)->count())->toBe(0)
+            ->and((int) DB::table('stock_batches')->where('id', $batch->id)->value('remaining_milli'))->toBe(600_000)
+            ->and((int) DB::table('stock_movements')->where('type', 'transfer_in')->value('branch_id'))->toBe($branchId);
+    }
+});
+
+test('expiry at the destination during a transfer receipt is not masked by the arriving stock', function () {
+    [$tenant, $branch, , $manager, $rice] = stockRaceWorld();
+    $banani = $tenant->branches()->create(['name' => 'Banani', 'slug' => 'banani', 'is_active' => true]);
+    $actions = app(StockActions::class);
+    // Two source batches: receipt creates two destination
+    // batches, so the paired excluding evaluation must exclude
+    // both — excluding one would leave 300k above the 200k
+    // point and mask the crossing.
+    foreach (['a', 'b'] as $suffix) {
+        $actions->receiveBatch($manager, $branch, $rice, [
+            'quantity_milli' => 300_000, 'batch_value_paisa' => 3_000,
+            'source_type' => 'opening', 'idempotency_key' => 'transfer-expiry-receive-source-'.$suffix,
+        ]);
+    }
+    $expiry = now()->addSeconds(6);
+    $actions->receiveBatch($manager, $banani, $rice, [
+        'quantity_milli' => 600_000, 'batch_value_paisa' => 6_000,
+        'source_type' => 'opening', 'idempotency_key' => 'transfer-expiry-receive-old',
+        'expires_at' => $expiry->toIso8601String(),
+    ]);
+    $actions->setReorderPoint($manager, $banani, $rice, 200_000);
+    $transfer = $actions->requestStockTransfer($manager, $branch, $banani, [$rice->id => 600_000], [
+        'idempotency_key' => 'transfer-expiry-receive-request',
+    ]);
+    $actions->approveStockTransfer($manager, $transfer, ['idempotency_key' => 'transfer-expiry-receive-approve']);
+    $actions->dispatchStockTransfer($manager, $transfer, ['idempotency_key' => 'transfer-expiry-receive-dispatch']);
+    [$managerId, $transferId, $riceId, $bananiId] = [$manager->id, $transfer->id, $rice->id, $banani->id];
+
+    // The destination batch is still available at the receipt's
+    // pre-evaluation and expires only while the receipt stalls
+    // after it: a holder's FOR UPDATE on the ingredient row
+    // blocks the destination batch insert's FK key-share,
+    // proven with pg_blocking_pids. The crossing (600k -> 0,
+    // below the 200k point) must open its alert on the paired
+    // excluding evaluation before the including evaluation
+    // (600k arrived) closes it — never masked.
+    DB::commit();
+    DB::disconnect();
+    $dir = sys_get_temp_dir().'/dinevara-transfer-expiry-receive-'.getmypid().'-'.uniqid();
+    mkdir($dir, 0777, true);
+    $holder = stockRaceChild($dir, 'holder', function () use ($dir, $riceId) {
+        DB::beginTransaction();
+        DB::table('ingredients')->where('id', $riceId)->lockForUpdate()->first();
+        file_put_contents("{$dir}/locked", '1');
+        stockRaceWaitFile("{$dir}/release");
+        DB::commit();
+    });
+    $receive = stockRaceChild($dir, 'receive', function () use ($managerId, $transferId) {
+        app(StockActions::class)->receiveStockTransfer(
+            TenantMembership::withoutTenantScope()->findOrFail($managerId),
+            StockTransfer::withoutTenantScope()->findOrFail($transferId),
+            ['idempotency_key' => 'transfer-expiry-receive-receive'],
+        );
+    });
+    DB::reconnect();
+    touch("{$dir}/holder.go");
+    stockRaceWaitFile("{$dir}/locked");
+    touch("{$dir}/receive.go");
+    $blocked = stockRaceWaitBlocked($dir, 'receive');
+    $wait = $expiry->timestamp - time() + 1;
+    if ($wait > 0) {
+        sleep($wait);
+    }
+    touch("{$dir}/release");
+    pcntl_waitpid($holder, $status);
+    pcntl_waitpid($receive, $status);
+    $result = (string) @file_get_contents("{$dir}/receive.txt");
+    DB::beginTransaction();
+
+    $alert = DB::table('stock_alerts')->where('branch_id', $bananiId)->sole();
+    expect($blocked)->toBeTrue()
+        ->and($result)->toBe('done')
+        ->and(DB::table('stock_transfers')->where('id', $transferId)->value('status'))->toBe('received')
+        ->and($alert->status)->toBe('closed')
+        ->and((int) $alert->opened_available_milli)->toBe(0)
+        ->and((int) $alert->closed_available_milli)->toBe(600_000);
+
+    // Exactly on the point: arriving stock restores
+    // availability to the point itself, so the alert the
+    // excluding evaluation opens stays open.
+    $manager = TenantMembership::withoutTenantScope()->findOrFail($managerId);
+    $branch = Branch::withoutTenantScope()->findOrFail($branch->id);
+    $banani = Branch::withoutTenantScope()->findOrFail($bananiId);
+    $egg = app(RecipeActions::class)->createIngredient($manager, ['name_en' => 'Egg', 'canonical_unit' => 'pcs']);
+    $actions->receiveBatch($manager, $branch, $egg, [
+        'quantity_milli' => 500_000, 'batch_value_paisa' => 5_000,
+        'source_type' => 'opening', 'idempotency_key' => 'transfer-expiry-receive-egg-source',
+    ]);
+    $eggExpiry = now()->addSeconds(6);
+    $actions->receiveBatch($manager, $banani, $egg, [
+        'quantity_milli' => 600_000, 'batch_value_paisa' => 6_000,
+        'source_type' => 'opening', 'idempotency_key' => 'transfer-expiry-receive-egg-old',
+        'expires_at' => $eggExpiry->toIso8601String(),
+    ]);
+    $actions->setReorderPoint($manager, $banani, $egg, 500_000);
+    $eggTransfer = $actions->requestStockTransfer($manager, $branch, $banani, [$egg->id => 500_000], [
+        'idempotency_key' => 'transfer-expiry-receive-egg-request',
+    ]);
+    $actions->approveStockTransfer($manager, $eggTransfer, ['idempotency_key' => 'transfer-expiry-receive-egg-approve']);
+    $actions->dispatchStockTransfer($manager, $eggTransfer, ['idempotency_key' => 'transfer-expiry-receive-egg-dispatch']);
+    [$eggId, $eggTransferId] = [$egg->id, $eggTransfer->id];
+
+    DB::commit();
+    DB::disconnect();
+    $dir = sys_get_temp_dir().'/dinevara-transfer-expiry-receive-egg-'.getmypid().'-'.uniqid();
+    mkdir($dir, 0777, true);
+    $holder = stockRaceChild($dir, 'holder', function () use ($dir, $eggId) {
+        DB::beginTransaction();
+        DB::table('ingredients')->where('id', $eggId)->lockForUpdate()->first();
+        file_put_contents("{$dir}/locked", '1');
+        stockRaceWaitFile("{$dir}/release");
+        DB::commit();
+    });
+    $receive = stockRaceChild($dir, 'receive', function () use ($managerId, $eggTransferId) {
+        app(StockActions::class)->receiveStockTransfer(
+            TenantMembership::withoutTenantScope()->findOrFail($managerId),
+            StockTransfer::withoutTenantScope()->findOrFail($eggTransferId),
+            ['idempotency_key' => 'transfer-expiry-receive-egg-receive'],
+        );
+    });
+    DB::reconnect();
+    touch("{$dir}/holder.go");
+    stockRaceWaitFile("{$dir}/locked");
+    touch("{$dir}/receive.go");
+    $blocked = stockRaceWaitBlocked($dir, 'receive');
+    $wait = $eggExpiry->timestamp - time() + 1;
+    if ($wait > 0) {
+        sleep($wait);
+    }
+    touch("{$dir}/release");
+    pcntl_waitpid($holder, $status);
+    pcntl_waitpid($receive, $status);
+    $result = (string) @file_get_contents("{$dir}/receive.txt");
+    DB::beginTransaction();
+
+    $eggAlert = DB::table('stock_alerts')->where('branch_id', $bananiId)->where('ingredient_id', $eggId)->sole();
+    expect($blocked)->toBeTrue()
+        ->and($result)->toBe('done')
+        ->and($eggAlert->status)->toBe('open')
+        ->and((int) $eggAlert->opened_available_milli)->toBe(0);
+});
+
+test('expiry at the source during a transfer cancel is not masked by the restored stock', function () {
+    [$tenant, $branch, , $manager, $rice] = stockRaceWorld();
+    $banani = $tenant->branches()->create(['name' => 'Banani', 'slug' => 'banani', 'is_active' => true]);
+    $actions = app(StockActions::class);
+    $actions->receiveBatch($manager, $branch, $rice, [
+        'quantity_milli' => 600_000, 'batch_value_paisa' => 6_000,
+        'source_type' => 'opening', 'idempotency_key' => 'transfer-expiry-cancel-source',
+    ]);
+    $transfer = $actions->requestStockTransfer($manager, $branch, $banani, [$rice->id => 600_000], [
+        'idempotency_key' => 'transfer-expiry-cancel-request',
+    ]);
+    $actions->approveStockTransfer($manager, $transfer, ['idempotency_key' => 'transfer-expiry-cancel-approve']);
+    $actions->dispatchStockTransfer($manager, $transfer, ['idempotency_key' => 'transfer-expiry-cancel-dispatch']);
+    // A later batch keeps the source above its point until it
+    // expires during the cancel.
+    $expiry = now()->addSeconds(6);
+    $actions->receiveBatch($manager, $branch, $rice, [
+        'quantity_milli' => 600_000, 'batch_value_paisa' => 6_000,
+        'source_type' => 'opening', 'idempotency_key' => 'transfer-expiry-cancel-later',
+        'expires_at' => $expiry->toIso8601String(),
+    ]);
+    $actions->setReorderPoint($manager, $branch, $rice, 500_000);
+    [$managerId, $transferId, $riceId, $branchId] = [$manager->id, $transfer->id, $rice->id, $branch->id];
+
+    // Still available at the cancel's pre-evaluation; expires
+    // while the cancel stalls after it on the ingredient row
+    // lock (movement insert FK key-share), proven with
+    // pg_blocking_pids. The crossing (600k -> 0 below the 500k
+    // point) must open on the paired excluding-restored
+    // evaluation before the including evaluation (600k
+    // restored) closes it.
+    DB::commit();
+    DB::disconnect();
+    $dir = sys_get_temp_dir().'/dinevara-transfer-expiry-cancel-'.getmypid().'-'.uniqid();
+    mkdir($dir, 0777, true);
+    $holder = stockRaceChild($dir, 'holder', function () use ($dir, $riceId) {
+        DB::beginTransaction();
+        DB::table('ingredients')->where('id', $riceId)->lockForUpdate()->first();
+        file_put_contents("{$dir}/locked", '1');
+        stockRaceWaitFile("{$dir}/release");
+        DB::commit();
+    });
+    $cancel = stockRaceChild($dir, 'cancel', function () use ($managerId, $transferId) {
+        app(StockActions::class)->cancelStockTransfer(
+            TenantMembership::withoutTenantScope()->findOrFail($managerId),
+            StockTransfer::withoutTenantScope()->findOrFail($transferId),
+            ['idempotency_key' => 'transfer-expiry-cancel-cancel', 'reason' => 'truck broke down'],
+        );
+    });
+    DB::reconnect();
+    touch("{$dir}/holder.go");
+    stockRaceWaitFile("{$dir}/locked");
+    touch("{$dir}/cancel.go");
+    $blocked = stockRaceWaitBlocked($dir, 'cancel');
+    $wait = $expiry->timestamp - time() + 1;
+    if ($wait > 0) {
+        sleep($wait);
+    }
+    touch("{$dir}/release");
+    pcntl_waitpid($holder, $status);
+    pcntl_waitpid($cancel, $status);
+    $result = (string) @file_get_contents("{$dir}/cancel.txt");
+    DB::beginTransaction();
+
+    $alert = DB::table('stock_alerts')->where('branch_id', $branchId)->sole();
+    expect($blocked)->toBeTrue()
+        ->and($result)->toBe('done')
+        ->and(DB::table('stock_transfers')->where('id', $transferId)->value('status'))->toBe('cancelled')
+        ->and($alert->status)->toBe('closed')
+        ->and((int) $alert->opened_available_milli)->toBe(0)
+        ->and((int) $alert->closed_available_milli)->toBe(600_000);
+
+    // Exactly on the point: restored stock lands availability
+    // on the point itself, so the opened alert stays open.
+    $manager = TenantMembership::withoutTenantScope()->findOrFail($managerId);
+    $branch = Branch::withoutTenantScope()->findOrFail($branchId);
+    $banani = Branch::withoutTenantScope()->findOrFail($banani->id);
+    $egg = app(RecipeActions::class)->createIngredient($manager, ['name_en' => 'Egg', 'canonical_unit' => 'pcs']);
+    $actions->receiveBatch($manager, $branch, $egg, [
+        'quantity_milli' => 500_000, 'batch_value_paisa' => 5_000,
+        'source_type' => 'opening', 'idempotency_key' => 'transfer-expiry-cancel-egg-source',
+    ]);
+    $eggTransfer = $actions->requestStockTransfer($manager, $branch, $banani, [$egg->id => 500_000], [
+        'idempotency_key' => 'transfer-expiry-cancel-egg-request',
+    ]);
+    $actions->approveStockTransfer($manager, $eggTransfer, ['idempotency_key' => 'transfer-expiry-cancel-egg-approve']);
+    $actions->dispatchStockTransfer($manager, $eggTransfer, ['idempotency_key' => 'transfer-expiry-cancel-egg-dispatch']);
+    $eggExpiry = now()->addSeconds(6);
+    $actions->receiveBatch($manager, $branch, $egg, [
+        'quantity_milli' => 600_000, 'batch_value_paisa' => 6_000,
+        'source_type' => 'opening', 'idempotency_key' => 'transfer-expiry-cancel-egg-later',
+        'expires_at' => $eggExpiry->toIso8601String(),
+    ]);
+    $actions->setReorderPoint($manager, $branch, $egg, 500_000);
+    [$eggId, $eggTransferId] = [$egg->id, $eggTransfer->id];
+
+    DB::commit();
+    DB::disconnect();
+    $dir = sys_get_temp_dir().'/dinevara-transfer-expiry-cancel-egg-'.getmypid().'-'.uniqid();
+    mkdir($dir, 0777, true);
+    $holder = stockRaceChild($dir, 'holder', function () use ($dir, $eggId) {
+        DB::beginTransaction();
+        DB::table('ingredients')->where('id', $eggId)->lockForUpdate()->first();
+        file_put_contents("{$dir}/locked", '1');
+        stockRaceWaitFile("{$dir}/release");
+        DB::commit();
+    });
+    $cancel = stockRaceChild($dir, 'cancel', function () use ($managerId, $eggTransferId) {
+        app(StockActions::class)->cancelStockTransfer(
+            TenantMembership::withoutTenantScope()->findOrFail($managerId),
+            StockTransfer::withoutTenantScope()->findOrFail($eggTransferId),
+            ['idempotency_key' => 'transfer-expiry-cancel-egg-cancel', 'reason' => 'truck broke down'],
+        );
+    });
+    DB::reconnect();
+    touch("{$dir}/holder.go");
+    stockRaceWaitFile("{$dir}/locked");
+    touch("{$dir}/cancel.go");
+    $blocked = stockRaceWaitBlocked($dir, 'cancel');
+    $wait = $eggExpiry->timestamp - time() + 1;
+    if ($wait > 0) {
+        sleep($wait);
+    }
+    touch("{$dir}/release");
+    pcntl_waitpid($holder, $status);
+    pcntl_waitpid($cancel, $status);
+    $result = (string) @file_get_contents("{$dir}/cancel.txt");
+    DB::beginTransaction();
+
+    $eggAlert = DB::table('stock_alerts')->where('branch_id', $branchId)->where('ingredient_id', $eggId)->sole();
+    expect($blocked)->toBeTrue()
+        ->and($result)->toBe('done')
+        ->and($eggAlert->status)->toBe('open')
+        ->and((int) $eggAlert->opened_available_milli)->toBe(0);
+});
