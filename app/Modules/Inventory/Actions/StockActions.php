@@ -987,7 +987,12 @@ class StockActions
      * the exact pinned snapshot hash
      * (rereview_snapshot_hash): a retry of the returned attempt
      * — same key, or a concurrent approver who never saw the
-     * figures — is returned again, never approved.
+     * figures — is returned again, never approved. A
+     * separation denial likewise persists its outcome on the
+     * claim: a same-key retry replays the denial even after
+     * later movements drop the trigger (or a fresh attempt has
+     * since approved); only a fresh attempt can approve the
+     * smaller figures.
      *
      * @param  array{idempotency_key: string, reason?: string, rereview_snapshot_hash?: string}  $attrs
      */
@@ -1010,17 +1015,19 @@ class StockActions
             $this->lockIngredientGates($branch->tenant_id, $branch->id, $ingredientIds);
 
             $locked = StockCount::withoutTenantScope()->whereKey($count->id)->lockForUpdate()->firstOrFail();
-            if ($priorOutcome === 'rereview') {
+            if ($priorOutcome === 'rereview' || $priorOutcome === 'denied') {
                 // Persisted outcome of this exact attempt: replay
                 // it even if later movements dropped the trigger
                 // (or a fresh attempt has since approved). The
                 // retry must not become an approval the approver
-                // never re-made on the pinned figures.
+                // never re-made on the pinned figures — nor, for
+                // a separation denial, one the counter was barred
+                // from making when they attempted it.
                 foreach ($ingredientIds as $ingredientId) {
                     $this->evaluateLowStockAlert($branch, (int) $ingredientId);
                 }
 
-                return 'rereview';
+                return $priorOutcome;
             }
             if ($locked->status === 'approved') {
                 if ($locked->approve_idempotency_key === $attrs['idempotency_key']
@@ -1122,9 +1129,15 @@ class StockActions
                 || bccomp($totalAbsValue, (string) self::COUNT_REVIEW_THRESHOLD_PAISA) > 0
                 || bccomp(bcmul($totalAbsValue, '50'), $totalCountedValue) > 0;
             if ($trigger && $locked->submitted_by_membership_id === $actor->id) {
-                // Return (committing the expiry-crossing
+                // Persist the denied outcome on the claim, then
+                // return (committing the expiry-crossing
                 // evaluation above) and throw outside, so a
                 // denied approval does not roll the alert back.
+                // A same-key retry replays this denial even if
+                // the trigger later drops; only a fresh attempt
+                // can approve the smaller figures.
+                $this->persistIdempotencyOutcome($branch->tenant_id, $attrs['idempotency_key'], 'denied');
+
                 return 'denied';
             }
 
@@ -1175,10 +1188,7 @@ class StockActions
                         ])->save();
                     }
 
-                    StockIdempotencyKey::withoutTenantScope()
-                        ->where('tenant_id', $branch->tenant_id)
-                        ->where('idempotency_key', $attrs['idempotency_key'])
-                        ->update(['outcome' => 'rereview', 'updated_at' => now()]);
+                    $this->persistIdempotencyOutcome($branch->tenant_id, $attrs['idempotency_key'], 'rereview');
 
                     return 'rereview';
                 }
@@ -1696,6 +1706,22 @@ class StockActions
             ->where('tenant_id', $tenantId)
             ->where('idempotency_key', $key)
             ->value('outcome');
+    }
+
+    /**
+     * Persist a committed non-success outcome (re-review return,
+     * separation denial) on its claim so a same-key retry
+     * replays that outcome instead of re-deciding on changed
+     * figures. Other failures throw inside their transaction,
+     * rolling the claim back with everything else, so their
+     * keys stay reusable — nothing committed, no outcome.
+     */
+    private function persistIdempotencyOutcome(int $tenantId, string $key, string $outcome): void
+    {
+        StockIdempotencyKey::withoutTenantScope()
+            ->where('tenant_id', $tenantId)
+            ->where('idempotency_key', $key)
+            ->update(['outcome' => $outcome, 'updated_at' => now()]);
     }
 
     private function assertIdempotencyKeyMatches(int $tenantId, string $key, string $action, string $payloadHash): void
