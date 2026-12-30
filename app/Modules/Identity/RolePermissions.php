@@ -47,6 +47,10 @@ class RolePermissions
         // are absent here; inventory.movements.record (waste) must
         // never mint valued stock.
         'purchasing.receipts.record' => ['owner', 'manager'],
+        // Plan 10.4: purchasing orders/suppliers owner/manager;
+        // accountant read-only purchasing visibility.
+        'purchasing.view' => ['owner', 'manager', 'accountant'],
+        'purchasing.orders.manage' => ['owner', 'manager'],
         // Plan 10.4: waste/spoilage recording within the BDT 500
         // operational threshold; above it inventory.writeoff
         // (manager to the BDT 5,000 ceiling, owner above).
