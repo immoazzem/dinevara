@@ -518,3 +518,36 @@ test('unknown-cost stock stays unknown through serve, waste, expiry write-off an
         ->and($deduction->total_cost_paisa)->toBeNull()
         ->and($deduction->status)->toBe('posted');
 });
+
+test('separation-denied outcome persists for its key even after the trigger drops', function () {
+    [, $branch, , $manager] = stockWorld();
+    $rice = countIngredient($manager);
+    stockReceive($manager, $branch, $rice, 10_000_000, 6_000_000, ['expiry_date' => Carbon::now('Asia/Dhaka')->addMonth()->toDateString()]);
+    stockReceive($manager, $branch, $rice, 100_000, 200_000, ['expiry_date' => Carbon::now('Asia/Dhaka')->addDay()->toDateString()]);
+    // The manager counts and submits, so separation denies
+    // their own approval while the variance crosses the trigger.
+    $count = countOpen($manager, $branch, [$rice->id]);
+    countSubmit($manager, $count, [$rice->id => 10_000_000]);
+    expect(fn () => countApprove($manager, $count, ['idempotency_key' => 'denied-drop-1']))
+        ->toThrow(AuthorizationException::class);
+
+    // Waste most of the expensive batch: the recomputed
+    // adjustment value falls below the trigger.
+    app(StockActions::class)->recordMovement($manager, $branch, $rice, [
+        'type' => 'waste', 'quantity_milli' => 90_000, 'reason' => 'dropped',
+        'idempotency_key' => 'denied-drop-waste',
+    ]);
+
+    // Same-key retry replays the persisted denied outcome; it
+    // must not turn into an approval just because the trigger
+    // dropped. A fresh attempt may approve, and even then the
+    // denied key still replays its own outcome.
+    expect(fn () => countApprove($manager, $count, ['idempotency_key' => 'denied-drop-1']))
+        ->toThrow(AuthorizationException::class);
+    expect($count->fresh()->status)->toBe('submitted')
+        ->and(StockMovement::query()->where('type', 'count_variance')->count())->toBe(0);
+    countApprove($manager, $count, ['idempotency_key' => 'denied-drop-2']);
+    expect($count->fresh()->status)->toBe('approved');
+    expect(fn () => countApprove($manager, $count, ['idempotency_key' => 'denied-drop-1']))
+        ->toThrow(AuthorizationException::class);
+});

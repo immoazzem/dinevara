@@ -15,6 +15,7 @@ use App\Modules\Menu\Models\Product;
 use App\Modules\Ordering\Actions\PlaceOrder;
 use App\Modules\Platform\Models\Tenant;
 use App\Modules\Tenancy\TenantContext;
+use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
@@ -1238,6 +1239,58 @@ test('concurrent same-key re-review retries replay the outcome after the trigger
         TenantMembership::query()->findOrFail($managerId),
         StockCount::withoutTenantScope()->findOrFail($countId),
         ['idempotency_key' => 'rereview-drop-race-fresh'],
+    );
+    expect(DB::table('stock_counts')->where('id', $countId)->value('status'))->toBe('approved');
+});
+
+test('concurrent same-key separation-denied retries replay the outcome after the trigger drops', function () {
+    [, $branch, , $manager, $rice] = stockRaceWorld();
+    $actions = app(StockActions::class);
+    $actions->receiveBatch($manager, $branch, $rice, [
+        'quantity_milli' => 10_000_000, 'batch_value_paisa' => 6_000_000,
+        'source_type' => 'opening', 'idempotency_key' => 'denied-drop-race-cheap',
+        'expiry_date' => now('Asia/Dhaka')->addMonth()->toDateString(),
+    ]);
+    $actions->receiveBatch($manager, $branch, $rice, [
+        'quantity_milli' => 100_000, 'batch_value_paisa' => 200_000,
+        'source_type' => 'opening', 'idempotency_key' => 'denied-drop-race-expensive',
+        'expiry_date' => now('Asia/Dhaka')->addDay()->toDateString(),
+    ]);
+    // Manager counts and submits: separation denies approval.
+    $count = $actions->openStockCount($manager, $branch, [$rice->id], ['idempotency_key' => 'denied-drop-race-open']);
+    $actions->submitStockCount($manager, $count, [$rice->id => 10_000_000], ['idempotency_key' => 'denied-drop-race-submit']);
+    try {
+        $actions->approveStockCount($manager, $count, ['idempotency_key' => 'denied-drop-race-approve']);
+        $this->fail('first approval should be separation-denied');
+    } catch (AuthorizationException) {
+    }
+    // Trigger drops: waste most of the expensive batch.
+    $actions->recordMovement($manager, $branch, $rice, [
+        'type' => 'waste', 'quantity_milli' => 90_000, 'reason' => 'dropped',
+        'idempotency_key' => 'denied-drop-race-waste',
+    ]);
+    [$managerId, $countId] = [$manager->id, $count->id];
+    $retry = fn () => function () use ($managerId, $countId) {
+        app(StockActions::class)->approveStockCount(
+            TenantMembership::query()->findOrFail($managerId),
+            StockCount::withoutTenantScope()->findOrFail($countId),
+            ['idempotency_key' => 'denied-drop-race-approve'],
+        );
+    };
+    [$results, $blocked] = stockRaceTwoWriters($countId, $retry(), $retry(), 'stock_counts');
+
+    expect($blocked)->toBe([true, true])
+        ->and($results[0])->toContain('counter cannot approve')
+        ->and($results[1])->toContain('counter cannot approve')
+        ->and(DB::table('stock_counts')->where('id', $countId)->value('status'))->toBe('submitted')
+        ->and(DB::table('stock_movements')->where('type', 'count_variance')->count())->toBe(0)
+        ->and(DB::table('stock_idempotency_keys')->where('idempotency_key', 'denied-drop-race-approve')->value('outcome'))->toBe('denied');
+
+    // A fresh attempt approves on the now-small figures.
+    app(StockActions::class)->approveStockCount(
+        TenantMembership::query()->findOrFail($managerId),
+        StockCount::withoutTenantScope()->findOrFail($countId),
+        ['idempotency_key' => 'denied-drop-race-fresh'],
     );
     expect(DB::table('stock_counts')->where('id', $countId)->value('status'))->toBe('approved');
 });
