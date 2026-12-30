@@ -1,5 +1,26 @@
 # Current State
 
+Updated: 2026-12-30 (PR #48 corrective, no merge: re-review
+cannot be bypassed by retry — approval after a return for
+re-review requires acknowledging the exact pinned
+rereview_snapshot_hash, so a same-key retry or a concurrent
+approver who never saw the recomputed figures is returned
+again (genuine PG race, pg_blocking_pids); positive variance
+with no cost basis keeps unknown-cost provenance
+(source_type count_variance_unknown_cost, null movement/line
+values, excluded from weighted-average basis so it never
+becomes known zero or dilutes known cost; consuming it is
+unknown-valued too); clock-only expiry crossings during a
+count are evaluated at open/submit/approve/reject and paired
+excluding/including the created batch at approval, so a
+positive variance cannot mask the crossing, and a separation
+denial commits the alert; FEFO orders by effective expiry
+instant (earlier of expires_at and end of expiry_date,
+expired first for physical count variance) instead of
+expiry_date alone, so an expired batch sharing a date with
+a fresh one is consumed first. Parent uploads PR #48 +
+Nila re-review; MH merge approval still required)
+
 Updated: 2026-12-30 (P3-02d stock counts, plan 4.4, after
 P3-02c merged dbb5a38: migration 000032 adds stock_counts +
 stock_count_lines. Opening snapshots physical expected

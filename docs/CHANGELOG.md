@@ -1,5 +1,27 @@
 # Changelog
 
+## 2026-12-30 — PR #48 corrective (stock counts review)
+
+- Re-review acknowledgement: after approval returns a count
+  for re-review with pinned figures, approval only proceeds
+  with the exact `rereview_snapshot_hash` acknowledged;
+  same-key retries and concurrent approvers who never saw
+  the figures are returned again instead of approving.
+- Unknown-cost provenance: positive variance with no cost
+  basis creates a `count_variance_unknown_cost` batch with
+  null movement/line values, excluded from the
+  weighted-average basis (never known zero, never diluting
+  known cost); consuming unknown-cost stock is
+  unknown-valued and triggers separation.
+- Count expiry crossings: low-stock evaluation runs at
+  count open/submit/approve/reject, paired
+  excluding/including the created batch at approval, so a
+  clock-only expiry crossing during a count is recorded
+  rather than masked by positive variance.
+- FEFO by effective expiry instant (earlier of `expires_at`
+  and end of `expiry_date`; expired first for physical
+  count variance), fixing same-date expired/fresh ordering.
+
 ## 2026-12-30 — P3-02d stock counts (plan 4.4)
 
 - Count sessions per branch + ingredient set
