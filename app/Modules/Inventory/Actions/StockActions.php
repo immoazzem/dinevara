@@ -19,6 +19,9 @@ use App\Modules\Inventory\Models\StockDeduction;
 use App\Modules\Inventory\Models\StockIdempotencyKey;
 use App\Modules\Inventory\Models\StockMovement;
 use App\Modules\Inventory\Models\StockShortage;
+use App\Modules\Inventory\Models\StockTransfer;
+use App\Modules\Inventory\Models\StockTransferAllocation;
+use App\Modules\Inventory\Models\StockTransferLine;
 use App\Modules\Ordering\Models\Order;
 use App\Modules\Ordering\Models\OrderItem;
 use App\Modules\Platform\Models\Tenant;
@@ -43,7 +46,8 @@ use Illuminate\Validation\ValidationException;
  * 4.1-4.3). P3-02c adds stateful low-stock alerts (plan 4.3),
  * evaluated inside every availability-changing transaction
  * and delivered via the outbox. P3-02d adds stock counts
- * (plan 4.4). No UI or transfers yet — later P3-02 slices.
+ * (plan 4.4). P3-02e adds branch transfers (plan 4.5).
+ * No UI yet — later slices.
  *
  * Permission choice for receipt: creating valued stock is a
  * purchasing receipt, so it requires
@@ -422,7 +426,7 @@ class StockActions
                 if (! $this->isExpired($locked, $this->branchTimezone($branch))) {
                     throw ValidationException::withMessages(['batch' => 'This batch has not expired yet.']);
                 }
-                $cost = $locked->source_type === 'count_variance_unknown_cost'
+                $cost = self::isUnknownCost($locked)
                     ? null
                     : self::cumulativeAllocationCost($locked, $locked->remaining_milli);
                 $this->assertWriteoffAuthority($actor, $branch, $cost);
@@ -1379,6 +1383,586 @@ class StockActions
         });
     }
 
+    /**
+     * Request a branch transfer (plan 4.5). No stock moves yet:
+     * approval allocates FEFO and posts transfer_out. Lines are
+     * ingredient_id => quantity_milli, each positive.
+     * Idempotent per tenant key.
+     *
+     * @param  array<int, int>  $linesMilliByIngredient
+     * @param  array{idempotency_key: string}  $attrs
+     */
+    public function requestStockTransfer(TenantMembership $actor, Branch $from, Branch $to, array $linesMilliByIngredient, array $attrs): StockTransfer
+    {
+        $this->assertTransferActor($actor, $from);
+        if ($to->tenant_id !== $from->tenant_id) {
+            throw ValidationException::withMessages(['to_branch' => 'Destination branch belongs to another restaurant.']);
+        }
+        if ((int) $to->id === (int) $from->id) {
+            throw ValidationException::withMessages(['to_branch' => 'Source and destination branches must differ.']);
+        }
+        $lines = $this->normaliseTransferLines($linesMilliByIngredient);
+        $ingredients = Ingredient::withoutTenantScope()
+            ->where('tenant_id', $from->tenant_id)
+            ->whereIn('id', array_keys($lines))
+            ->get();
+        if ($ingredients->count() !== count($lines)) {
+            throw ValidationException::withMessages(['lines' => 'An ingredient belongs to another restaurant.']);
+        }
+        $this->assertExternalIdempotencyKey($attrs['idempotency_key']);
+        $payloadHash = hash('sha256', json_encode([$from->id, $to->id, $lines], JSON_THROW_ON_ERROR));
+        $this->assertIdempotencyKeyMatches($from->tenant_id, $attrs['idempotency_key'], 'transfer_request', $payloadHash);
+
+        try {
+            return DB::transaction(function () use ($actor, $from, $to, $lines, $attrs, $payloadHash) {
+                $this->claimIdempotencyKey($from->tenant_id, $attrs['idempotency_key'], 'transfer_request', $payloadHash);
+                $this->lockTransferGates($from, $to, array_keys($lines));
+
+                $replay = StockTransfer::withoutTenantScope()
+                    ->where('tenant_id', $from->tenant_id)
+                    ->where('request_idempotency_key', $attrs['idempotency_key'])
+                    ->first();
+                if ($replay !== null) {
+                    if (! hash_equals((string) $replay->request_payload_hash, $payloadHash)) {
+                        throw ValidationException::withMessages(['idempotency_key' => 'This key was already used for a different transfer.']);
+                    }
+                    $this->evaluateTransferAlerts($from, $to, array_keys($lines));
+
+                    return $replay->load('lines.allocations');
+                }
+
+                $transfer = StockTransfer::create([
+                    'tenant_id' => $from->tenant_id,
+                    'from_branch_id' => $from->id,
+                    'to_branch_id' => $to->id,
+                    'status' => 'requested',
+                    'requested_by_membership_id' => $actor->id,
+                    'requested_at' => now(),
+                    'request_idempotency_key' => $attrs['idempotency_key'],
+                    'request_payload_hash' => $payloadHash,
+                ]);
+                foreach ($lines as $ingredientId => $quantityMilli) {
+                    StockTransferLine::create([
+                        'tenant_id' => $from->tenant_id,
+                        'stock_transfer_id' => $transfer->id,
+                        'ingredient_id' => $ingredientId,
+                        'quantity_milli' => $quantityMilli,
+                    ]);
+                }
+                $this->evaluateTransferAlerts($from, $to, array_keys($lines));
+
+                return $transfer->load('lines.allocations');
+            });
+        } catch (QueryException $e) {
+            $this->assertIdempotencyKeyMatches($from->tenant_id, $attrs['idempotency_key'], 'transfer_request', $payloadHash);
+            $replay = StockTransfer::withoutTenantScope()
+                ->where('tenant_id', $from->tenant_id)
+                ->where('request_idempotency_key', $attrs['idempotency_key'])
+                ->first();
+            if ($replay !== null && hash_equals((string) $replay->request_payload_hash, $payloadHash)) {
+                return $replay->load('lines.allocations');
+            }
+            throw $e;
+        }
+    }
+
+    /**
+     * Approve a requested transfer (plan 4.5): lock source
+     * batches FEFO per line, write one allocation per source
+     * batch preserving its individual cost/expiry/allocated
+     * paisa value, and post transfer_out movements. From here
+     * the stock is available at neither branch and valued in
+     * transit at source costs until received (or cancelled,
+     * which reverses exactly). Insufficient unexpired source
+     * stock on any line rejects the whole approval unchanged.
+     * Idempotent per tenant key.
+     *
+     * @param  array{idempotency_key: string, reason?: string}  $attrs
+     */
+    public function approveStockTransfer(TenantMembership $actor, StockTransfer $transfer, array $attrs): StockTransfer
+    {
+        [$from, $to] = $this->transferBranches($transfer);
+        $this->assertTransferActor($actor, $from);
+        $reason = trim((string) ($attrs['reason'] ?? '')) ?: 'transfer';
+        $this->assertExternalIdempotencyKey($attrs['idempotency_key']);
+        $payloadHash = hash('sha256', json_encode([$transfer->id, $reason], JSON_THROW_ON_ERROR));
+
+        return DB::transaction(function () use ($actor, $from, $to, $transfer, $reason, $attrs, $payloadHash) {
+            $this->claimIdempotencyKey($from->tenant_id, $attrs['idempotency_key'], 'transfer_approve', $payloadHash);
+            $ingredientIds = $this->transferIngredientIds($transfer);
+            $this->lockTransferGates($from, $to, $ingredientIds);
+
+            $locked = StockTransfer::withoutTenantScope()->whereKey($transfer->id)->lockForUpdate()->firstOrFail();
+            if ($locked->status !== 'requested') {
+                if ($locked->approve_idempotency_key === $attrs['idempotency_key']
+                    && hash_equals((string) $locked->approve_payload_hash, $payloadHash)) {
+                    $this->evaluateTransferAlerts($from, $to, $ingredientIds);
+
+                    return $locked->load('lines.allocations');
+                }
+                throw ValidationException::withMessages(['transfer' => 'This transfer is no longer awaiting approval.']);
+            }
+
+            $lines = StockTransferLine::withoutTenantScope()
+                ->where('stock_transfer_id', $locked->id)
+                ->orderBy('ingredient_id')
+                ->lockForUpdate()
+                ->get();
+
+            // Plan every line before posting any: approval is
+            // all-or-nothing across ingredients.
+            $plans = [];
+            foreach ($lines as $line) {
+                $plan = $this->planConsumption(
+                    $this->lockedCandidates($from, $line->ingredient_id),
+                    $line->quantity_milli,
+                );
+                if ($plan === null) {
+                    throw ValidationException::withMessages([
+                        'quantity_milli' => 'Not enough unexpired stock at the source branch for this transfer.',
+                    ]);
+                }
+                $plans[$line->id] = $plan;
+            }
+
+            foreach ($lines as $line) {
+                foreach ($plans[$line->id]['takes'] as $take) {
+                    $batch = $take['batch'];
+                    StockTransferAllocation::create([
+                        'tenant_id' => $from->tenant_id,
+                        'stock_transfer_line_id' => $line->id,
+                        'source_batch_id' => $batch->id,
+                        'quantity_milli' => $take['quantity_milli'],
+                        'unit_cost_micro' => $take['cost_paisa'] === null ? null : $batch->unit_cost_micro,
+                        'allocated_value_paisa' => $take['cost_paisa'],
+                        'expiry_date' => $batch->expiry_date?->format('Y-m-d'),
+                        'expires_at' => $batch->expires_at,
+                    ]);
+                    StockMovement::create([
+                        'tenant_id' => $from->tenant_id,
+                        'branch_id' => $from->id,
+                        'ingredient_id' => $line->ingredient_id,
+                        'batch_id' => $batch->id,
+                        'type' => 'transfer_out',
+                        'quantity_milli' => -$take['quantity_milli'],
+                        'cost_paisa' => $take['cost_paisa'] === null ? null : -$take['cost_paisa'],
+                        'reference_type' => 'stock_transfer',
+                        'reference_id' => $locked->id,
+                        'actor_membership_id' => $actor->id,
+                        'business_date' => BusinessDate::forBranch($from),
+                        'reason' => $reason,
+                        'created_at' => now(),
+                    ]);
+                    $batch->forceFill([
+                        'remaining_milli' => self::toInt(bcsub((string) $batch->remaining_milli, (string) $take['quantity_milli'])),
+                        'allocated_milli' => self::toInt(bcadd((string) $batch->allocated_milli, (string) $take['quantity_milli'])),
+                        'allocated_value_paisa' => self::toInt(bcadd((string) $batch->allocated_value_paisa, (string) ($take['cost_paisa'] ?? 0))),
+                        'status' => $batch->remaining_milli - $take['quantity_milli'] === 0 ? 'depleted' : 'active',
+                        'version' => $batch->version + 1,
+                    ])->save();
+                }
+            }
+
+            $locked->forceFill([
+                'status' => 'approved',
+                'approved_by_membership_id' => $actor->id,
+                'approved_at' => now(),
+                'approve_idempotency_key' => $attrs['idempotency_key'],
+                'approve_payload_hash' => $payloadHash,
+                'version' => $locked->version + 1,
+            ])->save();
+            $this->evaluateTransferAlerts($from, $to, $ingredientIds);
+
+            return $locked->load('lines.allocations');
+        });
+    }
+
+    /**
+     * Mark an approved transfer dispatched (in transit). No
+     * stock effect: it already left the source at approval.
+     *
+     * @param  array{idempotency_key: string}  $attrs
+     */
+    public function dispatchStockTransfer(TenantMembership $actor, StockTransfer $transfer, array $attrs): StockTransfer
+    {
+        [$from, $to] = $this->transferBranches($transfer);
+        $this->assertTransferActor($actor, $from);
+        $this->assertExternalIdempotencyKey($attrs['idempotency_key']);
+        $payloadHash = hash('sha256', json_encode([$transfer->id], JSON_THROW_ON_ERROR));
+
+        return DB::transaction(function () use ($actor, $from, $to, $transfer, $attrs, $payloadHash) {
+            $this->claimIdempotencyKey($from->tenant_id, $attrs['idempotency_key'], 'transfer_dispatch', $payloadHash);
+            $ingredientIds = $this->transferIngredientIds($transfer);
+            $this->lockTransferGates($from, $to, $ingredientIds);
+
+            $locked = StockTransfer::withoutTenantScope()->whereKey($transfer->id)->lockForUpdate()->firstOrFail();
+            if ($locked->status !== 'approved') {
+                if ($locked->dispatch_idempotency_key === $attrs['idempotency_key']
+                    && hash_equals((string) $locked->dispatch_payload_hash, $payloadHash)) {
+                    $this->evaluateTransferAlerts($from, $to, $ingredientIds);
+
+                    return $locked->load('lines.allocations');
+                }
+                throw ValidationException::withMessages(['transfer' => 'Only an approved transfer can be dispatched.']);
+            }
+            $locked->forceFill([
+                'status' => 'in_transit',
+                'dispatched_by_membership_id' => $actor->id,
+                'dispatched_at' => now(),
+                'dispatch_idempotency_key' => $attrs['idempotency_key'],
+                'dispatch_payload_hash' => $payloadHash,
+                'version' => $locked->version + 1,
+            ])->save();
+            $this->evaluateTransferAlerts($from, $to, $ingredientIds);
+
+            return $locked->load('lines.allocations');
+        });
+    }
+
+    /**
+     * Receive an in-transit transfer at the destination (plan
+     * 4.5): one destination batch per allocation, batch value
+     * equal to the preserved allocated paisa, carrying source
+     * cost/expiry and the source_batch_id identity link, with
+     * transfer_in movements per batch. Stock that expired in
+     * transit is received as expired physical stock (value
+     * preserved, never available). A retried receipt finds the
+     * existing destination batches (unique
+     * transfer_allocation_id) and creates nothing twice.
+     *
+     * @param  array{idempotency_key: string, reason?: string}  $attrs
+     */
+    public function receiveStockTransfer(TenantMembership $actor, StockTransfer $transfer, array $attrs): StockTransfer
+    {
+        [$from, $to] = $this->transferBranches($transfer);
+        $this->assertTransferActor($actor, $to);
+        $reason = trim((string) ($attrs['reason'] ?? '')) ?: 'transfer';
+        $this->assertExternalIdempotencyKey($attrs['idempotency_key']);
+        $payloadHash = hash('sha256', json_encode([$transfer->id, $reason], JSON_THROW_ON_ERROR));
+
+        return DB::transaction(function () use ($actor, $from, $to, $transfer, $reason, $attrs, $payloadHash) {
+            $this->claimIdempotencyKey($from->tenant_id, $attrs['idempotency_key'], 'transfer_receive', $payloadHash);
+            $ingredientIds = $this->transferIngredientIds($transfer);
+            $this->lockTransferGates($from, $to, $ingredientIds);
+
+            $locked = StockTransfer::withoutTenantScope()->whereKey($transfer->id)->lockForUpdate()->firstOrFail();
+            if ($locked->status !== 'in_transit') {
+                if ($locked->receive_idempotency_key === $attrs['idempotency_key']
+                    && hash_equals((string) $locked->receive_payload_hash, $payloadHash)) {
+                    $this->evaluateTransferAlerts($from, $to, $ingredientIds);
+
+                    return $locked->load('lines.allocations');
+                }
+                throw ValidationException::withMessages(['transfer' => 'Only an in-transit transfer can be received.']);
+            }
+
+            // A clock-only expiry crossing at the destination
+            // since the last evaluation opens its alert before
+            // the arriving stock can mask it.
+            foreach ($ingredientIds as $ingredientId) {
+                $this->evaluateLowStockAlert($to, $ingredientId);
+            }
+
+            $lines = StockTransferLine::withoutTenantScope()
+                ->where('stock_transfer_id', $locked->id)
+                ->orderBy('ingredient_id')
+                ->lockForUpdate()
+                ->get();
+            $tz = $this->branchTimezone($to);
+            foreach ($lines as $line) {
+                $allocations = StockTransferAllocation::withoutTenantScope()
+                    ->where('stock_transfer_line_id', $line->id)
+                    ->orderBy('id')
+                    ->lockForUpdate()
+                    ->get();
+                foreach ($allocations as $allocation) {
+                    $existing = StockBatch::withoutTenantScope()
+                        ->where('transfer_allocation_id', $allocation->id)
+                        ->first();
+                    if ($existing !== null) {
+                        if ($allocation->destination_batch_id === null) {
+                            $allocation->forceFill(['destination_batch_id' => $existing->id])->save();
+                        }
+
+                        continue;
+                    }
+                    $unknownCost = $allocation->allocated_value_paisa === null;
+                    $probe = new StockBatch([
+                        'expiry_date' => $allocation->expiry_date?->format('Y-m-d'),
+                        'expires_at' => $allocation->expires_at,
+                        'status' => 'active',
+                    ]);
+                    $batch = StockBatch::create([
+                        'tenant_id' => $from->tenant_id,
+                        'branch_id' => $to->id,
+                        'ingredient_id' => $line->ingredient_id,
+                        'received_at' => CarbonImmutable::now('UTC'),
+                        'expiry_date' => $allocation->expiry_date?->format('Y-m-d'),
+                        'expires_at' => $allocation->expires_at,
+                        'quantity_milli' => $allocation->quantity_milli,
+                        'remaining_milli' => $allocation->quantity_milli,
+                        'allocated_milli' => 0,
+                        'unit_cost_micro' => $allocation->unit_cost_micro ?? 0,
+                        'batch_value_paisa' => $allocation->allocated_value_paisa ?? 0,
+                        'allocated_value_paisa' => 0,
+                        'source_type' => $unknownCost ? 'transfer_unknown_cost' : 'transfer',
+                        'source_id' => $locked->id,
+                        'source_batch_id' => $allocation->source_batch_id,
+                        'transfer_allocation_id' => $allocation->id,
+                        'status' => $this->isExpired($probe, $tz) ? 'expired' : 'active',
+                    ]);
+                    StockMovement::create([
+                        'tenant_id' => $from->tenant_id,
+                        'branch_id' => $to->id,
+                        'ingredient_id' => $line->ingredient_id,
+                        'batch_id' => $batch->id,
+                        'type' => 'transfer_in',
+                        'quantity_milli' => $allocation->quantity_milli,
+                        'cost_paisa' => $allocation->allocated_value_paisa,
+                        'reference_type' => 'stock_transfer',
+                        'reference_id' => $locked->id,
+                        'actor_membership_id' => $actor->id,
+                        'business_date' => BusinessDate::forBranch($to),
+                        'reason' => $reason,
+                        'created_at' => now(),
+                    ]);
+                    $allocation->forceFill(['destination_batch_id' => $batch->id])->save();
+                }
+            }
+
+            $locked->forceFill([
+                'status' => 'received',
+                'received_by_membership_id' => $actor->id,
+                'received_at' => now(),
+                'receive_idempotency_key' => $attrs['idempotency_key'],
+                'receive_payload_hash' => $payloadHash,
+                'version' => $locked->version + 1,
+            ])->save();
+            $this->evaluateTransferAlerts($from, $to, $ingredientIds);
+
+            return $locked->load('lines.allocations');
+        });
+    }
+
+    /**
+     * Cancel a transfer before receipt. Requested: nothing
+     * moved. Approved/in-transit: allocations reverse exactly
+     * back onto their source batches (remaining/allocated
+     * figures restored, transfer_in reversal movements at the
+     * source), so tenant value is preserved. A received
+     * transfer cannot cancel — send a return transfer instead.
+     *
+     * @param  array{idempotency_key: string, reason?: string}  $attrs
+     */
+    public function cancelStockTransfer(TenantMembership $actor, StockTransfer $transfer, array $attrs): StockTransfer
+    {
+        [$from, $to] = $this->transferBranches($transfer);
+        $this->assertTransferActor($actor, $from);
+        $reason = trim((string) ($attrs['reason'] ?? ''));
+        if ($reason === '') {
+            throw ValidationException::withMessages(['reason' => 'A cancellation reason is required.']);
+        }
+        $this->assertExternalIdempotencyKey($attrs['idempotency_key']);
+        $payloadHash = hash('sha256', json_encode([$transfer->id, $reason], JSON_THROW_ON_ERROR));
+
+        return DB::transaction(function () use ($actor, $from, $to, $transfer, $reason, $attrs, $payloadHash) {
+            $this->claimIdempotencyKey($from->tenant_id, $attrs['idempotency_key'], 'transfer_cancel', $payloadHash);
+            $ingredientIds = $this->transferIngredientIds($transfer);
+            $this->lockTransferGates($from, $to, $ingredientIds);
+
+            $locked = StockTransfer::withoutTenantScope()->whereKey($transfer->id)->lockForUpdate()->firstOrFail();
+            if ($locked->status === 'cancelled') {
+                if ($locked->cancel_idempotency_key === $attrs['idempotency_key']
+                    && hash_equals((string) $locked->cancel_payload_hash, $payloadHash)) {
+                    $this->evaluateTransferAlerts($from, $to, $ingredientIds);
+
+                    return $locked->load('lines.allocations');
+                }
+                throw ValidationException::withMessages(['transfer' => 'This transfer is already cancelled.']);
+            }
+            if ($locked->status === 'received') {
+                throw ValidationException::withMessages(['transfer' => 'A received transfer cannot be cancelled; send a return transfer.']);
+            }
+
+            if (in_array($locked->status, ['approved', 'in_transit'], true)) {
+                // Record any clock-only expiry crossing at the
+                // source before the restored stock masks it.
+                foreach ($ingredientIds as $ingredientId) {
+                    $this->evaluateLowStockAlert($from, $ingredientId);
+                }
+                $lines = StockTransferLine::withoutTenantScope()
+                    ->where('stock_transfer_id', $locked->id)
+                    ->orderBy('ingredient_id')
+                    ->lockForUpdate()
+                    ->get();
+                $tz = $this->branchTimezone($from);
+                foreach ($lines as $line) {
+                    $allocations = StockTransferAllocation::withoutTenantScope()
+                        ->where('stock_transfer_line_id', $line->id)
+                        ->orderBy('id')
+                        ->lockForUpdate()
+                        ->get();
+                    foreach ($allocations as $allocation) {
+                        $batch = StockBatch::withoutTenantScope()
+                            ->whereKey($allocation->source_batch_id)
+                            ->lockForUpdate()
+                            ->firstOrFail();
+                        StockMovement::create([
+                            'tenant_id' => $from->tenant_id,
+                            'branch_id' => $from->id,
+                            'ingredient_id' => $line->ingredient_id,
+                            'batch_id' => $batch->id,
+                            'type' => 'transfer_in',
+                            'quantity_milli' => $allocation->quantity_milli,
+                            'cost_paisa' => $allocation->allocated_value_paisa,
+                            'reference_type' => 'stock_transfer',
+                            'reference_id' => $locked->id,
+                            'actor_membership_id' => $actor->id,
+                            'business_date' => BusinessDate::forBranch($from),
+                            'reason' => $reason,
+                            'created_at' => now(),
+                        ]);
+                        $remaining = self::toInt(bcadd((string) $batch->remaining_milli, (string) $allocation->quantity_milli));
+                        $batch->forceFill([
+                            'remaining_milli' => $remaining,
+                            'allocated_milli' => self::toInt(bcsub((string) $batch->allocated_milli, (string) $allocation->quantity_milli)),
+                            'allocated_value_paisa' => self::toInt(bcsub((string) $batch->allocated_value_paisa, (string) ($allocation->allocated_value_paisa ?? 0))),
+                            'status' => $this->isExpired($batch, $tz) ? 'expired' : 'active',
+                            'version' => $batch->version + 1,
+                        ])->save();
+                    }
+                }
+            }
+
+            $locked->forceFill([
+                'status' => 'cancelled',
+                'cancelled_by_membership_id' => $actor->id,
+                'cancelled_at' => now(),
+                'cancel_reason' => $reason,
+                'cancel_idempotency_key' => $attrs['idempotency_key'],
+                'cancel_payload_hash' => $payloadHash,
+                'version' => $locked->version + 1,
+            ])->save();
+            $this->evaluateTransferAlerts($from, $to, $ingredientIds);
+
+            return $locked->load('lines.allocations');
+        });
+    }
+
+    /**
+     * In-transit value of a transfer (plan 4.5): sum of
+     * allocation values at source batch costs while approved/
+     * in_transit, zero otherwise. Null when any allocation
+     * cost is unknown — unknown is never reported as zero.
+     */
+    public function stockTransferInTransitValuePaisa(StockTransfer $transfer): ?int
+    {
+        if (! in_array($transfer->status, ['approved', 'in_transit'], true)) {
+            return 0;
+        }
+        $total = '0';
+        $allocations = StockTransferAllocation::withoutTenantScope()
+            ->whereIn('stock_transfer_line_id', StockTransferLine::withoutTenantScope()
+                ->where('stock_transfer_id', $transfer->id)
+                ->pluck('id'))
+            ->get(['allocated_value_paisa']);
+        foreach ($allocations as $allocation) {
+            if ($allocation->allocated_value_paisa === null) {
+                return null;
+            }
+            $total = bcadd($total, (string) $allocation->allocated_value_paisa);
+        }
+
+        return self::toInt($total);
+    }
+
+    /** @return array{0: Branch, 1: Branch} */
+    private function transferBranches(StockTransfer $transfer): array
+    {
+        return [
+            Branch::withoutTenantScope()->findOrFail($transfer->from_branch_id),
+            Branch::withoutTenantScope()->findOrFail($transfer->to_branch_id),
+        ];
+    }
+
+    /**
+     * Transfer authority: inventory.transfers.manage
+     * (owner/manager), tenant-wide or assigned to the branch
+     * the step acts on (source for request/approve/dispatch/
+     * cancel, destination for receive).
+     */
+    private function assertTransferActor(TenantMembership $actor, Branch $branch): void
+    {
+        if ($actor->tenant_id !== $branch->tenant_id
+            || ($actor->branch_id !== null && (int) $actor->branch_id !== (int) $branch->id)
+            || ! RolePermissions::allows($actor, 'inventory.transfers.manage')) {
+            throw new AuthorizationException('You cannot manage stock transfers for this branch.');
+        }
+    }
+
+    /**
+     * @param  array<int, int>  $linesMilliByIngredient
+     * @return array<int, int>
+     */
+    private function normaliseTransferLines(array $linesMilliByIngredient): array
+    {
+        $lines = [];
+        foreach ($linesMilliByIngredient as $ingredientId => $quantityMilli) {
+            $lines[(int) $ingredientId] = (int) $quantityMilli;
+        }
+        ksort($lines);
+        if ($lines === [] || array_key_exists(0, $lines)
+            || in_array(true, array_map(fn (int $qty) => $qty <= 0, $lines), true)) {
+            throw ValidationException::withMessages([
+                'lines' => 'Choose at least one ingredient with a positive transfer quantity.',
+            ]);
+        }
+
+        return $lines;
+    }
+
+    /** @return list<int> */
+    private function transferIngredientIds(StockTransfer $transfer): array
+    {
+        return StockTransferLine::withoutTenantScope()
+            ->where('stock_transfer_id', $transfer->id)
+            ->pluck('ingredient_id')
+            ->map(fn ($id) => (int) $id)
+            ->all();
+    }
+
+    /**
+     * Canonical gates for both branches, lower branch id first
+     * (ingredient-id order within), so opposite-direction
+     * transfers serialise instead of deadlocking and a transfer
+     * never interleaves a serve/receipt decision at either end.
+     *
+     * @param  list<int>  $ingredientIds
+     */
+    private function lockTransferGates(Branch $from, Branch $to, array $ingredientIds): void
+    {
+        $branches = [$from, $to];
+        usort($branches, fn (Branch $a, Branch $b) => $a->id <=> $b->id);
+        foreach ($branches as $branch) {
+            $this->lockIngredientGates($branch->tenant_id, $branch->id, $ingredientIds);
+        }
+    }
+
+    /** @param  list<int>  $ingredientIds */
+    private function evaluateTransferAlerts(Branch $from, Branch $to, array $ingredientIds): void
+    {
+        foreach ($ingredientIds as $ingredientId) {
+            $this->evaluateLowStockAlert($from, $ingredientId);
+            $this->evaluateLowStockAlert($to, $ingredientId);
+        }
+    }
+
+    /** Unknown-cost provenance (count variance or transfer), never known zero. */
+    private static function isUnknownCost(StockBatch $batch): bool
+    {
+        return in_array($batch->source_type, ['count_variance_unknown_cost', 'transfer_unknown_cost'], true);
+    }
+
     /** Physical remaining across all batches (expired included), bcmath string. */
     private function remainingMilli(Branch $branch, int $ingredientId): string
     {
@@ -1441,7 +2025,7 @@ class StockActions
         $historicalQty = '0';
         $historicalValue = '0';
         foreach ($batches as $batch) {
-            if ($batch->source_type === 'count_variance_unknown_cost') {
+            if (self::isUnknownCost($batch)) {
                 // Unknown-cost provenance: its zero value is
                 // not a cost basis and must not dilute or
                 // become the weighted average.
@@ -1851,7 +2435,7 @@ class StockActions
             $take = min($uncovered, $batch->remaining_milli);
             // Unknown-cost provenance: cost is null, never the
             // zero the batch carries, and the total is unknown.
-            $cost = $batch->source_type === 'count_variance_unknown_cost'
+            $cost = self::isUnknownCost($batch)
                 ? null
                 : self::cumulativeAllocationCost($batch, $take);
             $unknownCost = $unknownCost || $cost === null;
@@ -2141,7 +2725,7 @@ class StockActions
                     break;
                 }
                 $take = min($uncovered, $batch->remaining_milli);
-                $cost = $batch->source_type === 'count_variance_unknown_cost'
+                $cost = self::isUnknownCost($batch)
                     ? null
                     : self::cumulativeAllocationCost($batch, $take);
                 $unknownCost = $unknownCost || $cost === null;
