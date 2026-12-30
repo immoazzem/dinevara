@@ -1,5 +1,55 @@
 # Current State
 
+Updated: 2026-12-30 (PR #47 P2 residuals, no merge: expiry
+during a receipt — after the pre-receipt evaluation, while the
+batch insert waits — no longer masks the low-stock crossing.
+Post-receipt evaluation runs excluding then including the new
+batch at one shared instant, so the crossing opens then closes
+(or stays open exactly on the point); genuine PG race stalls
+the insert on an FK key-share against a locked ingredient row
+(pg_blocking_pids) while the old batch expires. Expiry sweep
+passes are bounded per branch
+(MAX_EXPIRY_SWEEP_PASSES_PER_BRANCH = 10) so continuous
+expiries cannot starve later branches; remainder waits for the
+next hourly sweep, and the sequential-branch / withoutOverlapping
+caveat is documented in code — marking/alerts may delay at very
+large branch counts, allocation/availability stay correct.
+Parent uploads PR #47 + Nila re-review; MH merge approval
+still required)
+
+Updated: 2026-12-30 (PR #47 P2 corrective, no merge: expiry
+crossings by the clock alone are no longer missed — receipt
+evaluates the pre-receipt state under the gate before its
+quantity can mask a crossing (open then close, exactly-on-
+point stays open; replays evaluate too), and the expiry
+sweep repeats gated due-only passes until a snapshot finds
+nothing due, so a batch expiring after the snapshot while
+the sweep waits on locks is marked and evaluated in the
+same call. Alert close records the decision availability
+snapshot instead of recomputing on a later clock (a batch
+expiring while closing blocks on the alert row previously
+recorded closed_available below the point); availableMilli
+and each sweep pass use one instant for cutoff + re-check.
+Parent uploads PR #47 + Nila re-review; MH merge approval
+still required)
+
+Updated: 2026-12-30 (P3-02c low-stock alerts, plan 4.3, after
+P3-02b merged 85c0d3d: migration 000031 adds
+branch_ingredient_reorder_points (unique branch+ingredient)
+and stateful stock_alerts (partial unique index: at most one
+open per branch+ingredient). setReorderPoint is owner/manager
+(new inventory.alerts.manage) and evaluates immediately;
+evaluation runs inside every availability-changing
+transaction — receipt, waste/spoilage, expiry write-off and
+sweep, shortage allocate-resolution, serve deduction — under
+the canonical ingredient gate, so concurrent crossings open
+exactly one alert. Available excludes expired batches; opens
+strictly below the point, closes strictly above it, exactly
+at the point changes nothing; open/close delivered via the
+domain-event outbox in the same transaction. No UI, counts
+or transfers yet — later P3-02 slices. Parent branch/PR/Nila;
+no merge)
+
 Updated: 2026-12-29 (PR #46 residuals, no merge: expiry sweep
 is restricted to gated due-only batches — snapshot and locked
 query both require branch-local expiry already passed, and the

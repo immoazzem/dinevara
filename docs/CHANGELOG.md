@@ -1,5 +1,60 @@
 # Changelog
 
+## 2026-12-30 — PR #47 P2 residuals (Nila review)
+
+- Expiry during a receipt: stock expiring after the
+  pre-receipt evaluation (e.g. while the batch insert waits on
+  an FK key-share) no longer has its low-stock crossing masked
+  by the restoring quantity. Post-receipt evaluation runs
+  excluding then including the new batch at one shared
+  instant — open then close, or stay open exactly on the
+  point. Genuine PostgreSQL race proves it with an ingredient
+  row lock and pg_blocking_pids.
+- Expiry sweep passes bounded per branch
+  (`MAX_EXPIRY_SWEEP_PASSES_PER_BRANCH = 10`): a continuous
+  stream of expiries in one branch cannot starve later
+  branches in the hourly run; the remainder waits for the next
+  sweep. Sequential-branch caveat documented: at very large
+  branch counts a run can exceed the hour and
+  `withoutOverlapping` skips the next run — marking and
+  sweep-opened alerts delay, allocation/availability remain
+  correct because they re-check expiry themselves.
+
+## 2026-12-30 — PR #47 P2 corrective (Nila review)
+
+- Expiry crossing before a receipt is recorded: receipt
+  evaluates pre-receipt availability under the ingredient
+  gate (replays included), so stock expiring below the
+  reorder point opens its alert before the restoring receipt
+  closes it again — or leaves it open when landing exactly
+  on the point.
+- Expiry sweep repeats gated due-only passes until nothing
+  is due, catching batches that expire after the snapshot
+  while the sweep waits on locks, in the same call.
+- Alert close stores the decision availability snapshot;
+  recomputing after blocking on the alert row could record
+  a below-point closed_available for an above-point close.
+  Availability and sweep passes each use one clock instant.
+
+## 2026-12-30 — P3-02c low-stock alerts (plan 4.3)
+
+- Dependency security: openspout 4.33.1 -> 4.33.2 fixes two
+  reader-DoS advisories reported 2026-12-29; audit clean.
+
+- Reorder point per branch+ingredient
+  (`branch_ingredient_reorder_points`, migration 000031),
+  owner/manager via new `inventory.alerts.manage`; setting,
+  raising, lowering or removing evaluates immediately.
+- Stateful `stock_alerts`: one open alert per crossing
+  (partial unique index), opened when available stock
+  (active, unexpired batches) crosses below the point and
+  closed when it rises above it; exactly at the point is no
+  change. Evaluated inside receipt, waste/spoilage, expiry
+  write-off/sweep, shortage-resolution and serve-deduction
+  transactions under the ingredient gate; open/close events
+  (`inventory.low_stock.opened/closed`) go through the
+  outbox in the same transaction.
+
 ## 2026-12-29 — PR #46 residuals (Nila review)
 
 - Expiry sweep restricted to gated due-only batches: the
