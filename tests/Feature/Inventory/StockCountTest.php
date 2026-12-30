@@ -4,9 +4,12 @@ use App\Modules\Identity\Models\TenantMembership;
 use App\Modules\Inventory\Actions\RecipeActions;
 use App\Modules\Inventory\Actions\StockActions;
 use App\Modules\Inventory\Models\StockAlert;
+use App\Modules\Inventory\Models\StockAllocation;
 use App\Modules\Inventory\Models\StockBatch;
 use App\Modules\Inventory\Models\StockCount;
+use App\Modules\Inventory\Models\StockDeduction;
 use App\Modules\Inventory\Models\StockMovement;
+use App\Modules\Inventory\Models\StockShortage;
 use Carbon\Carbon;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Support\Str;
@@ -425,4 +428,93 @@ test('FEFO consumes expired batch first even when expiry dates tie, and earliest
     ]);
     expect($earlierInstant->fresh()->remaining_milli)->toBe(100_000)
         ->and($laterInstant->fresh()->remaining_milli)->toBe(500_000);
+});
+
+test('re-review outcome persists for its key even after the trigger drops', function () {
+    [, $branch, , $manager, $cashier] = stockWorld();
+    $rice = countIngredient($manager);
+    stockReceive($manager, $branch, $rice, 10_000_000, 6_000_000, ['expiry_date' => Carbon::now('Asia/Dhaka')->addMonth()->toDateString()]);
+    stockReceive($manager, $branch, $rice, 100_000, 200_000, ['expiry_date' => Carbon::now('Asia/Dhaka')->addDay()->toDateString()]);
+    $count = countOpen($cashier, $branch, [$rice->id]);
+    countSubmit($cashier, $count, [$rice->id => 10_000_000]);
+    expect(fn () => countApprove($manager, $count, ['idempotency_key' => 'rereview-drop-1']))
+        ->toThrow(ValidationException::class);
+
+    // Waste most of the expensive batch: recomputed adjustment
+    // is now only -10g of it (BDT 200), below the trigger.
+    app(StockActions::class)->recordMovement($manager, $branch, $rice, [
+        'type' => 'waste', 'quantity_milli' => 90_000, 'reason' => 'dropped',
+        'idempotency_key' => 'rereview-drop-waste',
+    ]);
+
+    // Same-key retry replays the persisted re-review outcome;
+    // it must not turn into an approval just because the
+    // trigger dropped. A fresh attempt may approve.
+    expect(fn () => countApprove($manager, $count, ['idempotency_key' => 'rereview-drop-1']))
+        ->toThrow(ValidationException::class);
+    expect($count->fresh()->status)->toBe('submitted')
+        ->and(StockMovement::query()->where('type', 'count_variance')->count())->toBe(0);
+    countApprove($manager, $count, ['idempotency_key' => 'rereview-drop-2']);
+    expect($count->fresh()->status)->toBe('approved');
+});
+
+test('unknown-cost stock stays unknown through serve, waste, expiry write-off and shortage allocation', function () {
+    [$tenant, $branch, $product, $manager, $cashier] = stockWorld();
+    $owner = TenantMembership::factory()->create(['tenant_id' => $tenant->id, 'role' => 'owner']);
+    $unknown = function ($ingredient, int $qty, array $extra = []) use ($manager, $branch) {
+        return StockBatch::create(array_merge([
+            'tenant_id' => $manager->tenant_id, 'branch_id' => $branch->id,
+            'ingredient_id' => $ingredient->id, 'received_at' => now(),
+            'quantity_milli' => $qty, 'remaining_milli' => $qty, 'allocated_milli' => 0,
+            'unit_cost_micro' => 0, 'batch_value_paisa' => 0, 'allocated_value_paisa' => 0,
+            'status' => 'active', 'source_type' => 'count_variance_unknown_cost',
+        ], $extra));
+    };
+
+    // Serve deduction: allocation, movement and total are null.
+    $rice = countIngredient($manager);
+    $unknown($rice, 500_000);
+    stockRecipe($manager, $product, [['ingredient_id' => $rice->id, 'quantity_milli' => 400_000]]);
+    stockServe($branch, $product);
+    expect(StockAllocation::query()->sole()->cost_paisa)->toBeNull()
+        ->and(StockMovement::query()->where('type', 'deduction')->sole()->cost_paisa)->toBeNull()
+        ->and(StockDeduction::query()->sole()->total_cost_paisa)->toBeNull();
+
+    // Waste: unknown value cannot pass a value threshold, so
+    // cashier/manager are denied unchanged; owner may, at null.
+    foreach ([$cashier, $manager] as $actor) {
+        expect(fn () => app(StockActions::class)->recordMovement($actor, $branch, $rice, [
+            'type' => 'waste', 'quantity_milli' => 100_000, 'reason' => 'dropped',
+            'idempotency_key' => 'unknown-waste-'.$actor->id,
+        ]))->toThrow(AuthorizationException::class);
+    }
+    $waste = app(StockActions::class)->recordMovement($owner, $branch, $rice, [
+        'type' => 'waste', 'quantity_milli' => 100_000, 'reason' => 'dropped',
+        'idempotency_key' => 'unknown-waste-owner',
+    ]);
+    expect($waste->sole()->cost_paisa)->toBeNull();
+
+    // Expiry write-off: same authority, null cost.
+    $egg = countIngredient($manager, 'Egg');
+    $expired = $unknown($egg, 100_000, ['expiry_date' => Carbon::now('Asia/Dhaka')->subDay()->toDateString(), 'status' => 'expired']);
+    expect(fn () => app(StockActions::class)->writeOffExpiredBatch($manager, $expired, ['idempotency_key' => 'unknown-exp-1']))
+        ->toThrow(AuthorizationException::class);
+    $writeOff = app(StockActions::class)->writeOffExpiredBatch($owner, $expired, ['idempotency_key' => 'unknown-exp-2']);
+    expect($writeOff->cost_paisa)->toBeNull()
+        ->and($expired->fresh()->remaining_milli)->toBe(0);
+
+    // Shortage allocate-resolution from unknown stock.
+    $flour = countIngredient($manager, 'Flour');
+    stockRecipe($manager, $product, [['ingredient_id' => $flour->id, 'quantity_milli' => 300_000]]);
+    stockServe($branch, $product);
+    $shortage = StockShortage::query()->sole();
+    $unknown($flour, 300_000);
+    app(StockActions::class)->resolveShortage($manager, $shortage, [
+        'mode' => 'allocate', 'reason' => 'found stock', 'idempotency_key' => 'unknown-res-1',
+    ]);
+    $deduction = StockDeduction::query()->where('id', $shortage->deduction_id)->sole();
+    expect(StockAllocation::query()->where('deduction_id', $deduction->id)->sole()->cost_paisa)->toBeNull()
+        ->and(StockMovement::query()->where('type', 'shortage_resolution')->sole()->cost_paisa)->toBeNull()
+        ->and($deduction->total_cost_paisa)->toBeNull()
+        ->and($deduction->status)->toBe('posted');
 });

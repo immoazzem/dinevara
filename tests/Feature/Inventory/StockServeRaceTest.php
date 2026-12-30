@@ -18,6 +18,7 @@ use App\Modules\Tenancy\TenantContext;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
 
 /**
  * Genuine PostgreSQL races (plan 3.4): forked workers serve
@@ -232,11 +233,11 @@ function stockRaceWaitFile(string $path, int $timeoutSeconds = 30): bool
 }
 
 /** Child body: hold a batch row lock until the release file appears. */
-function stockRaceLockHolder(string $dir, int $batchId): callable
+function stockRaceLockHolder(string $dir, int $batchId, string $table = 'stock_batches'): callable
 {
-    return function () use ($dir, $batchId) {
+    return function () use ($dir, $batchId, $table) {
         DB::beginTransaction();
-        DB::table('stock_batches')->where('id', $batchId)->lockForUpdate()->first();
+        DB::table($table)->where('id', $batchId)->lockForUpdate()->first();
         file_put_contents("{$dir}/locked", '1');
         stockRaceWaitFile("{$dir}/release");
         DB::commit();
@@ -392,13 +393,13 @@ test('receipt cannot interleave a multi-ingredient serve decision', function () 
  *
  * @return array{0: list<string>, 1: list<bool>}
  */
-function stockRaceTwoWriters(int $batchId, callable $first, callable $second): array
+function stockRaceTwoWriters(int $batchId, callable $first, callable $second, string $table = 'stock_batches'): array
 {
     DB::commit();
     DB::disconnect();
     $dir = sys_get_temp_dir().'/dinevara-stock-writers-'.getmypid().'-'.uniqid();
     mkdir($dir, 0777, true);
-    $holder = stockRaceChild($dir, 'holder', stockRaceLockHolder($dir, $batchId));
+    $holder = stockRaceChild($dir, 'holder', stockRaceLockHolder($dir, $batchId, $table));
     $a = stockRaceChild($dir, 'a', $first);
     $b = stockRaceChild($dir, 'b', $second);
     DB::reconnect();
@@ -1187,4 +1188,56 @@ test('concurrent approvals cannot bypass re-review; acknowledged approval posts 
     );
     expect(DB::table('stock_counts')->where('id', $countId)->value('status'))->toBe('approved')
         ->and((int) DB::table('stock_movements')->where('type', 'count_variance')->sum('cost_paisa'))->toBe(-200_000);
+});
+
+test('concurrent same-key re-review retries replay the outcome after the trigger drops', function () {
+    [$tenant, $branch, , $manager, $rice] = stockRaceWorld();
+    $cashier = TenantMembership::factory()->create(['tenant_id' => $tenant->id, 'role' => 'cashier']);
+    $actions = app(StockActions::class);
+    $actions->receiveBatch($manager, $branch, $rice, [
+        'quantity_milli' => 10_000_000, 'batch_value_paisa' => 6_000_000,
+        'source_type' => 'opening', 'idempotency_key' => 'rereview-drop-race-cheap',
+        'expiry_date' => now('Asia/Dhaka')->addMonth()->toDateString(),
+    ]);
+    $expensive = $actions->receiveBatch($manager, $branch, $rice, [
+        'quantity_milli' => 100_000, 'batch_value_paisa' => 200_000,
+        'source_type' => 'opening', 'idempotency_key' => 'rereview-drop-race-expensive',
+        'expiry_date' => now('Asia/Dhaka')->addDay()->toDateString(),
+    ]);
+    $count = $actions->openStockCount($cashier, $branch, [$rice->id], ['idempotency_key' => 'rereview-drop-race-open']);
+    $actions->submitStockCount($cashier, $count, [$rice->id => 10_000_000], ['idempotency_key' => 'rereview-drop-race-submit']);
+    try {
+        $actions->approveStockCount($manager, $count, ['idempotency_key' => 'rereview-drop-race-approve']);
+        $this->fail('first approval should return for re-review');
+    } catch (ValidationException) {
+    }
+    // Trigger drops: waste most of the expensive batch.
+    $actions->recordMovement($manager, $branch, $rice, [
+        'type' => 'waste', 'quantity_milli' => 90_000, 'reason' => 'dropped',
+        'idempotency_key' => 'rereview-drop-race-waste',
+    ]);
+    [$managerId, $countId] = [$manager->id, $count->id];
+    $retry = fn () => function () use ($managerId, $countId) {
+        app(StockActions::class)->approveStockCount(
+            TenantMembership::query()->findOrFail($managerId),
+            StockCount::withoutTenantScope()->findOrFail($countId),
+            ['idempotency_key' => 'rereview-drop-race-approve'],
+        );
+    };
+    [$results, $blocked] = stockRaceTwoWriters($countId, $retry(), $retry(), 'stock_counts');
+
+    expect($blocked)->toBe([true, true])
+        ->and($results[0])->toContain('re-review')
+        ->and($results[1])->toContain('re-review')
+        ->and(DB::table('stock_counts')->where('id', $countId)->value('status'))->toBe('submitted')
+        ->and(DB::table('stock_movements')->where('type', 'count_variance')->count())->toBe(0)
+        ->and(DB::table('stock_idempotency_keys')->where('idempotency_key', 'rereview-drop-race-approve')->value('outcome'))->toBe('rereview');
+
+    // A fresh attempt approves on the now-small figures.
+    app(StockActions::class)->approveStockCount(
+        TenantMembership::query()->findOrFail($managerId),
+        StockCount::withoutTenantScope()->findOrFail($countId),
+        ['idempotency_key' => 'rereview-drop-race-fresh'],
+    );
+    expect(DB::table('stock_counts')->where('id', $countId)->value('status'))->toBe('approved');
 });
