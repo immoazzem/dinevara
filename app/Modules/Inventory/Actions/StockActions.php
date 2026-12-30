@@ -422,7 +422,9 @@ class StockActions
                 if (! $this->isExpired($locked, $this->branchTimezone($branch))) {
                     throw ValidationException::withMessages(['batch' => 'This batch has not expired yet.']);
                 }
-                $cost = self::cumulativeAllocationCost($locked, $locked->remaining_milli);
+                $cost = $locked->source_type === 'count_variance_unknown_cost'
+                    ? null
+                    : self::cumulativeAllocationCost($locked, $locked->remaining_milli);
                 $this->assertWriteoffAuthority($actor, $branch, $cost);
 
                 $movement = StockMovement::create([
@@ -432,7 +434,7 @@ class StockActions
                     'batch_id' => $locked->id,
                     'type' => 'spoilage',
                     'quantity_milli' => -$locked->remaining_milli,
-                    'cost_paisa' => -$cost,
+                    'cost_paisa' => $cost === null ? null : -$cost,
                     'reference_type' => 'stock_batch',
                     'reference_id' => $locked->id,
                     'actor_membership_id' => $actor->id,
@@ -445,7 +447,7 @@ class StockActions
                 ]);
                 $locked->forceFill([
                     'allocated_milli' => self::toInt(bcadd((string) $locked->allocated_milli, (string) $locked->remaining_milli)),
-                    'allocated_value_paisa' => self::toInt(bcadd((string) $locked->allocated_value_paisa, (string) $cost)),
+                    'allocated_value_paisa' => self::toInt(bcadd((string) $locked->allocated_value_paisa, (string) ($cost ?? 0))),
                     'remaining_milli' => 0,
                     'status' => 'written_off',
                     'version' => $locked->version + 1,
@@ -686,7 +688,12 @@ class StockActions
                 ->exists();
             $deduction->forceFill([
                 'status' => $stillOpen ? 'shortage' : 'posted',
-                'total_cost_paisa' => self::toInt(bcadd((string) $deduction->total_cost_paisa, (string) $addedCost)),
+                // Unknown stays unknown: allocating unknown-cost
+                // stock (or completing an already unknown total)
+                // never becomes a known figure.
+                'total_cost_paisa' => $addedCost === null || $deduction->total_cost_paisa === null
+                    ? null
+                    : self::toInt(bcadd((string) $deduction->total_cost_paisa, (string) $addedCost)),
             ])->save();
             if ($mode === 'allocate') {
                 $this->evaluateLowStockAlert($branch, $locked->ingredient_id);
@@ -994,7 +1001,7 @@ class StockActions
         $payloadHash = hash('sha256', json_encode([$count->id, $reason, $rereviewAck], JSON_THROW_ON_ERROR));
 
         $result = DB::transaction(function () use ($actor, $branch, $count, $reason, $rereviewAck, $attrs, $payloadHash) {
-            $this->claimIdempotencyKey($branch->tenant_id, $attrs['idempotency_key'], 'count_approve', $payloadHash);
+            $priorOutcome = $this->claimIdempotencyKey($branch->tenant_id, $attrs['idempotency_key'], 'count_approve', $payloadHash);
             $ingredientIds = StockCountLine::withoutTenantScope()
                 ->where('stock_count_id', $count->id)
                 ->pluck('ingredient_id')
@@ -1003,6 +1010,18 @@ class StockActions
             $this->lockIngredientGates($branch->tenant_id, $branch->id, $ingredientIds);
 
             $locked = StockCount::withoutTenantScope()->whereKey($count->id)->lockForUpdate()->firstOrFail();
+            if ($priorOutcome === 'rereview') {
+                // Persisted outcome of this exact attempt: replay
+                // it even if later movements dropped the trigger
+                // (or a fresh attempt has since approved). The
+                // retry must not become an approval the approver
+                // never re-made on the pinned figures.
+                foreach ($ingredientIds as $ingredientId) {
+                    $this->evaluateLowStockAlert($branch, (int) $ingredientId);
+                }
+
+                return 'rereview';
+            }
             if ($locked->status === 'approved') {
                 if ($locked->approve_idempotency_key === $attrs['idempotency_key']
                     && hash_equals((string) $locked->approve_payload_hash, $payloadHash)) {
@@ -1057,16 +1076,14 @@ class StockActions
                             'count' => 'Physical batches cannot cover the negative variance; the ledger and batches disagree.',
                         ]);
                     }
-                    $adjustmentValue = -$consumption['total_cost_paisa'];
-                    foreach ($consumption['takes'] as $take) {
-                        if ($take['batch']->source_type === 'count_variance_unknown_cost') {
-                            // Consuming unknown-cost stock: the
-                            // adjustment value is unknown, not
-                            // the zero the batch carries.
-                            $unknownValue = true;
-                            $adjustmentValue = null;
-                            break;
-                        }
+                    // Consuming unknown-cost stock: the
+                    // adjustment value is unknown, not the zero
+                    // the batch carries.
+                    $adjustmentValue = $consumption['total_cost_paisa'] === null
+                        ? null
+                        : -$consumption['total_cost_paisa'];
+                    if ($adjustmentValue === null) {
+                        $unknownValue = true;
                     }
                 } elseif (bccomp($adjustment, '0') > 0) {
                     $adjustmentValue = $this->weightedAverageValuePaisa($branch, $line->ingredient_id, $adjustment);
@@ -1158,6 +1175,11 @@ class StockActions
                         ])->save();
                     }
 
+                    StockIdempotencyKey::withoutTenantScope()
+                        ->where('tenant_id', $branch->tenant_id)
+                        ->where('idempotency_key', $attrs['idempotency_key'])
+                        ->update(['outcome' => 'rereview', 'updated_at' => now()]);
+
                     return 'rereview';
                 }
             }
@@ -1185,7 +1207,7 @@ class StockActions
                         StockMovement::create(array_merge($base, [
                             'batch_id' => $batch->id,
                             'quantity_milli' => -$take['quantity_milli'],
-                            'cost_paisa' => $batch->source_type === 'count_variance_unknown_cost' ? null : -$take['cost_paisa'],
+                            'cost_paisa' => $take['cost_paisa'] === null ? null : -$take['cost_paisa'],
                             'idempotency_key' => $index === 0 ? $movementKey : null,
                             'payload_hash' => $index === 0 ? $payloadHash : null,
                         ]));
@@ -1193,7 +1215,7 @@ class StockActions
                         $batch->forceFill([
                             'remaining_milli' => $remaining,
                             'allocated_milli' => self::toInt(bcadd((string) $batch->allocated_milli, (string) $take['quantity_milli'])),
-                            'allocated_value_paisa' => self::toInt(bcadd((string) $batch->allocated_value_paisa, (string) $take['cost_paisa'])),
+                            'allocated_value_paisa' => self::toInt(bcadd((string) $batch->allocated_value_paisa, (string) ($take['cost_paisa'] ?? 0))),
                             // A partly consumed expired batch
                             // stays expired, never revives.
                             'status' => $remaining === 0 ? 'depleted' : $batch->status,
@@ -1595,8 +1617,19 @@ class StockActions
      * Thresholds are tenant-configurable settings (branch value
      * wins over tenant-wide), defaults BDT 500 / BDT 5,000.
      */
-    private function assertWriteoffAuthority(TenantMembership $actor, Branch $branch, int $valuePaisa): void
+    private function assertWriteoffAuthority(TenantMembership $actor, Branch $branch, ?int $valuePaisa): void
     {
+        if ($valuePaisa === null) {
+            // Unknown value cannot be shown to sit under any
+            // threshold or ceiling: owner only.
+            if ($actor->role !== 'owner' || ! RolePermissions::allows($actor, 'inventory.writeoff')) {
+                throw new AuthorizationException(
+                    'This write-off has unknown cost and needs the owner.',
+                );
+            }
+
+            return;
+        }
         $threshold = $this->inventorySetting($branch, 'inventory.waste_threshold_paisa', self::WASTE_THRESHOLD_PAISA);
         $ceiling = max($threshold, $this->inventorySetting($branch, 'inventory.manager_writeoff_ceiling_paisa', self::MANAGER_WRITEOFF_CEILING_PAISA));
         if ($valuePaisa <= $threshold) {
@@ -1646,7 +1679,8 @@ class StockActions
      * insertOrIgnore waits out a concurrent claim, then the
      * re-read decides whose claim stands.
      */
-    private function claimIdempotencyKey(int $tenantId, string $key, string $action, string $payloadHash): void
+    /** Claim a key; returns any outcome persisted by a prior attempt under it. */
+    private function claimIdempotencyKey(int $tenantId, string $key, string $action, string $payloadHash): ?string
     {
         DB::table('stock_idempotency_keys')->insertOrIgnore([
             'tenant_id' => $tenantId,
@@ -1657,6 +1691,11 @@ class StockActions
             'updated_at' => now(),
         ]);
         $this->assertIdempotencyKeyMatches($tenantId, $key, $action, $payloadHash);
+
+        return StockIdempotencyKey::withoutTenantScope()
+            ->where('tenant_id', $tenantId)
+            ->where('idempotency_key', $key)
+            ->value('outcome');
     }
 
     private function assertIdempotencyKeyMatches(int $tenantId, string $key, string $action, string $payloadHash): void
@@ -1764,7 +1803,7 @@ class StockActions
      * cover it. Costs use cumulative proportional rounding.
      *
      * @param  Collection<int, StockBatch>  $candidates
-     * @return array{takes: list<array{batch: StockBatch, quantity_milli: int, cost_paisa: int}>, total_cost_paisa: int}|null
+     * @return array{takes: list<array{batch: StockBatch, quantity_milli: int, cost_paisa: ?int}>, total_cost_paisa: ?int}|null
      */
     private function planConsumption(Collection $candidates, int $quantityMilli): ?array
     {
@@ -1777,19 +1816,25 @@ class StockActions
         }
         $takes = [];
         $total = '0';
+        $unknownCost = false;
         $uncovered = $quantityMilli;
         foreach ($candidates as $batch) {
             if ($uncovered === 0) {
                 break;
             }
             $take = min($uncovered, $batch->remaining_milli);
-            $cost = self::cumulativeAllocationCost($batch, $take);
+            // Unknown-cost provenance: cost is null, never the
+            // zero the batch carries, and the total is unknown.
+            $cost = $batch->source_type === 'count_variance_unknown_cost'
+                ? null
+                : self::cumulativeAllocationCost($batch, $take);
+            $unknownCost = $unknownCost || $cost === null;
             $takes[] = ['batch' => $batch, 'quantity_milli' => $take, 'cost_paisa' => $cost];
-            $total = bcadd($total, (string) $cost);
+            $total = bcadd($total, (string) ($cost ?? 0));
             $uncovered -= $take;
         }
 
-        return ['takes' => $takes, 'total_cost_paisa' => self::toInt($total)];
+        return ['takes' => $takes, 'total_cost_paisa' => $unknownCost ? null : self::toInt($total)];
     }
 
     /**
@@ -1798,7 +1843,7 @@ class StockActions
      * idempotency key rides on the first movement only.
      *
      * @param  array<string, mixed>  $base
-     * @param  array{takes: list<array{batch: StockBatch, quantity_milli: int, cost_paisa: int}>, total_cost_paisa: int}  $plan
+     * @param  array{takes: list<array{batch: StockBatch, quantity_milli: int, cost_paisa: ?int}>, total_cost_paisa: ?int}  $plan
      * @return Collection<int, StockMovement>
      */
     private function postConsumption(array $base, array $plan, string $idempotencyKey, string $payloadHash, ?int $allocationDeductionId = null): Collection
@@ -1809,14 +1854,14 @@ class StockActions
             $movements->push(StockMovement::create(array_merge($base, [
                 'batch_id' => $batch->id,
                 'quantity_milli' => -$take['quantity_milli'],
-                'cost_paisa' => -$take['cost_paisa'],
+                'cost_paisa' => $take['cost_paisa'] === null ? null : -$take['cost_paisa'],
                 'idempotency_key' => $index === 0 ? $idempotencyKey : null,
                 'payload_hash' => $index === 0 ? $payloadHash : null,
             ])));
             $batch->forceFill([
                 'remaining_milli' => self::toInt(bcsub((string) $batch->remaining_milli, (string) $take['quantity_milli'])),
                 'allocated_milli' => self::toInt(bcadd((string) $batch->allocated_milli, (string) $take['quantity_milli'])),
-                'allocated_value_paisa' => self::toInt(bcadd((string) $batch->allocated_value_paisa, (string) $take['cost_paisa'])),
+                'allocated_value_paisa' => self::toInt(bcadd((string) $batch->allocated_value_paisa, (string) ($take['cost_paisa'] ?? 0))),
                 'status' => $batch->remaining_milli - $take['quantity_milli'] === 0 ? 'depleted' : 'active',
                 'version' => $batch->version + 1,
             ])->save();
@@ -1844,7 +1889,9 @@ class StockActions
                 } else {
                     $allocation->forceFill([
                         'quantity_milli' => self::toInt(bcadd((string) $allocation->quantity_milli, (string) $take['quantity_milli'])),
-                        'cost_paisa' => self::toInt(bcadd((string) $allocation->cost_paisa, (string) $take['cost_paisa'])),
+                        'cost_paisa' => $allocation->cost_paisa === null || $take['cost_paisa'] === null
+                            ? null
+                            : self::toInt(bcadd((string) $allocation->cost_paisa, (string) $take['cost_paisa'])),
                     ])->save();
                 }
             }
@@ -2060,6 +2107,7 @@ class StockActions
         }
 
         $totalCost = '0'; // bcmath: capped to int64 below
+        $unknownCost = false;
         foreach ($required as $ingredientId => $quantityMilli) {
             $uncovered = $quantityMilli;
             foreach ($candidates[$ingredientId] as $batch) {
@@ -2067,7 +2115,10 @@ class StockActions
                     break;
                 }
                 $take = min($uncovered, $batch->remaining_milli);
-                $cost = self::cumulativeAllocationCost($batch, $take);
+                $cost = $batch->source_type === 'count_variance_unknown_cost'
+                    ? null
+                    : self::cumulativeAllocationCost($batch, $take);
+                $unknownCost = $unknownCost || $cost === null;
 
                 StockAllocation::create([
                     'tenant_id' => $order->tenant_id,
@@ -2085,7 +2136,7 @@ class StockActions
                     'deduction_id' => $deduction->id,
                     'type' => 'deduction',
                     'quantity_milli' => -$take,
-                    'cost_paisa' => -$cost,
+                    'cost_paisa' => $cost === null ? null : -$cost,
                     'reference_type' => 'order_item',
                     'reference_id' => $item->id,
                     'actor_membership_id' => $actorId,
@@ -2096,12 +2147,12 @@ class StockActions
                 $batch->forceFill([
                     'remaining_milli' => self::toInt(bcsub((string) $batch->remaining_milli, (string) $take)),
                     'allocated_milli' => self::toInt(bcadd((string) $batch->allocated_milli, (string) $take)),
-                    'allocated_value_paisa' => self::toInt(bcadd((string) $batch->allocated_value_paisa, (string) $cost)),
+                    'allocated_value_paisa' => self::toInt(bcadd((string) $batch->allocated_value_paisa, (string) ($cost ?? 0))),
                     'status' => $batch->remaining_milli - $take === 0 ? 'depleted' : 'active',
                     'version' => $batch->version + 1,
                 ])->save();
 
-                $totalCost = bcadd($totalCost, (string) $cost);
+                $totalCost = bcadd($totalCost, (string) ($cost ?? 0));
                 $uncovered -= $take;
             }
 
@@ -2136,7 +2187,7 @@ class StockActions
             'status' => $shortages === [] ? 'posted' : 'shortage',
             // Capped: a total beyond int64 throws here and the
             // whole serve transaction rolls back unchanged.
-            'total_cost_paisa' => self::toInt($totalCost),
+            'total_cost_paisa' => $unknownCost ? null : self::toInt($totalCost),
         ])->save();
         foreach (array_keys($required) as $ingredientId) {
             $this->evaluateLowStockAlert($branch, $ingredientId);
