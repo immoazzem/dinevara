@@ -1,5 +1,21 @@
 # Current State
 
+Updated: 2026-12-30 (PR #47 P2 corrective, no merge: expiry
+crossings by the clock alone are no longer missed — receipt
+evaluates the pre-receipt state under the gate before its
+quantity can mask a crossing (open then close, exactly-on-
+point stays open; replays evaluate too), and the expiry
+sweep repeats gated due-only passes until a snapshot finds
+nothing due, so a batch expiring after the snapshot while
+the sweep waits on locks is marked and evaluated in the
+same call. Alert close records the decision availability
+snapshot instead of recomputing on a later clock (a batch
+expiring while closing blocks on the alert row previously
+recorded closed_available below the point); availableMilli
+and each sweep pass use one instant for cutoff + re-check.
+Parent uploads PR #47 + Nila re-review; MH merge approval
+still required)
+
 Updated: 2026-12-30 (P3-02c low-stock alerts, plan 4.3, after
 P3-02b merged 85c0d3d: migration 000031 adds
 branch_ingredient_reorder_points (unique branch+ingredient)

@@ -1,5 +1,21 @@
 # Changelog
 
+## 2026-12-30 — PR #47 P2 corrective (Nila review)
+
+- Expiry crossing before a receipt is recorded: receipt
+  evaluates pre-receipt availability under the ingredient
+  gate (replays included), so stock expiring below the
+  reorder point opens its alert before the restoring receipt
+  closes it again — or leaves it open when landing exactly
+  on the point.
+- Expiry sweep repeats gated due-only passes until nothing
+  is due, catching batches that expire after the snapshot
+  while the sweep waits on locks, in the same call.
+- Alert close stores the decision availability snapshot;
+  recomputing after blocking on the alert row could record
+  a below-point closed_available for an above-point close.
+  Availability and sweep passes each use one clock instant.
+
 ## 2026-12-30 — P3-02c low-stock alerts (plan 4.3)
 
 - Dependency security: openspout 4.33.1 -> 4.33.2 fixes two
