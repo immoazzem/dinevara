@@ -17,6 +17,12 @@ use Illuminate\Support\Facades\Schema;
  * onto the source batches, restoring each batch's cumulative
  * valuation position.
  *
+ * Rollback refuses while any transfer is approved or
+ * in_transit: that stock is already deducted at the source
+ * and exists only as transfer allocations, so dropping the
+ * tables would strand it with no destination and no way
+ * back. Receive or cancel those transfers first.
+ *
  * Double-deduction prevention: allocations are unique per
  * (transfer_line, source_batch) and destination batches carry
  * a unique transfer_allocation_id, so a retried receipt finds
@@ -110,6 +116,22 @@ return new class extends Migration
 
     public function down(): void
     {
+        // Destructive-rollback guard, before anything drops:
+        // approved/in-transit stock has left the source batch
+        // (transfer_out posted, remaining reduced) and is
+        // held only by these tables. Dropping them would
+        // strand that quantity and value permanently — no
+        // destination batch, no allocation to reverse.
+        // Requested (nothing moved), cancelled (reversed
+        // back) and received (destination batches stand)
+        // transfers roll back safely.
+        if (Schema::hasTable('stock_transfers')
+            && DB::table('stock_transfers')->whereIn('status', ['approved', 'in_transit'])->exists()) {
+            throw new RuntimeException(
+                'Cannot roll back stock transfers while a transfer is approved or in transit: '
+                .'receive or cancel it first, otherwise its in-transit stock would be stranded.'
+            );
+        }
         // Transfer tables first: on a populated database the
         // allocations' batch FKs (and destination batches'
         // source_batch_id self-reference) otherwise block the
