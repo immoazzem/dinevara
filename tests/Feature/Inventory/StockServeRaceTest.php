@@ -15,7 +15,10 @@ use App\Modules\Menu\Models\Category;
 use App\Modules\Menu\Models\Product;
 use App\Modules\Ordering\Actions\PlaceOrder;
 use App\Modules\Platform\Models\Tenant;
+use App\Modules\Purchasing\Models\GoodsReceiptLine;
 use App\Modules\Purchasing\Models\PurchaseOrder;
+use App\Modules\Purchasing\Models\Supplier;
+use App\Modules\Purchasing\Models\SupplierCreditLedgerEntry;
 use App\Modules\Tenancy\TenantContext;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Support\Facades\DB;
@@ -49,7 +52,7 @@ afterEach(function () {
     // cleanup must bypass its guard trigger.
     DB::statement("SET session_replication_role = 'replica'");
     foreach ([
-        'domain_event_outbox', 'purchase_price_history', 'supplier_credit_ledger', 'goods_receipt_lines', 'goods_receipts', 'purchase_order_lines', 'purchase_orders', 'suppliers', 'stock_transfer_allocations', 'stock_transfer_lines', 'stock_transfers', 'stock_alerts', 'branch_ingredient_reorder_points', 'stock_count_lines', 'stock_counts', 'stock_idempotency_keys', 'stock_shortages', 'stock_movements', 'stock_allocations', 'stock_deductions', 'stock_batches',
+        'domain_event_outbox', 'supplier_returns', 'purchase_price_history', 'supplier_credit_ledger', 'goods_receipt_lines', 'goods_receipts', 'purchase_order_lines', 'purchase_orders', 'suppliers', 'stock_transfer_allocations', 'stock_transfer_lines', 'stock_transfers', 'stock_alerts', 'branch_ingredient_reorder_points', 'stock_count_lines', 'stock_counts', 'stock_idempotency_keys', 'stock_shortages', 'stock_movements', 'stock_allocations', 'stock_deductions', 'stock_batches',
         'kitchen_ticket_items', 'kitchen_tickets', 'order_item_modifiers', 'order_items', 'order_events', 'orders',
         'modifier_recipe_effects', 'recipe_version_lines', 'recipe_versions', 'recipes', 'ingredients',
         'branch_products', 'products', 'categories', 'branches', 'tenant_memberships', 'tenant_settings',
@@ -1893,4 +1896,153 @@ test('bulk PO line delete racing ordering blocks on the parent lock and is rejec
         ->and($result)->toStartWith('error:')
         ->and(DB::table('purchase_orders')->where('id', $poId)->value('status'))->toBe('ordered')
         ->and(DB::table('purchase_order_lines')->where('id', $lineId)->exists())->toBeTrue();
+});
+
+/** Receive the race PO fully; returns [receiptLineId, supplierId]. */
+function purchasingRaceReceive($manager, int $poId, int $lineId, string $tag, int $accepted = 1_000_000, int $damaged = 0): array
+{
+    $receipt = app(StockActions::class)->receivePurchaseOrder(
+        $manager,
+        PurchaseOrder::withoutTenantScope()->findOrFail($poId),
+        [['purchase_order_line_id' => $lineId, 'accepted_milli' => $accepted, 'damaged_milli' => $damaged]],
+        ['idempotency_key' => 'gr-race-'.$tag],
+    );
+
+    return [$receipt->lines->sole()->id, (int) DB::table('purchase_orders')->where('id', $poId)->value('supplier_id')];
+}
+
+test('concurrent supplier returns competing for the accepted quantity: exactly one wins', function () {
+    [, $branch, , $manager, $rice] = stockRaceWorld();
+    [$poId, $lineId] = purchasingRaceOrder($manager, $branch, $rice, 'ret-compete');
+    [$receiptLineId] = purchasingRaceReceive($manager, $poId, $lineId, 'ret-compete');
+    $managerId = $manager->id;
+    $return = fn (string $key) => function () use ($managerId, $receiptLineId, $key) {
+        app(StockActions::class)->recordSupplierReturn(
+            TenantMembership::query()->findOrFail($managerId),
+            GoodsReceiptLine::withoutTenantScope()->findOrFail($receiptLineId),
+            ['quantity_milli' => 600_000, 'reason' => 'claim', 'idempotency_key' => $key],
+        );
+    };
+    [$results, $blocked] = stockRaceTwoWriters($poId, $return('ret-race-1'), $return('ret-race-2'), 'purchase_orders');
+
+    expect($blocked)->toBe([true, true])
+        ->and(collect($results)->filter(fn ($r) => $r === 'done')->count())->toBe(1)
+        ->and(DB::table('supplier_returns')->count())->toBe(1)
+        ->and((int) DB::table('purchase_order_lines')->where('id', $lineId)->value('returned_milli'))->toBe(600_000)
+        ->and((int) DB::table('stock_batches')->where('source_type', 'purchase')->value('remaining_milli'))->toBe(400_000)
+        ->and(DB::table('supplier_credit_ledger')->where('entry_type', 'credit_grant')->count())->toBe(1)
+        ->and((int) DB::table('supplier_credit_ledger')->sum('amount_paisa'))->toBe(2_760);
+});
+
+test('concurrent same-key supplier return posts exactly once', function () {
+    [, $branch, , $manager, $rice] = stockRaceWorld();
+    [$poId, $lineId] = purchasingRaceOrder($manager, $branch, $rice, 'ret-samekey');
+    [$receiptLineId] = purchasingRaceReceive($manager, $poId, $lineId, 'ret-samekey');
+    $managerId = $manager->id;
+    $return = fn () => function () use ($managerId, $receiptLineId) {
+        app(StockActions::class)->recordSupplierReturn(
+            TenantMembership::query()->findOrFail($managerId),
+            GoodsReceiptLine::withoutTenantScope()->findOrFail($receiptLineId),
+            ['quantity_milli' => 400_000, 'reason' => 'claim', 'idempotency_key' => 'ret-race-same'],
+        );
+    };
+    [$results, $blocked] = stockRaceTwoWriters($poId, $return(), $return(), 'purchase_orders');
+
+    expect($blocked)->toBe([true, true])
+        ->and($results)->toBe(['done', 'done'])
+        ->and(DB::table('supplier_returns')->count())->toBe(1)
+        ->and(DB::table('stock_movements')->where('type', 'return')->count())->toBe(1)
+        ->and(DB::table('supplier_credit_ledger')->count())->toBe(1)
+        ->and((int) DB::table('stock_batches')->where('source_type', 'purchase')->value('remaining_milli'))->toBe(600_000);
+});
+
+test('concurrent credit applications cannot both spend one balance', function () {
+    [, $branch, , $manager, $rice] = stockRaceWorld();
+    [$poId, $lineId] = purchasingRaceOrder($manager, $branch, $rice, 'cred-compete');
+    [, $supplierId] = purchasingRaceReceive($manager, $poId, $lineId, 'cred-compete', 400_000, 600_000);
+    // Damaged credit: 600g of 1kg @ ৳46.00 = 2,760 paisa.
+    $managerId = $manager->id;
+    $apply = fn (string $key, string $ref) => function () use ($managerId, $supplierId, $key, $ref) {
+        app(StockActions::class)->applySupplierCredit(
+            TenantMembership::query()->findOrFail($managerId),
+            Supplier::withoutTenantScope()->findOrFail($supplierId),
+            ['amount_paisa' => 2_000, 'payable_reference' => $ref, 'payable_amount_paisa' => 10_000, 'idempotency_key' => $key],
+        );
+    };
+    [$results, $blocked] = stockRaceTwoWriters(
+        $supplierId, $apply('cred-race-1', 'PAY-R1'), $apply('cred-race-2', 'PAY-R2'), 'suppliers',
+    );
+
+    expect($blocked)->toBe([true, true])
+        ->and(collect($results)->filter(fn ($r) => $r === 'done')->count())->toBe(1)
+        ->and(DB::table('supplier_credit_ledger')->where('entry_type', 'credit_applied')->count())->toBe(1)
+        ->and(app(StockActions::class)->supplierCreditBalancePaisa(
+            Supplier::withoutTenantScope()->findOrFail($supplierId),
+        ))->toBe(760);
+});
+
+test('concurrent credit reversals cannot exceed the unreversed remainder', function () {
+    [, $branch, , $manager, $rice] = stockRaceWorld();
+    [$poId, $lineId] = purchasingRaceOrder($manager, $branch, $rice, 'cred-rev');
+    [, $supplierId] = purchasingRaceReceive($manager, $poId, $lineId, 'cred-rev', 400_000, 600_000);
+    $applied = app(StockActions::class)->applySupplierCredit(
+        $manager,
+        Supplier::withoutTenantScope()->findOrFail($supplierId),
+        ['amount_paisa' => 2_000, 'payable_reference' => 'PAY-REV', 'payable_amount_paisa' => 10_000, 'idempotency_key' => 'cred-rev-apply'],
+    );
+    $managerId = $manager->id;
+    $appliedId = $applied->id;
+    $reverse = fn (string $key) => function () use ($managerId, $appliedId, $key) {
+        app(StockActions::class)->reverseSupplierCredit(
+            TenantMembership::query()->findOrFail($managerId),
+            SupplierCreditLedgerEntry::withoutTenantScope()->findOrFail($appliedId),
+            ['amount_paisa' => 1_500, 'reason' => 'bounced', 'idempotency_key' => $key],
+        );
+    };
+    [$results, $blocked] = stockRaceTwoWriters(
+        $supplierId, $reverse('cred-rev-1'), $reverse('cred-rev-2'), 'suppliers',
+    );
+
+    expect($blocked)->toBe([true, true])
+        ->and(collect($results)->filter(fn ($r) => $r === 'done')->count())->toBe(1)
+        ->and(DB::table('supplier_credit_ledger')->where('entry_type', 'credit_reversed')->count())->toBe(1)
+        ->and(app(StockActions::class)->supplierCreditBalancePaisa(
+            Supplier::withoutTenantScope()->findOrFail($supplierId),
+        ))->toBe(2_260);
+});
+
+test('supplier return and waste competing for the last batch never over-consume', function () {
+    [, $branch, , $manager, $rice] = stockRaceWorld();
+    [$poId, $lineId] = purchasingRaceOrder($manager, $branch, $rice, 'ret-waste');
+    [$receiptLineId] = purchasingRaceReceive($manager, $poId, $lineId, 'ret-waste');
+    $batchId = (int) DB::table('stock_batches')->where('source_type', 'purchase')->value('id');
+    [$managerId, $branchId, $riceId] = [$manager->id, $branch->id, $rice->id];
+    [$results, $blocked] = stockRaceTwoWriters($batchId,
+        function () use ($managerId, $receiptLineId) {
+            app(StockActions::class)->recordSupplierReturn(
+                TenantMembership::query()->findOrFail($managerId),
+                GoodsReceiptLine::withoutTenantScope()->findOrFail($receiptLineId),
+                ['quantity_milli' => 600_000, 'reason' => 'claim', 'idempotency_key' => 'ret-race-waste'],
+            );
+        },
+        function () use ($managerId, $branchId, $riceId) {
+            app(StockActions::class)->recordMovement(
+                TenantMembership::query()->findOrFail($managerId),
+                Branch::withoutTenantScope()->findOrFail($branchId),
+                Ingredient::withoutTenantScope()->findOrFail($riceId),
+                ['type' => 'waste', 'quantity_milli' => 600_000, 'reason' => 'dropped', 'idempotency_key' => 'ret-race-waste-waste'],
+            );
+        },
+    );
+
+    // Return always lands: physical if it wins, split
+    // physical/consumed if waste landed first. Waste only
+    // lands when it wins. Stock never goes negative and the
+    // return split always sums to the returned quantity.
+    $return = DB::table('supplier_returns')->sole();
+    expect($blocked)->toBe([true, true])
+        ->and($results[0])->toBe('done')
+        ->and((int) $return->physical_milli + (int) $return->consumed_milli)->toBe(600_000)
+        ->and((int) DB::table('stock_batches')->where('id', $batchId)->value('remaining_milli'))
+        ->toBe($results[1] === 'done' ? 0 : 400_000);
 });

@@ -257,13 +257,18 @@ test('migration rollback succeeds with only draft/cancelled paperwork and re-app
     app(StockActions::class)->cancelPurchaseOrder($manager, $cancelled, ['idempotency_key' => 'po-rb-cancel']);
     expect($draft->status)->toBe('draft');
 
+    // Rollback order: 000036 (returns) first, then 000035.
+    $returns = require database_path('migrations/2026_12_31_000036_supplier_returns_and_credit_application.php');
+    $returns->down();
     $migration = require database_path('migrations/2026_12_30_000035_create_purchasing_tables.php');
     $migration->down();
     expect(Schema::hasTable('suppliers'))->toBeFalse()
         ->and(Schema::hasTable('purchase_orders'))->toBeFalse();
     $migration->up();
+    $returns->up();
     expect(Schema::hasTable('suppliers'))->toBeTrue()
-        ->and(Schema::hasTable('purchase_orders'))->toBeTrue();
+        ->and(Schema::hasTable('purchase_orders'))->toBeTrue()
+        ->and(Schema::hasTable('supplier_returns'))->toBeTrue();
 });
 
 test('migration rollback refuses an ordered purchase order with no receipt yet', function () {
@@ -427,4 +432,313 @@ test('lines of a cancelled-after-ordering PO cannot be deleted; never-ordered ca
     app(StockActions::class)->cancelPurchaseOrder($manager, $neverOrdered, ['idempotency_key' => 'po-line-del-never']);
     DB::table('purchase_order_lines')->where('id', $neverOrdered->lines->sole()->id)->delete();
     expect(PurchaseOrderLine::query()->where('purchase_order_id', $neverOrdered->id)->exists())->toBeFalse();
+});
+
+test('supplier return of on-hand stock posts a return movement and credit at batch cumulative value', function () {
+    [, $branch, $manager, $cashier, $rice, $supplier] = purchasingWorld();
+    $po = purchasingOrder($manager, $branch, $supplier, $rice);
+    app(StockActions::class)->orderPurchaseOrder($manager, $po, ['idempotency_key' => 'po-ret-order']);
+    $receipt = purchasingReceive($manager, $po, [
+        ['purchase_order_line_id' => $po->lines->sole()->id, 'accepted_milli' => 10_000_000],
+    ]);
+    $receiptLine = $receipt->lines->sole();
+
+    expect(fn () => app(StockActions::class)->recordSupplierReturn($cashier, $receiptLine, [
+        'quantity_milli' => 1_000_000, 'reason' => 'wrong grade', 'idempotency_key' => 'ret-cashier',
+    ]))->toThrow(AuthorizationException::class);
+
+    $return = app(StockActions::class)->recordSupplierReturn($manager, $receiptLine, [
+        'quantity_milli' => 4_000_000, 'reason' => 'wrong grade',
+        'debit_reference' => 'DN-1', 'idempotency_key' => 'ret-1',
+    ]);
+    expect($return->status)->toBe('credited')
+        ->and($return->physical_milli)->toBe(4_000_000)
+        ->and($return->consumed_milli)->toBe(0)
+        ->and($return->credit_amount_paisa)->toBe(18_400)
+        ->and($return->debit_reference)->toBe('DN-1')
+        ->and(StockBatch::query()->sole()->remaining_milli)->toBe(6_000_000)
+        ->and(StockBatch::query()->sole()->allocated_milli)->toBe(4_000_000)
+        ->and(StockBatch::query()->sole()->allocated_value_paisa)->toBe(18_400)
+        ->and($po->fresh()->lines->sole()->returned_milli)->toBe(4_000_000)
+        ->and(app(StockActions::class)->supplierCreditBalancePaisa($supplier))->toBe(18_400);
+    $movement = StockMovement::query()->where('type', 'return')->sole();
+    expect($movement->quantity_milli)->toBe(-4_000_000)
+        ->and($movement->cost_paisa)->toBe(-18_400)
+        ->and($movement->reference_type)->toBe('supplier_return')
+        ->and($movement->reference_id)->toBe($return->id);
+    $credit = SupplierCreditLedgerEntry::query()->sole();
+    expect($credit->entry_type)->toBe('credit_grant')
+        ->and($credit->source_type)->toBe('supplier_return')
+        ->and($credit->source_id)->toBe($return->id);
+
+    // Exact replay posts nothing twice; a different payload
+    // under the same key conflicts; over-return rejects whole.
+    expect(app(StockActions::class)->recordSupplierReturn($manager, $receiptLine, [
+        'quantity_milli' => 4_000_000, 'reason' => 'wrong grade',
+        'debit_reference' => 'DN-1', 'idempotency_key' => 'ret-1',
+    ])->id)->toBe($return->id)
+        ->and(StockMovement::query()->where('type', 'return')->count())->toBe(1)
+        ->and(SupplierCreditLedgerEntry::query()->count())->toBe(1);
+    expect(fn () => app(StockActions::class)->recordSupplierReturn($manager, $receiptLine, [
+        'quantity_milli' => 1_000_000, 'reason' => 'wrong grade', 'idempotency_key' => 'ret-1',
+    ]))->toThrow(ValidationException::class);
+    expect(fn () => app(StockActions::class)->recordSupplierReturn($manager, $receiptLine, [
+        'quantity_milli' => 6_000_001, 'reason' => 'too much', 'idempotency_key' => 'ret-over',
+    ]))->toThrow(ValidationException::class);
+    expect(StockBatch::query()->sole()->remaining_milli)->toBe(6_000_000)
+        ->and($po->fresh()->lines->sole()->returned_milli)->toBe(4_000_000);
+});
+
+test('supplier return split: on-hand part moves physically, consumed part is a cost variance', function () {
+    [, $branch, $manager, , $rice, $supplier] = purchasingWorld();
+    $po = purchasingOrder($manager, $branch, $supplier, $rice);
+    app(StockActions::class)->orderPurchaseOrder($manager, $po, ['idempotency_key' => 'po-ret2-order']);
+    $receipt = purchasingReceive($manager, $po, [
+        ['purchase_order_line_id' => $po->lines->sole()->id, 'accepted_milli' => 10_000_000],
+    ]);
+    // 6 kg wasted/consumed, 4 kg on hand; return 6 kg.
+    app(StockActions::class)->recordMovement($manager, $branch, $rice, [
+        'type' => 'waste', 'quantity_milli' => 6_000_000, 'reason' => 'spoiled',
+        'idempotency_key' => 'ret2-waste',
+    ]);
+    $return = app(StockActions::class)->recordSupplierReturn($manager, $receipt->lines->sole(), [
+        'quantity_milli' => 6_000_000, 'reason' => 'quality claim', 'idempotency_key' => 'ret-2',
+    ]);
+    expect($return->physical_milli)->toBe(4_000_000)
+        ->and($return->consumed_milli)->toBe(2_000_000)
+        ->and($return->credit_amount_paisa)->toBe(27_600)
+        ->and($return->physical_value_paisa)->toBe(18_400)
+        ->and($return->variance_value_paisa)->toBe(9_200)
+        ->and(StockBatch::query()->sole()->remaining_milli)->toBe(0)
+        ->and(StockBatch::query()->sole()->status)->toBe('depleted')
+        ->and(app(StockActions::class)->supplierCreditBalancePaisa($supplier))->toBe(27_600);
+    $physical = StockMovement::query()->where('type', 'return')->sole();
+    $variance = StockMovement::query()->where('type', 'valuation_adjustment')->sole();
+    expect($physical->quantity_milli)->toBe(-4_000_000)
+        ->and($physical->cost_paisa)->toBe(-18_400)
+        ->and($variance->quantity_milli)->toBe(0)
+        ->and($variance->cost_paisa)->toBe(-9_200)
+        ->and($variance->reason)->toBe('supplier_return_consumed')
+        ->and($variance->reference_id)->toBe($return->id);
+    // Consumed allocations are untouched: waste still stands.
+    expect((int) StockMovement::query()->where('type', 'waste')->sum('cost_paisa'))->toBe(-27_600);
+});
+
+test('supplier return rounding: cumulative credit reconciles and variance absorbs the paisa', function () {
+    [, $branch, $manager, , $rice, $supplier] = purchasingWorld();
+    $po = app(StockActions::class)->createPurchaseOrder($manager, $branch, $supplier, [
+        ['ingredient_id' => $rice->id, 'ordered_milli' => 3_000, 'unit_price_micro' => 666_667],
+    ], ['idempotency_key' => 'po-ret-round']);
+    app(StockActions::class)->orderPurchaseOrder($manager, $po, ['idempotency_key' => 'po-ret-round-order']);
+    $receipt = purchasingReceive($manager, $po, [
+        ['purchase_order_line_id' => $po->lines->sole()->id, 'accepted_milli' => 3_000],
+    ]);
+    // Batch 3 units / 2 paisa. Waste 1 (cost 1), return 1
+    // physical (cumulative take cost 0) credited 1: the paisa
+    // difference is a variance, never stranded.
+    app(StockActions::class)->recordMovement($manager, $branch, $rice, [
+        'type' => 'waste', 'quantity_milli' => 1_000, 'reason' => 'dropped',
+        'idempotency_key' => 'ret-round-waste',
+    ]);
+    $first = app(StockActions::class)->recordSupplierReturn($manager, $receipt->lines->sole(), [
+        'quantity_milli' => 1_000, 'reason' => 'claim', 'idempotency_key' => 'ret-round-1',
+    ]);
+    expect($first->credit_amount_paisa)->toBe(1)
+        ->and($first->physical_value_paisa)->toBe(0)
+        ->and($first->variance_value_paisa)->toBe(1);
+    // Return the last unit: cumulative credit stays 1 (2 of 3
+    // units = 1 paisa), physical value 1, variance -1.
+    $second = app(StockActions::class)->recordSupplierReturn($manager, $receipt->lines->sole(), [
+        'quantity_milli' => 1_000, 'reason' => 'claim', 'idempotency_key' => 'ret-round-2',
+    ]);
+    expect($second->credit_amount_paisa)->toBe(0)
+        ->and($second->physical_value_paisa)->toBe(1)
+        ->and($second->variance_value_paisa)->toBe(-1)
+        ->and(StockBatch::query()->sole()->remaining_milli)->toBe(0)
+        ->and(StockBatch::query()->sole()->allocated_value_paisa)->toBe(2)
+        ->and(app(StockActions::class)->supplierCreditBalancePaisa($supplier))->toBe(1);
+    // Net: waste 1 - variance 1 + variance 1 = 1 consumption,
+    // credit 1, batch 2 reconciles exactly.
+    expect((int) StockMovement::query()->sum('cost_paisa'))->toBe(0);
+});
+
+test('credit application is capped by outstanding credit and payable, and reverses by entry', function () {
+    [, $branch, $manager, $cashier, $rice, $supplier] = purchasingWorld();
+    $po = purchasingOrder($manager, $branch, $supplier, $rice);
+    app(StockActions::class)->orderPurchaseOrder($manager, $po, ['idempotency_key' => 'po-cred-order']);
+    purchasingReceive($manager, $po, [
+        ['purchase_order_line_id' => $po->lines->sole()->id, 'accepted_milli' => 8_000_000, 'damaged_milli' => 2_000_000],
+    ]);
+    $grant = SupplierCreditLedgerEntry::query()->sole();
+    expect(app(StockActions::class)->supplierCreditBalancePaisa($supplier))->toBe(9_200);
+
+    expect(fn () => app(StockActions::class)->applySupplierCredit($cashier, $supplier, [
+        'amount_paisa' => 100, 'payable_reference' => 'PAY-1', 'payable_amount_paisa' => 5_000,
+        'idempotency_key' => 'cred-cashier',
+    ]))->toThrow(AuthorizationException::class);
+    // Cannot exceed the payable, nor the outstanding credit.
+    expect(fn () => app(StockActions::class)->applySupplierCredit($manager, $supplier, [
+        'amount_paisa' => 5_001, 'payable_reference' => 'PAY-1', 'payable_amount_paisa' => 5_000,
+        'idempotency_key' => 'cred-over-payable',
+    ]))->toThrow(ValidationException::class);
+    expect(fn () => app(StockActions::class)->applySupplierCredit($manager, $supplier, [
+        'amount_paisa' => 9_201, 'payable_reference' => 'PAY-2', 'payable_amount_paisa' => 20_000,
+        'idempotency_key' => 'cred-over-balance',
+    ]))->toThrow(ValidationException::class);
+
+    $applied = app(StockActions::class)->applySupplierCredit($manager, $supplier, [
+        'amount_paisa' => 4_000, 'payable_reference' => 'PAY-1', 'payable_amount_paisa' => 5_000,
+        'idempotency_key' => 'cred-apply-1',
+    ]);
+    expect($applied->entry_type)->toBe('credit_applied')
+        ->and(app(StockActions::class)->supplierCreditBalancePaisa($supplier))->toBe(5_200);
+    // Replay posts once; cumulative applications against the
+    // same payable cannot exceed it even in slices.
+    expect(app(StockActions::class)->applySupplierCredit($manager, $supplier, [
+        'amount_paisa' => 4_000, 'payable_reference' => 'PAY-1', 'payable_amount_paisa' => 5_000,
+        'idempotency_key' => 'cred-apply-1',
+    ])->id)->toBe($applied->id);
+    expect(fn () => app(StockActions::class)->applySupplierCredit($manager, $supplier, [
+        'amount_paisa' => 1_001, 'payable_reference' => 'PAY-1', 'payable_amount_paisa' => 5_000,
+        'idempotency_key' => 'cred-apply-over',
+    ]))->toThrow(ValidationException::class);
+    // The payable amount for a reference is pinned: inflating
+    // it on a later slice is a conflict, not new capacity.
+    expect(fn () => app(StockActions::class)->applySupplierCredit($manager, $supplier, [
+        'amount_paisa' => 1_000, 'payable_reference' => 'PAY-1', 'payable_amount_paisa' => 9_000,
+        'idempotency_key' => 'cred-apply-inflate',
+    ]))->toThrow(ValidationException::class);
+    app(StockActions::class)->applySupplierCredit($manager, $supplier, [
+        'amount_paisa' => 1_000, 'payable_reference' => 'PAY-1', 'payable_amount_paisa' => 5_000,
+        'idempotency_key' => 'cred-apply-2',
+    ]);
+    expect(app(StockActions::class)->supplierCreditBalancePaisa($supplier))->toBe(4_200);
+
+    // Partial reversal of an application restores balance and
+    // payable capacity; replay posts once.
+    $reversal = app(StockActions::class)->reverseSupplierCredit($manager, $applied, [
+        'amount_paisa' => 500, 'reason' => 'payment bounced', 'idempotency_key' => 'cred-rev-1',
+    ]);
+    expect($reversal->entry_type)->toBe('credit_reversed')
+        ->and($reversal->reversal_of_id)->toBe($applied->id)
+        ->and(app(StockActions::class)->supplierCreditBalancePaisa($supplier))->toBe(4_700);
+    expect(app(StockActions::class)->reverseSupplierCredit($manager, $applied, [
+        'amount_paisa' => 500, 'reason' => 'payment bounced', 'idempotency_key' => 'cred-rev-1',
+    ])->id)->toBe($reversal->id)
+        ->and(app(StockActions::class)->supplierCreditBalancePaisa($supplier))->toBe(4_700);
+    app(StockActions::class)->applySupplierCredit($manager, $supplier, [
+        'amount_paisa' => 500, 'payable_reference' => 'PAY-1', 'payable_amount_paisa' => 5_000,
+        'idempotency_key' => 'cred-apply-3',
+    ]);
+    expect(app(StockActions::class)->supplierCreditBalancePaisa($supplier))->toBe(4_200);
+    // Reversals cannot exceed the unreversed remainder, and a
+    // reversal itself cannot be reversed.
+    expect(fn () => app(StockActions::class)->reverseSupplierCredit($manager, $applied, [
+        'amount_paisa' => 3_501, 'reason' => 'too much', 'idempotency_key' => 'cred-rev-over',
+    ]))->toThrow(ValidationException::class);
+    expect(fn () => app(StockActions::class)->reverseSupplierCredit($manager, $reversal, [
+        'reason' => 'undo undo', 'idempotency_key' => 'cred-rev-rev',
+    ]))->toThrow(ValidationException::class);
+    // Reversing a grant subtracts, but never below zero
+    // outstanding while part of the credit is applied.
+    expect(fn () => app(StockActions::class)->reverseSupplierCredit($manager, $grant, [
+        'amount_paisa' => 4_201, 'reason' => 'claim denied', 'idempotency_key' => 'cred-rev-grant-over',
+    ]))->toThrow(ValidationException::class);
+    app(StockActions::class)->reverseSupplierCredit($manager, $grant, [
+        'amount_paisa' => 1_000, 'reason' => 'claim denied', 'idempotency_key' => 'cred-rev-grant',
+    ]);
+    expect(app(StockActions::class)->supplierCreditBalancePaisa($supplier))->toBe(3_200);
+});
+
+test('supplier returns are append-only evidence and migration 000036 rollback is populated-safe', function () {
+    [, $branch, $manager, , $rice, $supplier] = purchasingWorld();
+    $po = purchasingOrder($manager, $branch, $supplier, $rice);
+    app(StockActions::class)->orderPurchaseOrder($manager, $po, ['idempotency_key' => 'po-ret3-order']);
+    $receipt = purchasingReceive($manager, $po, [
+        ['purchase_order_line_id' => $po->lines->sole()->id, 'accepted_milli' => 10_000_000],
+    ]);
+    $return = app(StockActions::class)->recordSupplierReturn($manager, $receipt->lines->sole(), [
+        'quantity_milli' => 1_000_000, 'reason' => 'claim', 'idempotency_key' => 'ret-3',
+    ]);
+    expect(fn () => $return->update(['quantity_milli' => 1]))->toThrow(RuntimeException::class)
+        ->and(fn () => $return->delete())->toThrow(RuntimeException::class);
+    $bulk = fn (callable $work) => expect(fn () => DB::transaction($work))->toThrow(Exception::class);
+    $bulk(fn () => DB::table('supplier_returns')->where('id', $return->id)->update(['quantity_milli' => 1]));
+    $bulk(fn () => DB::table('supplier_returns')->where('id', $return->id)->delete());
+
+    $migration = require database_path('migrations/2026_12_31_000036_supplier_returns_and_credit_application.php');
+    expect(fn () => $migration->down())->toThrow(RuntimeException::class);
+    expect(Schema::hasTable('supplier_returns'))->toBeTrue()
+        ->and(app(StockActions::class)->supplierCreditBalancePaisa($supplier))->toBe(4_600);
+});
+
+test('migration 000036 rollback succeeds empty and re-applies', function () {
+    purchasingWorld();
+    $migration = require database_path('migrations/2026_12_31_000036_supplier_returns_and_credit_application.php');
+    $migration->down();
+    expect(Schema::hasTable('supplier_returns'))->toBeFalse()
+        ->and(Schema::hasColumn('supplier_credit_ledger', 'reversal_of_id'))->toBeFalse();
+    $migration->up();
+    expect(Schema::hasTable('supplier_returns'))->toBeTrue()
+        ->and(Schema::hasColumn('supplier_credit_ledger', 'reversal_of_id'))->toBeTrue();
+});
+
+test('return siblings: transferred stock and damaged-only lines reject; inactive supplier still settles; alert opens', function () {
+    [$tenant, $branch, $manager, , $rice, $supplier] = purchasingWorld();
+    $banani = $tenant->branches()->create(['name' => 'Banani', 'slug' => 'banani', 'is_active' => true]);
+    $po = purchasingOrder($manager, $branch, $supplier, $rice);
+    app(StockActions::class)->orderPurchaseOrder($manager, $po, ['idempotency_key' => 'po-ret4-order']);
+    $receipt = purchasingReceive($manager, $po, [
+        ['purchase_order_line_id' => $po->lines->sole()->id, 'accepted_milli' => 8_000_000, 'damaged_milli' => 2_000_000],
+    ]);
+    $receiptLine = $receipt->lines->sole();
+
+    // Transfer 6 of the 8 kg on hand to Banani: that stock is
+    // neither on hand here nor consumed, so returning more
+    // than the 2 kg left rejects whole.
+    $transfer = app(StockActions::class)->requestStockTransfer($manager, $branch, $banani, [$rice->id => 6_000_000], [
+        'idempotency_key' => 'ret4-transfer-request',
+    ]);
+    app(StockActions::class)->approveStockTransfer($manager, $transfer, ['idempotency_key' => 'ret4-transfer-approve']);
+    expect(fn () => app(StockActions::class)->recordSupplierReturn($manager, $receiptLine, [
+        'quantity_milli' => 3_000_000, 'reason' => 'claim', 'idempotency_key' => 'ret-4-over',
+    ]))->toThrow(ValidationException::class);
+    expect(StockBatch::query()->where('branch_id', $branch->id)->sole()->remaining_milli)->toBe(2_000_000)
+        ->and($po->fresh()->lines->sole()->returned_milli)->toBe(0);
+
+    // A damaged-only receipt line has no batch to return.
+    $po2 = purchasingOrder($manager, $branch, $supplier, $rice);
+    app(StockActions::class)->orderPurchaseOrder($manager, $po2, ['idempotency_key' => 'po-ret5-order']);
+    $damagedOnly = purchasingReceive($manager, $po2, [
+        ['purchase_order_line_id' => $po2->lines->sole()->id, 'damaged_milli' => 1_000_000],
+    ]);
+    expect(fn () => app(StockActions::class)->recordSupplierReturn($manager, $damagedOnly->lines->sole(), [
+        'quantity_milli' => 1_000_000, 'reason' => 'claim', 'idempotency_key' => 'ret-5',
+    ]))->toThrow(ValidationException::class);
+
+    // Cross-tenant actor cannot return or apply credit.
+    $otherManager = TenantMembership::factory()->create(['role' => 'manager']);
+    expect(fn () => app(StockActions::class)->recordSupplierReturn($otherManager, $receiptLine, [
+        'quantity_milli' => 1_000_000, 'reason' => 'claim', 'idempotency_key' => 'ret-cross',
+    ]))->toThrow(AuthorizationException::class);
+    expect(fn () => app(StockActions::class)->applySupplierCredit($otherManager, $supplier, [
+        'amount_paisa' => 100, 'payable_reference' => 'PAY-X', 'payable_amount_paisa' => 100,
+        'idempotency_key' => 'cred-cross',
+    ]))->toThrow(AuthorizationException::class);
+
+    // Inactive supplier takes no new orders, but existing
+    // returns/credit still settle. Returning the last 2 kg
+    // crosses the reorder point and opens the alert.
+    app(StockActions::class)->setReorderPoint($manager, $branch, $rice, 1_000_000);
+    app(StockActions::class)->setSupplierActive($manager, $supplier, false);
+    $return = app(StockActions::class)->recordSupplierReturn($manager, $receiptLine, [
+        'quantity_milli' => 2_000_000, 'reason' => 'claim', 'idempotency_key' => 'ret-4',
+    ]);
+    expect($return->physical_milli)->toBe(2_000_000)
+        ->and(DB::table('stock_alerts')->where('branch_id', $branch->id)->where('status', 'open')->count())->toBe(1);
+    $applied = app(StockActions::class)->applySupplierCredit($manager, $supplier, [
+        'amount_paisa' => 1_000, 'payable_reference' => 'PAY-OLD', 'payable_amount_paisa' => 1_000,
+        'idempotency_key' => 'cred-inactive',
+    ]);
+    expect($applied->entry_type)->toBe('credit_applied');
 });
