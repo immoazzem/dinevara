@@ -858,3 +858,64 @@ test('an ordered PO with net applied credit cannot be cancelled until the applic
         'amount_paisa' => 5_000, 'idempotency_key' => 'cred-cancel-guard-apply',
     ])->id)->toBe($applied->id);
 });
+
+test('credit reversal is branch-authorised by the entry source branch', function () {
+    [$tenant, $branch, $manager, $cashier, $rice, $supplier] = purchasingWorld();
+    $actions = app(StockActions::class);
+    $po = purchasingOrder($manager, $branch, $supplier, $rice);
+    $actions->orderPurchaseOrder($manager, $po, ['idempotency_key' => 'po-rev-branch-order']);
+    $receipt = purchasingReceive($manager, $po, [
+        ['purchase_order_line_id' => $po->lines->sole()->id, 'accepted_milli' => 8_000_000, 'damaged_milli' => 2_000_000],
+    ]);
+    $actions->recordSupplierReturn($manager, $receipt->lines->sole(), [
+        'quantity_milli' => 1_000_000, 'reason' => 'claim', 'idempotency_key' => 'ret-rev-branch',
+    ]);
+    $applied = $actions->applySupplierCredit($manager, $po, [
+        'amount_paisa' => 4_000, 'idempotency_key' => 'cred-rev-branch-apply',
+    ]);
+    $damagedGrant = SupplierCreditLedgerEntry::query()->where('source_type', 'goods_receipt_line')->sole();
+    $returnGrant = SupplierCreditLedgerEntry::query()->where('source_type', 'supplier_return')->sole();
+    expect($actions->supplierCreditBalancePaisa($supplier))->toBe(9_800);
+
+    // A manager pinned to another branch cannot reverse any
+    // entry sourced from this branch: not the damaged grant
+    // (receipt line), not the return grant, not the
+    // application (payable PO). Nothing posts.
+    $otherBranch = $tenant->branches()->create(['name' => 'Other', 'slug' => 'other-rev', 'is_active' => true]);
+    $pinnedOther = TenantMembership::factory()->create([
+        'tenant_id' => $tenant->id, 'role' => 'manager', 'branch_id' => $otherBranch->id,
+    ]);
+    foreach ([$damagedGrant, $returnGrant, $applied] as $i => $entry) {
+        expect(fn () => $actions->reverseSupplierCredit($pinnedOther, $entry, [
+            'amount_paisa' => 100, 'reason' => 'not my branch', 'idempotency_key' => 'cred-rev-branch-other-'.$i,
+        ]))->toThrow(AuthorizationException::class);
+    }
+    // Cross-tenant and wrong-role actors stay denied too.
+    $otherManager = TenantMembership::factory()->create(['role' => 'manager']);
+    expect(fn () => $actions->reverseSupplierCredit($otherManager, $applied, [
+        'amount_paisa' => 100, 'reason' => 'cross', 'idempotency_key' => 'cred-rev-branch-cross',
+    ]))->toThrow(AuthorizationException::class);
+    expect(fn () => $actions->reverseSupplierCredit($cashier, $applied, [
+        'amount_paisa' => 100, 'reason' => 'cashier', 'idempotency_key' => 'cred-rev-branch-cashier',
+    ]))->toThrow(AuthorizationException::class);
+    expect(SupplierCreditLedgerEntry::query()->where('entry_type', 'credit_reversed')->count())->toBe(0)
+        ->and($actions->supplierCreditBalancePaisa($supplier))->toBe(9_800);
+
+    // A manager pinned to the source branch can reverse, and
+    // the other-branch manager cannot replay that reversal
+    // key to read the entry back.
+    $pinnedSame = TenantMembership::factory()->create([
+        'tenant_id' => $tenant->id, 'role' => 'manager', 'branch_id' => $branch->id,
+    ]);
+    $reversal = $actions->reverseSupplierCredit($pinnedSame, $applied, [
+        'amount_paisa' => 500, 'reason' => 'settled in cash', 'idempotency_key' => 'cred-rev-branch-same',
+    ]);
+    expect($reversal->actor_membership_id)->toBe($pinnedSame->id)
+        ->and($actions->supplierCreditBalancePaisa($supplier))->toBe(10_300);
+    expect(fn () => $actions->reverseSupplierCredit($pinnedOther, $applied, [
+        'amount_paisa' => 500, 'reason' => 'settled in cash', 'idempotency_key' => 'cred-rev-branch-same',
+    ]))->toThrow(AuthorizationException::class);
+    expect($actions->reverseSupplierCredit($pinnedSame, $applied, [
+        'amount_paisa' => 500, 'reason' => 'settled in cash', 'idempotency_key' => 'cred-rev-branch-same',
+    ])->id)->toBe($reversal->id);
+});
