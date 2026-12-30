@@ -55,6 +55,10 @@ class RolePermissions
         // Plan 4.3 reorder points are branch inventory policy:
         // owner/manager only, like recipes/transfers.
         'inventory.alerts.manage' => ['owner', 'manager'],
+        // Plan 10.4: counting is operational (cashier/kitchen
+        // included, ADR-0012); adjustment approval is not.
+        'inventory.counts.record' => ['owner', 'manager', 'cashier', 'kitchen'],
+        'inventory.counts.approve' => ['owner', 'manager'],
     ];
 
     public static function allows(?TenantMembership $membership, string $ability): bool
