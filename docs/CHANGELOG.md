@@ -1,5 +1,32 @@
 # Changelog
 
+## 2026-12-31 — PR #51 corrective (Nila P1/P2, no merge)
+
+- Payable is system-derived, never caller-declared:
+  `applySupplierCredit` takes the purchase order itself;
+  only an ordered/partially-received/received order is a
+  payable and its amount is the immutable line-snapshot
+  total (reference derived from the supplier invoice or PO
+  id, source pinned to the order). Cumulative net
+  applications cap at the derived payable and the
+  outstanding credit; branch-assigned actors act only on
+  their branch's orders; an order carrying net applied
+  credit cannot be cancelled until the application
+  reverses, and an exact replay still returns the original
+  entry after such a cancellation.
+- Actor attribution: every supplier credit ledger entry
+  (damaged/return grant, application, reversal) records
+  `actor_membership_id` as historical attribution with no
+  foreign key (migration 000036; pre-000036 damaged grants
+  keep null — their goods receipt carries it). Deleting
+  the membership keeps the recorded ids.
+- Key namespace: internal credit-grant idempotency keys
+  moved under the reserved `internal:` prefix, and external
+  callers cannot claim `internal:`, `damaged-credit:` or
+  `supplier-return-credit:` (like `serve:`), so a squatted
+  key cannot collide with a future grant insert and roll a
+  receipt/return back.
+
 ## 2026-12-31 — P3-03b supplier returns & credit application/reversal (no merge)
 
 - Supplier returns (plan 5.2): migration 000036 adds
@@ -16,9 +43,10 @@
   carries the cumulative take cost and the variance absorbs
   any rounding paisa, so movement costs sum to the credit
   granted exactly.
-- Credit application/reversal: application pins the payable
-  reference and amount, cumulative net applications never
-  exceed the payable or the outstanding credit, and reversal
+- Credit application/reversal: application settles a
+  purchase-order payable derived from its immutable line
+  snapshots, cumulative net applications never exceed that
+  payable or the outstanding credit, and reversal
   of a grant or application (partial allowed) is a new
   ledger entry — grant reversal cannot push the balance
   below zero, a reversal cannot itself be reversed, and the
