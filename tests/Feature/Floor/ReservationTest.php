@@ -100,7 +100,7 @@ test('waitlist flow: join, notify, seat into a session', function () {
     expect($entry->fresh()->status)->toBe('notified')
         ->and($entry->fresh()->notified_at)->not->toBeNull();
 
-    $table = DiningTable::query()->where('branch_id', $branch->id)->where('seats', '>=', 3)->whereDoesntHave('sessions', fn ($q) => $q->whereIn('status', TableSession::ACTIVE_STATUSES))->firstOrFail();
+    $table = DiningTable::query()->where('branch_id', $branch->id)->where('seats', '>=', 3)->whereDoesntHave('sessions', fn ($q) => $q->whereIn('status', TableSession::ACTIVE_STATUSES))->orderBy('id')->firstOrFail();
     $session = $actions->seatFromWaitlist($entry->fresh(), $table, null);
     expect($session->source)->toBe('waitlist')
         ->and($entry->fresh()->status)->toBe('seated')
