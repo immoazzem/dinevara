@@ -15,6 +15,7 @@ use App\Modules\Menu\Models\Category;
 use App\Modules\Menu\Models\Product;
 use App\Modules\Ordering\Actions\PlaceOrder;
 use App\Modules\Platform\Models\Tenant;
+use App\Modules\Purchasing\Models\PurchaseOrder;
 use App\Modules\Tenancy\TenantContext;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Support\Facades\DB;
@@ -48,7 +49,7 @@ afterEach(function () {
     // cleanup must bypass its guard trigger.
     DB::statement("SET session_replication_role = 'replica'");
     foreach ([
-        'domain_event_outbox', 'stock_transfer_allocations', 'stock_transfer_lines', 'stock_transfers', 'stock_alerts', 'branch_ingredient_reorder_points', 'stock_count_lines', 'stock_counts', 'stock_idempotency_keys', 'stock_shortages', 'stock_movements', 'stock_allocations', 'stock_deductions', 'stock_batches',
+        'domain_event_outbox', 'purchase_price_history', 'supplier_credit_ledger', 'goods_receipt_lines', 'goods_receipts', 'purchase_order_lines', 'purchase_orders', 'suppliers', 'stock_transfer_allocations', 'stock_transfer_lines', 'stock_transfers', 'stock_alerts', 'branch_ingredient_reorder_points', 'stock_count_lines', 'stock_counts', 'stock_idempotency_keys', 'stock_shortages', 'stock_movements', 'stock_allocations', 'stock_deductions', 'stock_batches',
         'kitchen_ticket_items', 'kitchen_tickets', 'order_item_modifiers', 'order_items', 'order_events', 'orders',
         'modifier_recipe_effects', 'recipe_version_lines', 'recipe_versions', 'recipes', 'ingredients',
         'branch_products', 'products', 'categories', 'branches', 'tenant_memberships', 'tenant_settings',
@@ -1708,4 +1709,100 @@ test('expiry at the source during a transfer cancel is not masked by the restore
         ->and($result)->toBe('done')
         ->and($eggAlert->status)->toBe('open')
         ->and((int) $eggAlert->opened_available_milli)->toBe(0);
+});
+
+/** Ordered PO for 1,000g rice in the race world; returns [poId, lineId]. */
+function purchasingRaceOrder($manager, $branch, $rice, string $tag): array
+{
+    $actions = app(StockActions::class);
+    $supplier = $actions->createSupplier($manager, [
+        'name' => 'Race Supplier '.$tag, 'idempotency_key' => 'po-race-supplier-'.$tag,
+    ]);
+    $po = $actions->createPurchaseOrder($manager, $branch, $supplier, [
+        ['ingredient_id' => $rice->id, 'ordered_milli' => 1_000_000, 'unit_price_micro' => 4_600_000],
+    ], ['idempotency_key' => 'po-race-'.$tag]);
+    $actions->orderPurchaseOrder($manager, $po, ['idempotency_key' => 'po-race-order-'.$tag]);
+
+    return [$po->id, $po->lines->sole()->id];
+}
+
+test('concurrent goods receipts competing for the remaining quantity: exactly one wins, never over-receive', function () {
+    [, $branch, , $manager, $rice] = stockRaceWorld();
+    [$poId, $lineId] = purchasingRaceOrder($manager, $branch, $rice, 'compete');
+    $managerId = $manager->id;
+    $receive = fn (string $key) => function () use ($managerId, $poId, $lineId, $key) {
+        app(StockActions::class)->receivePurchaseOrder(
+            TenantMembership::query()->findOrFail($managerId),
+            PurchaseOrder::withoutTenantScope()->findOrFail($poId),
+            [['purchase_order_line_id' => $lineId, 'accepted_milli' => 1_000_000]],
+            ['idempotency_key' => $key],
+        );
+    };
+    [$results, $blocked] = stockRaceTwoWriters(
+        $poId, $receive('gr-race-1'), $receive('gr-race-2'), 'purchase_orders',
+    );
+
+    expect($blocked)->toBe([true, true])
+        ->and(collect($results)->filter(fn ($r) => $r === 'done')->count())->toBe(1)
+        ->and(DB::table('goods_receipts')->count())->toBe(1)
+        ->and(DB::table('stock_batches')->where('source_type', 'purchase')->count())->toBe(1)
+        ->and((int) DB::table('purchase_order_lines')->where('id', $lineId)->value('received_milli'))->toBe(1_000_000)
+        ->and(DB::table('purchase_orders')->where('id', $poId)->value('status'))->toBe('received');
+});
+
+test('concurrent same-key goods receipt posts exactly once', function () {
+    [, $branch, , $manager, $rice] = stockRaceWorld();
+    [$poId, $lineId] = purchasingRaceOrder($manager, $branch, $rice, 'samekey');
+    $managerId = $manager->id;
+    $receive = fn () => function () use ($managerId, $poId, $lineId) {
+        app(StockActions::class)->receivePurchaseOrder(
+            TenantMembership::query()->findOrFail($managerId),
+            PurchaseOrder::withoutTenantScope()->findOrFail($poId),
+            [['purchase_order_line_id' => $lineId, 'accepted_milli' => 400_000, 'damaged_milli' => 100_000]],
+            ['idempotency_key' => 'gr-race-same'],
+        );
+    };
+    [$results, $blocked] = stockRaceTwoWriters($poId, $receive(), $receive(), 'purchase_orders');
+
+    expect($blocked)->toBe([true, true])
+        ->and($results)->toBe(['done', 'done'])
+        ->and(DB::table('goods_receipts')->count())->toBe(1)
+        ->and(DB::table('stock_batches')->where('source_type', 'purchase')->count())->toBe(1)
+        ->and(DB::table('supplier_credit_ledger')->count())->toBe(1)
+        ->and((int) DB::table('purchase_order_lines')->where('id', $lineId)->value('received_milli'))->toBe(400_000);
+});
+
+test('concurrent goods receipt and PO cancel: exactly one wins', function () {
+    [, $branch, , $manager, $rice] = stockRaceWorld();
+    [$poId, $lineId] = purchasingRaceOrder($manager, $branch, $rice, 'cancel');
+    $managerId = $manager->id;
+    [$results, $blocked] = stockRaceTwoWriters($poId,
+        function () use ($managerId, $poId, $lineId) {
+            app(StockActions::class)->receivePurchaseOrder(
+                TenantMembership::query()->findOrFail($managerId),
+                PurchaseOrder::withoutTenantScope()->findOrFail($poId),
+                [['purchase_order_line_id' => $lineId, 'accepted_milli' => 1_000_000]],
+                ['idempotency_key' => 'gr-race-cancel-receive'],
+            );
+        },
+        function () use ($managerId, $poId) {
+            app(StockActions::class)->cancelPurchaseOrder(
+                TenantMembership::query()->findOrFail($managerId),
+                PurchaseOrder::withoutTenantScope()->findOrFail($poId),
+                ['idempotency_key' => 'gr-race-cancel', 'reason' => 'changed mind'],
+            );
+        },
+        'purchase_orders',
+    );
+
+    $status = DB::table('purchase_orders')->where('id', $poId)->value('status');
+    expect($blocked)->toBe([true, true])
+        ->and(collect($results)->filter(fn ($r) => $r === 'done')->count())->toBe(1);
+    if ($status === 'received') {
+        expect(DB::table('stock_batches')->where('source_type', 'purchase')->count())->toBe(1);
+    } else {
+        expect($status)->toBe('cancelled')
+            ->and(DB::table('stock_batches')->where('source_type', 'purchase')->count())->toBe(0)
+            ->and(DB::table('goods_receipts')->count())->toBe(0);
+    }
 });
