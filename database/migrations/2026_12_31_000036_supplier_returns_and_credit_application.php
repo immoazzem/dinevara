@@ -22,7 +22,14 @@ use Illuminate\Support\Facades\Schema;
  * are historical attribution with no foreign key, and
  * reversal_of_id likewise: an ON DELETE SET NULL / restrict
  * self-reference would fight the append-only guard and tenant
- * teardown, exactly as in migration 000035.
+ * teardown, exactly as in migration 000035. The credit
+ * ledger gains the same actor attribution: every grant,
+ * application and reversal records who posted it (damaged
+ * grants recorded before this migration keep a null actor;
+ * their goods receipt carries the attribution). A credit
+ * application settles a purchase order payable derived from
+ * the order's immutable line snapshots — never a
+ * caller-declared reference or amount.
  *
  * Rollback refuses once any return, credit application or
  * reversal evidence exists — dropping it would strand the
@@ -76,7 +83,9 @@ return new class extends Migration
             $table->bigInteger('payable_amount_paisa')->nullable();
             $table->unsignedBigInteger('reversal_of_id')->nullable();
             $table->string('reason')->nullable();
+            $table->unsignedBigInteger('actor_membership_id')->nullable(); // historical actor, no FK
             $table->index(['tenant_id', 'supplier_id', 'payable_reference']);
+            $table->index(['tenant_id', 'source_type', 'source_id']);
             $table->index('reversal_of_id');
         });
 
@@ -113,8 +122,9 @@ return new class extends Migration
         if (Schema::hasTable('supplier_credit_ledger') && Schema::hasColumn('supplier_credit_ledger', 'reversal_of_id')) {
             Schema::table('supplier_credit_ledger', function (Blueprint $table) {
                 $table->dropIndex(['tenant_id', 'supplier_id', 'payable_reference']);
+                $table->dropIndex(['tenant_id', 'source_type', 'source_id']);
                 $table->dropIndex(['reversal_of_id']);
-                $table->dropColumn(['payable_reference', 'payable_amount_paisa', 'reversal_of_id', 'reason']);
+                $table->dropColumn(['payable_reference', 'payable_amount_paisa', 'reversal_of_id', 'reason', 'actor_membership_id']);
             });
         }
     }
