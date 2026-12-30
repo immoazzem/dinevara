@@ -28,7 +28,15 @@ use Illuminate\Support\Facades\Schema;
  * change and lines only join a draft order, PO identity /
  * invoice / order-cancel evidence is write-once, and goods
  * receipts, receipt lines, the credit ledger and price
- * history are append-only.
+ * history are append-only. The line trigger locks the
+ * parent PO row before reading its status, so a bulk line
+ * insert/delete serializes against ordering (which locks
+ * the PO row) instead of passing on a stale draft snapshot
+ * and committing into an ordered order. Actor ids on this
+ * immutable evidence are historical attribution with no
+ * foreign key, like stock_movements: ON DELETE SET NULL
+ * would UPDATE the evidence and trip its guard trigger,
+ * making staff undeletable.
  *
  * Rollback refuses once purchasing evidence exists — any
  * goods receipt, credit-ledger or price-history row, any
@@ -67,9 +75,9 @@ return new class extends Migration
             // draft|ordered|partially_received|received|cancelled
             $table->string('status')->default('draft');
             $table->string('supplier_invoice_no')->nullable();
-            $table->foreignId('created_by_membership_id')->nullable()->constrained('tenant_memberships')->nullOnDelete();
-            $table->foreignId('ordered_by_membership_id')->nullable()->constrained('tenant_memberships')->nullOnDelete();
-            $table->foreignId('cancelled_by_membership_id')->nullable()->constrained('tenant_memberships')->nullOnDelete();
+            $table->unsignedBigInteger('created_by_membership_id')->nullable(); // historical actor, no FK (see docblock)
+            $table->unsignedBigInteger('ordered_by_membership_id')->nullable(); // historical actor, no FK (see docblock)
+            $table->unsignedBigInteger('cancelled_by_membership_id')->nullable(); // historical actor, no FK (see docblock)
             $table->timestamp('ordered_at')->nullable();
             $table->timestamp('cancelled_at')->nullable();
             $table->string('cancel_reason')->nullable();
@@ -114,7 +122,7 @@ return new class extends Migration
             $table->foreignId('branch_id')->constrained()->cascadeOnDelete();
             $table->foreignId('purchase_order_id')->constrained()->cascadeOnDelete();
             $table->foreignId('supplier_id')->constrained()->restrictOnDelete();
-            $table->foreignId('received_by_membership_id')->nullable()->constrained('tenant_memberships')->nullOnDelete();
+            $table->unsignedBigInteger('received_by_membership_id')->nullable(); // historical actor, no FK (see docblock)
             $table->timestamp('received_at');
             $table->string('supplier_invoice_no')->nullable();
             $table->string('idempotency_key');
@@ -165,12 +173,13 @@ return new class extends Migration
             $table->foreignId('supplier_id')->constrained()->restrictOnDelete();
             $table->bigInteger('unit_cost_micro');
             $table->timestamp('effective_at');
-            $table->foreignId('goods_receipt_id')->nullable()->constrained()->nullOnDelete();
+            $table->unsignedBigInteger('goods_receipt_id')->nullable(); // historical reference, no FK: SET NULL would trip the append-only guard
             // Correction rows reference the row they correct;
             // history itself is never updated or deleted.
             $table->unsignedBigInteger('correction_of_id')->nullable();
             $table->timestamps();
             $table->index(['tenant_id', 'ingredient_id', 'effective_at']);
+            $table->index('goods_receipt_id');
         });
         // Immutability at the database level, including bulk
         // query-builder writes that bypass Eloquent events.
@@ -179,9 +188,14 @@ return new class extends Migration
                 CREATE OR REPLACE FUNCTION guard_purchase_order_line_snapshot() RETURNS trigger AS $$
                 DECLARE
                     parent_status text;
+                    parent_ordered_at timestamp;
                 BEGIN
                     IF TG_OP = 'INSERT' THEN
-                        SELECT status INTO parent_status FROM purchase_orders WHERE id = NEW.purchase_order_id;
+                        -- Lock the parent first: ordering locks
+                        -- the PO row, so this serializes against
+                        -- it and re-reads the committed status
+                        -- instead of passing on a stale draft.
+                        SELECT status INTO parent_status FROM purchase_orders WHERE id = NEW.purchase_order_id FOR UPDATE;
                         IF parent_status IS NULL OR parent_status <> 'draft' THEN
                             RAISE EXCEPTION 'Purchase order lines can only be added to a draft purchase order.';
                         END IF;
@@ -201,8 +215,10 @@ return new class extends Migration
                         END IF;
                         RETURN NEW;
                     ELSE
-                        SELECT status INTO parent_status FROM purchase_orders WHERE id = OLD.purchase_order_id;
-                        IF parent_status IS NOT NULL AND parent_status NOT IN ('draft', 'cancelled') THEN
+                        SELECT status, ordered_at INTO parent_status, parent_ordered_at
+                        FROM purchase_orders WHERE id = OLD.purchase_order_id FOR UPDATE;
+                        IF parent_status IS NOT NULL
+                           AND (parent_status NOT IN ('draft', 'cancelled') OR parent_ordered_at IS NOT NULL) THEN
                             RAISE EXCEPTION 'Lines of an ordered purchase order cannot be deleted.';
                         END IF;
                         RETURN OLD;
@@ -283,6 +299,7 @@ return new class extends Migration
                 BEGIN SELECT RAISE(ABORT, 'Purchase order line snapshots are immutable.'); END");
             DB::statement("CREATE TRIGGER purchase_order_lines_snapshot_delete BEFORE DELETE ON purchase_order_lines
                 WHEN COALESCE((SELECT status FROM purchase_orders WHERE id = OLD.purchase_order_id), 'draft') NOT IN ('draft', 'cancelled')
+                  OR (SELECT ordered_at FROM purchase_orders WHERE id = OLD.purchase_order_id) IS NOT NULL
                 BEGIN SELECT RAISE(ABORT, 'Lines of an ordered purchase order cannot be deleted.'); END");
             DB::statement("CREATE TRIGGER purchase_orders_immutable_update BEFORE UPDATE ON purchase_orders
                 WHEN NEW.tenant_id IS NOT OLD.tenant_id
