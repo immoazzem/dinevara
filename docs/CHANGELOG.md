@@ -1,5 +1,23 @@
 # Changelog
 
+## 2026-12-31 — PR #51 residual P1 (branch authorisation on reversals, no merge)
+
+- `reverseSupplierCredit` now authorises against the
+  entry's source branch, like every other purchasing
+  action: a damaged grant belongs to its receipt's branch,
+  a return grant to its return's branch, an application to
+  its payable order's branch (a reversal resolves through
+  the entry it reverses). A manager pinned to another
+  branch can no longer reverse this branch's grants or
+  applications, nor replay a reversal key to read the entry
+  back — the check runs before the replay lookup. Entries
+  with no resolvable source branch fail closed for
+  branch-assigned actors; tenant-wide purchasing staff keep
+  tenant-level authority. Sibling sweep: supplier
+  create/activate are tenant-wide (suppliers have no
+  branch); PO create/order/cancel, receipt, return and
+  credit application already branch-check.
+
 ## 2026-12-31 — PR #51 corrective (Nila P1/P2, no merge)
 
 - Payable is system-derived, never caller-declared:

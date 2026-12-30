@@ -1,5 +1,20 @@
 # Current State
 
+Updated: 2026-12-31 (PR #51 residual P1, no merge: credit
+reversal is branch-authorised by the entry's source branch
+— damaged grant via its receipt, return grant via its
+return, application via its payable order, reversal via
+the entry it reverses — checked before the replay lookup,
+so a manager pinned to another branch cannot reverse this
+branch's grants/applications or replay a reversal key to
+read it back. Unresolvable source evidence fails closed
+for branch-assigned actors; tenant-wide purchasing staff
+keep tenant-level authority. Sibling sweep: supplier
+create/activate are tenant-wide (no branch on suppliers);
+PO create/order/cancel, receipt, return and application
+already branch-check. Parent uploads PR #51 + Nila
+re-review; MH merge approval still required)
+
 Updated: 2026-12-31 (PR #51 corrective, Nila P1/P2, no
 merge: credit application no longer trusts a caller-declared
 payable — applySupplierCredit takes the purchase order
