@@ -1,5 +1,67 @@
 # Current State
 
+Updated: 2026-12-29 (PR #46 residuals, no merge: expiry sweep
+is restricted to gated due-only batches — snapshot and locked
+query both require branch-local expiry already passed, and the
+locked query only touches snapshot ingredients, so a due batch
+for an ingredient appearing after the snapshot waits for the
+next sweep instead of being locked ungated (concurrent sweeps
+with disjoint stale snapshots could deadlock), and not-yet-due
+batches are never locked; genuine PG races prove both.
+Registry backfill (migration 000030) classifies movement keys
+by writing action — expiry write-off spoilage is
+`expiry_writeoff`, shortage_resolution movements are
+`shortage_resolution` — so legacy replays still match, and
+legacy external `serve:`-prefixed keys on batches/movements/
+resolutions are not backfilled, so they cannot block a future
+internal serve deduction. Parent uploads PR #46 + Nila
+re-review; MH merge approval still required)
+
+Updated: 2026-12-29 (PR #46 corrective, Nila findings fixed
+in scope, no merge: shortage allocate-resolution now writes
+StockAllocation rows (topping up a same-batch row) so
+allocations reconcile to deduction total cost and the batch
+ledger; canonical lock order everywhere is registry claim ->
+ingredient gates -> shortage -> deduction -> batches ->
+movements — expiry sweep takes gates before batch locks and
+serve takes gates before the deduction lock, concurrent
+resolutions serialise exactly-once; generic FEFO spoilage
+with reason expiry/expired is rejected, expiry write-off
+requires reason expiry and an actually-expired batch;
+migration 000030 adds the tenant idempotency registry across
+receipt/movement/expiry-writeoff/resolution/serve actions
+(backfilled, serve: prefix reserved), cross-action key reuse
+conflicts even concurrently; write-off thresholds are
+tenant-configurable settings (inventory.waste_threshold_paisa
+/ inventory.manager_writeoff_ceiling_paisa, branch override,
+BDT 500/5,000 defaults) and the expiry sweep is scheduled
+hourly via inventory:mark-expired-batches; migration 000029
+rollback drops its indexes before columns so SQLite rollback
+works. Parent uploads PR #46 + Nila re-review; MH merge
+approval still required)
+
+Updated: 2026-12-29 (P3-02b waste/spoilage, expiry write-off
+and shortage resolution, plan 4.1-4.3, after P3-02a merged
+9750f30: migration 000029 adds movement idempotency/group and
+shortage resolution fields. recordMovement FEFO-allocates
+waste/spoilage at recording time, insufficient stock rejects
+whole with no shortage record; value authority per plan 11.2
+(BDT 500 operational threshold for movements.record roles
+incl. cashier/kitchen, inventory.writeoff above it, BDT 5,000
+manager ceiling, owner above); served-item waste is one
+informational zero-quantity movement linked to the deduction,
+never re-deducts. Expiry write-off targets the actual expired
+batch at preserved remaining value; markExpiredBatches is the
+idempotent daily sweep (no movement). Shortage resolution is
+explicit manager/owner: accept variance (zero movement, no
+stock touched) or allocate later FEFO stock via
+shortage_resolution correcting movements completing the
+deduction actual cost/status; later receipts never
+auto-resolve. All writes tenant-idempotent with payload-hash
+conflict rejection, ingredient gates + batch locks serialise
+against serves. No UI/counts/transfers/low-stock alerts yet —
+later P3-02 slices. Parent branch/PR/Nila; no merge)
+
 Updated: 2026-12-29 (PR #45 narrow P2 round, Nila CHANGES
 REQUIRED at ef36557 — fixed in scope, no merge: KDS strict
 stock block is now visible on the board — advance/serve-all

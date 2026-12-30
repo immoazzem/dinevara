@@ -9,8 +9,8 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
 /**
  * Uncovered deduction quantity (plan 4.1): preserved and
  * reported, never silently clamped. A later receipt does not
- * auto-resolve it; resolution is a manager action in a later
- * slice.
+ * auto-resolve it; resolution is an explicit manager action
+ * (accept variance or allocate later stock, plan 4.1).
  *
  * @property int $ingredient_id
  * @property int $quantity_milli
@@ -23,6 +23,7 @@ class StockShortage extends Model
     protected $fillable = [
         'tenant_id', 'branch_id', 'deduction_id', 'ingredient_id', 'quantity_milli',
         'status', 'resolved_by_movement_id', 'resolved_by_membership_id', 'resolved_at',
+        'resolution_mode', 'resolution_reason', 'resolution_idempotency_key', 'resolution_payload_hash',
     ];
 
     protected function casts(): array
