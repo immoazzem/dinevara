@@ -1,5 +1,22 @@
 # Current State
 
+Updated: 2026-12-30 (PR #47 P2 residuals, no merge: expiry
+during a receipt — after the pre-receipt evaluation, while the
+batch insert waits — no longer masks the low-stock crossing.
+Post-receipt evaluation runs excluding then including the new
+batch at one shared instant, so the crossing opens then closes
+(or stays open exactly on the point); genuine PG race stalls
+the insert on an FK key-share against a locked ingredient row
+(pg_blocking_pids) while the old batch expires. Expiry sweep
+passes are bounded per branch
+(MAX_EXPIRY_SWEEP_PASSES_PER_BRANCH = 10) so continuous
+expiries cannot starve later branches; remainder waits for the
+next hourly sweep, and the sequential-branch / withoutOverlapping
+caveat is documented in code — marking/alerts may delay at very
+large branch counts, allocation/availability stay correct.
+Parent uploads PR #47 + Nila re-review; MH merge approval
+still required)
+
 Updated: 2026-12-30 (PR #47 P2 corrective, no merge: expiry
 crossings by the clock alone are no longer missed — receipt
 evaluates the pre-receipt state under the gate before its

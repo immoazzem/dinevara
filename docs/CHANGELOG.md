@@ -1,5 +1,25 @@
 # Changelog
 
+## 2026-12-30 — PR #47 P2 residuals (Nila review)
+
+- Expiry during a receipt: stock expiring after the
+  pre-receipt evaluation (e.g. while the batch insert waits on
+  an FK key-share) no longer has its low-stock crossing masked
+  by the restoring quantity. Post-receipt evaluation runs
+  excluding then including the new batch at one shared
+  instant — open then close, or stay open exactly on the
+  point. Genuine PostgreSQL race proves it with an ingredient
+  row lock and pg_blocking_pids.
+- Expiry sweep passes bounded per branch
+  (`MAX_EXPIRY_SWEEP_PASSES_PER_BRANCH = 10`): a continuous
+  stream of expiries in one branch cannot starve later
+  branches in the hourly run; the remainder waits for the next
+  sweep. Sequential-branch caveat documented: at very large
+  branch counts a run can exceed the hour and
+  `withoutOverlapping` skips the next run — marking and
+  sweep-opened alerts delay, allocation/availability remain
+  correct because they re-check expiry themselves.
+
 ## 2026-12-30 — PR #47 P2 corrective (Nila review)
 
 - Expiry crossing before a receipt is recorded: receipt
