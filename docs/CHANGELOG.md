@@ -1,5 +1,23 @@
 # Changelog
 
+## 2026-12-30 — PR #50 T3 test-isolation fix (no merge)
+
+- Root-caused the recurring Phase2c CI flake ("Table T3
+  already has an active session"): the shared-table loyalty
+  test took `DiningTable::where(branch)->firstOrFail()` with
+  no ORDER BY from a seeded floor where T3/T5 already have
+  active sessions. PostgreSQL row order is unspecified, and
+  full-suite heap churn (committed/deleted concurrency rows)
+  intermittently returned occupied T3. Reproduced
+  deterministically on PG by churning the free tables' row
+  versions and forcing a seq scan (picked T3, active).
+- The test now creates its own dedicated table. Sibling
+  unordered table picks fixed the same way: Livewire-update
+  T3 scoped to dhaka-darbar/main, POS T1 scoped to its
+  branch and ordered, reservation waitlist pick ordered.
+  Remaining table picks already use name + ORDER BY id or
+  create their own table. Test-only; no app code changes.
+
 ## 2026-12-30 — P3-03a suppliers & purchases (plan 5)
 
 - Migration 000035: `suppliers`, `purchase_orders` +

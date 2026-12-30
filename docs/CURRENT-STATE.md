@@ -1,5 +1,17 @@
 # Current State
 
+Updated: 2026-12-30 (PR #50 T3 test-isolation fix, no
+merge: the recurring Phase2c "Table T3 already has an
+active session" CI flake was the shared-table loyalty test
+picking a seeded table with an unordered firstOrFail() —
+ScreenshotSeeder leaves T3/T5 occupied and PostgreSQL
+guarantees no row order without ORDER BY, so full-suite
+heap churn intermittently returned T3. The test now owns a
+dedicated table; sibling table picks scoped/ordered
+(Livewire T3 to dhaka-darbar/main, POS T1 to its branch,
+waitlist pick ordered). Test-only change, no app code.
+Parent uploads PR #50; MH merge approval still required)
+
 Updated: 2026-12-30 (P3-03a suppliers & purchases, plan 5,
 after transfers merged: migration 000035 adds suppliers,
 purchase_orders/lines (immutable unit-price snapshots, exact
