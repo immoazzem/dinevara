@@ -1,5 +1,24 @@
 # Current State
 
+Updated: 2026-12-31 (PR #50 corrective, Nila P1/P2, no
+merge: PO snapshots and purchasing evidence are immutable
+at model and database level — line snapshot fields never
+change, lines only join a draft order with a line value
+equal to the snapshot arithmetic, PO identity/invoice/
+order-cancel evidence is write-once (invoice fills in once
+at first receipt), and goods receipts/lines, the supplier
+credit ledger and price history are append-only including
+bulk writes. Migration 000035 rollback now refuses while
+any receipt/credit/price-history/purchase-batch evidence
+or ever-ordered PO exists, instead of destroying the
+duplicate-prevention evidence while received stock
+survives; draft/never-ordered-cancelled paperwork rolls
+back and re-applies. Draft creation replay returns the
+original after supplier/ingredient deactivation (activity
+checks moved after the replay lookup); ordering re-checks
+ingredient activity like the supplier's. Parent uploads
+PR #50 + Nila re-review; MH merge approval still required)
+
 Updated: 2026-12-30 (PR #50 T3 test-isolation fix, no
 merge: the recurring Phase2c "Table T3 already has an
 active session" CI flake was the shared-table loyalty test

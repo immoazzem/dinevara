@@ -1,5 +1,36 @@
 # Changelog
 
+## 2026-12-31 — PR #50 corrective (Nila P1/P2, no merge)
+
+- Immutable PO snapshots enforced, not just documented:
+  model guards plus migration 000035 database triggers
+  (PostgreSQL + SQLite) refuse snapshot tampering and bulk
+  writes — PO line tenant/order/ingredient/ordered
+  quantity/unit price/line value never change, lines only
+  join a draft order and their value must equal the
+  snapshot arithmetic, PO identity is fixed and
+  invoice/order/cancel evidence is write-once (the invoice
+  still fills in once at first receipt), and goods
+  receipts, receipt lines, the supplier credit ledger and
+  purchase price history are append-only. Supplier
+  name/contact/active stay editable; cumulative
+  received/damaged quantities still move via receipts.
+- Populated rollback of 000035 refuses while any goods
+  receipt, credit-ledger or price-history row, purchase
+  batch, or ever-ordered purchase order (including
+  cancelled after ordering) exists: dropping the tables
+  would destroy invoice/idempotency duplicate evidence and
+  the credit balance while received batches/movements
+  survive pointing at receipt ids a re-apply would reuse.
+  Draft / never-ordered cancelled paperwork and suppliers
+  alone roll back and re-apply cleanly.
+- Draft creation replay returns the original draft after
+  the supplier or an ingredient is deactivated — activity
+  checks now run after the replay lookup, inside the
+  transaction, like the manual-receipt rule. Ordering a
+  draft re-checks ingredient activity as well as the
+  supplier's.
+
 ## 2026-12-30 — PR #50 T3 test-isolation fix (no merge)
 
 - Root-caused the recurring Phase2c CI flake ("Table T3
