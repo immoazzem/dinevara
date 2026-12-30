@@ -1,5 +1,30 @@
 # Changelog
 
+## 2026-12-30 — P3-03a suppliers & purchases (plan 5)
+
+- Migration 000035: `suppliers`, `purchase_orders` +
+  `purchase_order_lines` (immutable unit-price snapshots,
+  exact line values, cumulative accepted/damaged),
+  `goods_receipts` + `goods_receipt_lines`,
+  `supplier_credit_ledger`, append-only
+  `purchase_price_history`.
+- Draft → ordered (active supplier required) → partial
+  receipts → received, status derived from cumulative
+  accepted quantities; cancel only before any receipt.
+  Accepted goods create batches at cumulative proportional
+  value against the snapshot (partial receipts reconcile to
+  the line value exactly); damaged goods never enter stock
+  and grant supplier credit valued from the snapshot, and a
+  replacement delivery fills the accepted quantity.
+  Over-receipt beyond the tenant tolerance (default 0%)
+  rejects the whole delivery unchanged.
+- Duplicate prevention: tenant idempotency keys per action
+  in the cross-action registry; (supplier, invoice) unique
+  on purchase orders, partial receipts share the PO invoice.
+  `purchasing.orders.manage` / `purchasing.view` added
+  (owner/manager; accountant read-only). Returns and credit
+  application follow in P3-03b; no UI yet.
+
 ## 2026-12-30 — PR #49 residual P1s (no merge)
 
 - Transfer cancel value classification: the reversal

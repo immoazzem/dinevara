@@ -1,5 +1,25 @@
 # Current State
 
+Updated: 2026-12-30 (P3-03a suppliers & purchases, plan 5,
+after transfers merged: migration 000035 adds suppliers,
+purchase_orders/lines (immutable unit-price snapshots, exact
+line values), goods_receipts/lines, supplier_credit_ledger
+and append-only purchase_price_history. Draft PO moves
+nothing; ordering requires an active supplier; partial
+receipts create one batch per line at cumulative
+proportional value against the snapshot with receipt
+movements, price-history rows and paired low-stock
+evaluation; damaged goods never enter stock and grant
+supplier credit from the snapshot (balance derivable from
+the ledger); a replacement delivery fills the accepted
+quantity. Over-receipt beyond the tenant tolerance
+(purchasing.over_receipt_tolerance_bp, default 0%) rejects
+whole. (Supplier, invoice) unique on POs; partial receipts
+share the PO invoice. purchasing.orders.manage /
+purchasing.view added (owner/manager, accountant read-only).
+Returns and credit application are P3-03b; no UI yet.
+Parent branch/PR/Nila; no merge)
+
 Updated: 2026-12-30 (PR #49 residual P1s, no merge:
 transfer cancel classification is exact — the reversal
 transfer_in carries the originally allocated paisa so the
