@@ -2,6 +2,7 @@
 
 use Illuminate\Database\Migrations\Migration;
 use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 
 /**
@@ -13,7 +14,8 @@ use Illuminate\Support\Facades\Schema;
  * destination batch per allocation preserving that batch's
  * individual cost, expiry and allocated paisa value exactly.
  * Cancelling before receipt reverses the allocations back
- * onto the source batches.
+ * onto the source batches, restoring each batch's cumulative
+ * valuation position.
  *
  * Double-deduction prevention: allocations are unique per
  * (transfer_line, source_batch) and destination batches carry
@@ -108,13 +110,27 @@ return new class extends Migration
 
     public function down(): void
     {
+        // Transfer tables first: on a populated database the
+        // allocations' batch FKs (and destination batches'
+        // source_batch_id self-reference) otherwise block the
+        // stock_batches rebuild SQLite needs to drop the link
+        // columns — FK constraint failed on drop table.
+        Schema::dropIfExists('stock_transfer_allocations');
+        Schema::dropIfExists('stock_transfer_lines');
+        Schema::dropIfExists('stock_transfers');
+        if (DB::connection()->getDriverName() === 'sqlite') {
+            // Dropping the FK link column rebuilds
+            // stock_batches; populated movement/batch rows
+            // referencing it would fail the rebuild's drop
+            // table. Defer FK enforcement to commit: by then
+            // the rebuilt table stands under the same name
+            // with the same ids, so every reference resolves.
+            DB::statement('PRAGMA defer_foreign_keys = ON');
+        }
         Schema::table('stock_batches', function (Blueprint $table) {
             $table->dropUnique(['transfer_allocation_id']);
             $table->dropConstrainedForeignId('source_batch_id');
             $table->dropColumn('transfer_allocation_id');
         });
-        Schema::dropIfExists('stock_transfer_allocations');
-        Schema::dropIfExists('stock_transfer_lines');
-        Schema::dropIfExists('stock_transfers');
     }
 };
