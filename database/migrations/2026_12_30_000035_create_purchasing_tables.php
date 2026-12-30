@@ -2,6 +2,7 @@
 
 use Illuminate\Database\Migrations\Migration;
 use Illuminate\Database\Schema\Blueprint;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 
 /**
@@ -21,10 +22,25 @@ use Illuminate\Support\Facades\Schema;
  * invoice number of their PO; partial receipts against one
  * invoice share it, a different PO claiming it conflicts.
  *
- * Rollback drops only the purchasing tables: batches and
- * movements created by receipts stand on their own (source
- * link is a plain id), so populated rollback loses the
- * purchasing paperwork, never physical stock.
+ * Snapshots and evidence are immutable at the database
+ * level too (triggers below), including bulk writes that
+ * bypass the Eloquent model guards: PO line snapshots never
+ * change and lines only join a draft order, PO identity /
+ * invoice / order-cancel evidence is write-once, and goods
+ * receipts, receipt lines, the credit ledger and price
+ * history are append-only.
+ *
+ * Rollback refuses once purchasing evidence exists — any
+ * goods receipt, credit-ledger or price-history row, any
+ * purchase batch, or any PO that was ever ordered (including
+ * cancelled after ordering). Dropping the tables then would
+ * destroy the duplicate-prevention evidence (supplier
+ * invoice uniqueness, idempotency keys, credit balance)
+ * while received batches/movements survive pointing at
+ * receipt ids a re-apply would reuse for unrelated rows, so
+ * the same delivery could be received twice. Draft /
+ * never-ordered cancelled paperwork and suppliers alone
+ * roll back and re-apply cleanly.
  */
 return new class extends Migration
 {
@@ -156,10 +172,175 @@ return new class extends Migration
             $table->timestamps();
             $table->index(['tenant_id', 'ingredient_id', 'effective_at']);
         });
+        // Immutability at the database level, including bulk
+        // query-builder writes that bypass Eloquent events.
+        if (DB::connection()->getDriverName() === 'pgsql') {
+            DB::statement(<<<'SQL'
+                CREATE OR REPLACE FUNCTION guard_purchase_order_line_snapshot() RETURNS trigger AS $$
+                DECLARE
+                    parent_status text;
+                BEGIN
+                    IF TG_OP = 'INSERT' THEN
+                        SELECT status INTO parent_status FROM purchase_orders WHERE id = NEW.purchase_order_id;
+                        IF parent_status IS NULL OR parent_status <> 'draft' THEN
+                            RAISE EXCEPTION 'Purchase order lines can only be added to a draft purchase order.';
+                        END IF;
+                        IF NEW.ordered_milli <= 0 OR NEW.unit_price_micro < 0
+                           OR NEW.line_value_paisa <> floor((NEW.ordered_milli::numeric * NEW.unit_price_micro::numeric + 500000000) / 1000000000) THEN
+                            RAISE EXCEPTION 'Purchase order line value must equal its immutable price snapshot.';
+                        END IF;
+                        RETURN NEW;
+                    ELSIF TG_OP = 'UPDATE' THEN
+                        IF NEW.tenant_id IS DISTINCT FROM OLD.tenant_id
+                           OR NEW.purchase_order_id IS DISTINCT FROM OLD.purchase_order_id
+                           OR NEW.ingredient_id IS DISTINCT FROM OLD.ingredient_id
+                           OR NEW.ordered_milli IS DISTINCT FROM OLD.ordered_milli
+                           OR NEW.unit_price_micro IS DISTINCT FROM OLD.unit_price_micro
+                           OR NEW.line_value_paisa IS DISTINCT FROM OLD.line_value_paisa THEN
+                            RAISE EXCEPTION 'Purchase order line snapshots are immutable.';
+                        END IF;
+                        RETURN NEW;
+                    ELSE
+                        SELECT status INTO parent_status FROM purchase_orders WHERE id = OLD.purchase_order_id;
+                        IF parent_status IS NOT NULL AND parent_status NOT IN ('draft', 'cancelled') THEN
+                            RAISE EXCEPTION 'Lines of an ordered purchase order cannot be deleted.';
+                        END IF;
+                        RETURN OLD;
+                    END IF;
+                END;
+                $$ LANGUAGE plpgsql
+                SQL);
+            DB::statement('CREATE TRIGGER purchase_order_lines_snapshot_guard BEFORE INSERT OR UPDATE OR DELETE ON purchase_order_lines FOR EACH ROW EXECUTE FUNCTION guard_purchase_order_line_snapshot()');
+            DB::statement(<<<'SQL'
+                CREATE OR REPLACE FUNCTION guard_purchase_order_immutable() RETURNS trigger AS $$
+                BEGIN
+                    IF TG_OP = 'DELETE' THEN
+                        IF OLD.status NOT IN ('draft', 'cancelled') OR OLD.ordered_at IS NOT NULL THEN
+                            RAISE EXCEPTION 'An ordered purchase order cannot be deleted.';
+                        END IF;
+                        RETURN OLD;
+                    END IF;
+                    IF NEW.tenant_id IS DISTINCT FROM OLD.tenant_id
+                       OR NEW.branch_id IS DISTINCT FROM OLD.branch_id
+                       OR NEW.supplier_id IS DISTINCT FROM OLD.supplier_id
+                       OR NEW.created_by_membership_id IS DISTINCT FROM OLD.created_by_membership_id
+                       OR NEW.create_idempotency_key IS DISTINCT FROM OLD.create_idempotency_key
+                       OR NEW.create_payload_hash IS DISTINCT FROM OLD.create_payload_hash
+                       OR (OLD.supplier_invoice_no IS NOT NULL AND NEW.supplier_invoice_no IS DISTINCT FROM OLD.supplier_invoice_no)
+                       OR (OLD.ordered_by_membership_id IS NOT NULL AND NEW.ordered_by_membership_id IS DISTINCT FROM OLD.ordered_by_membership_id)
+                       OR (OLD.ordered_at IS NOT NULL AND NEW.ordered_at IS DISTINCT FROM OLD.ordered_at)
+                       OR (OLD.order_idempotency_key IS NOT NULL AND NEW.order_idempotency_key IS DISTINCT FROM OLD.order_idempotency_key)
+                       OR (OLD.order_payload_hash IS NOT NULL AND NEW.order_payload_hash IS DISTINCT FROM OLD.order_payload_hash)
+                       OR (OLD.cancelled_by_membership_id IS NOT NULL AND NEW.cancelled_by_membership_id IS DISTINCT FROM OLD.cancelled_by_membership_id)
+                       OR (OLD.cancelled_at IS NOT NULL AND NEW.cancelled_at IS DISTINCT FROM OLD.cancelled_at)
+                       OR (OLD.cancel_reason IS NOT NULL AND NEW.cancel_reason IS DISTINCT FROM OLD.cancel_reason)
+                       OR (OLD.cancel_idempotency_key IS NOT NULL AND NEW.cancel_idempotency_key IS DISTINCT FROM OLD.cancel_idempotency_key)
+                       OR (OLD.cancel_payload_hash IS NOT NULL AND NEW.cancel_payload_hash IS DISTINCT FROM OLD.cancel_payload_hash) THEN
+                        RAISE EXCEPTION 'Purchase order identity and evidence are immutable.';
+                    END IF;
+                    RETURN NEW;
+                END;
+                $$ LANGUAGE plpgsql
+                SQL);
+            DB::statement('CREATE TRIGGER purchase_orders_immutable_guard BEFORE UPDATE OR DELETE ON purchase_orders FOR EACH ROW EXECUTE FUNCTION guard_purchase_order_immutable()');
+            DB::statement(<<<'SQL'
+                CREATE OR REPLACE FUNCTION guard_purchasing_append_only() RETURNS trigger AS $$
+                BEGIN
+                    RAISE EXCEPTION '% is append-only purchasing evidence.', TG_TABLE_NAME;
+                END;
+                $$ LANGUAGE plpgsql
+                SQL);
+            foreach (['goods_receipts', 'goods_receipt_lines', 'supplier_credit_ledger', 'purchase_price_history'] as $table) {
+                DB::statement("CREATE TRIGGER {$table}_append_only BEFORE UPDATE OR DELETE ON {$table} FOR EACH ROW EXECUTE FUNCTION guard_purchasing_append_only()");
+            }
+            DB::statement(<<<'SQL'
+                CREATE OR REPLACE FUNCTION guard_supplier_identity() RETURNS trigger AS $$
+                BEGIN
+                    IF NEW.tenant_id IS DISTINCT FROM OLD.tenant_id
+                       OR NEW.idempotency_key IS DISTINCT FROM OLD.idempotency_key
+                       OR NEW.payload_hash IS DISTINCT FROM OLD.payload_hash THEN
+                        RAISE EXCEPTION 'Supplier identity is immutable.';
+                    END IF;
+                    RETURN NEW;
+                END;
+                $$ LANGUAGE plpgsql
+                SQL);
+            DB::statement('CREATE TRIGGER suppliers_identity_guard BEFORE UPDATE ON suppliers FOR EACH ROW EXECUTE FUNCTION guard_supplier_identity()');
+        } else {
+            DB::statement("CREATE TRIGGER purchase_order_lines_snapshot_insert BEFORE INSERT ON purchase_order_lines
+                WHEN COALESCE((SELECT status FROM purchase_orders WHERE id = NEW.purchase_order_id), '') <> 'draft'
+                  OR NEW.ordered_milli <= 0 OR NEW.unit_price_micro < 0
+                  OR (NEW.ordered_milli <= 4000000000 AND NEW.unit_price_micro <= 2000000000
+                      AND NEW.line_value_paisa <> (NEW.ordered_milli * NEW.unit_price_micro + 500000000) / 1000000000)
+                BEGIN SELECT RAISE(ABORT, 'Purchase order line snapshots are immutable.'); END");
+            DB::statement("CREATE TRIGGER purchase_order_lines_snapshot_update BEFORE UPDATE ON purchase_order_lines
+                WHEN NEW.tenant_id IS NOT OLD.tenant_id
+                  OR NEW.purchase_order_id IS NOT OLD.purchase_order_id
+                  OR NEW.ingredient_id IS NOT OLD.ingredient_id
+                  OR NEW.ordered_milli IS NOT OLD.ordered_milli
+                  OR NEW.unit_price_micro IS NOT OLD.unit_price_micro
+                  OR NEW.line_value_paisa IS NOT OLD.line_value_paisa
+                BEGIN SELECT RAISE(ABORT, 'Purchase order line snapshots are immutable.'); END");
+            DB::statement("CREATE TRIGGER purchase_order_lines_snapshot_delete BEFORE DELETE ON purchase_order_lines
+                WHEN COALESCE((SELECT status FROM purchase_orders WHERE id = OLD.purchase_order_id), 'draft') NOT IN ('draft', 'cancelled')
+                BEGIN SELECT RAISE(ABORT, 'Lines of an ordered purchase order cannot be deleted.'); END");
+            DB::statement("CREATE TRIGGER purchase_orders_immutable_update BEFORE UPDATE ON purchase_orders
+                WHEN NEW.tenant_id IS NOT OLD.tenant_id
+                  OR NEW.branch_id IS NOT OLD.branch_id
+                  OR NEW.supplier_id IS NOT OLD.supplier_id
+                  OR NEW.created_by_membership_id IS NOT OLD.created_by_membership_id
+                  OR NEW.create_idempotency_key IS NOT OLD.create_idempotency_key
+                  OR NEW.create_payload_hash IS NOT OLD.create_payload_hash
+                  OR (OLD.supplier_invoice_no IS NOT NULL AND NEW.supplier_invoice_no IS NOT OLD.supplier_invoice_no)
+                  OR (OLD.ordered_by_membership_id IS NOT NULL AND NEW.ordered_by_membership_id IS NOT OLD.ordered_by_membership_id)
+                  OR (OLD.ordered_at IS NOT NULL AND NEW.ordered_at IS NOT OLD.ordered_at)
+                  OR (OLD.order_idempotency_key IS NOT NULL AND NEW.order_idempotency_key IS NOT OLD.order_idempotency_key)
+                  OR (OLD.order_payload_hash IS NOT NULL AND NEW.order_payload_hash IS NOT OLD.order_payload_hash)
+                  OR (OLD.cancelled_by_membership_id IS NOT NULL AND NEW.cancelled_by_membership_id IS NOT OLD.cancelled_by_membership_id)
+                  OR (OLD.cancelled_at IS NOT NULL AND NEW.cancelled_at IS NOT OLD.cancelled_at)
+                  OR (OLD.cancel_reason IS NOT NULL AND NEW.cancel_reason IS NOT OLD.cancel_reason)
+                  OR (OLD.cancel_idempotency_key IS NOT NULL AND NEW.cancel_idempotency_key IS NOT OLD.cancel_idempotency_key)
+                  OR (OLD.cancel_payload_hash IS NOT NULL AND NEW.cancel_payload_hash IS NOT OLD.cancel_payload_hash)
+                BEGIN SELECT RAISE(ABORT, 'Purchase order identity and evidence are immutable.'); END");
+            DB::statement("CREATE TRIGGER purchase_orders_immutable_delete BEFORE DELETE ON purchase_orders
+                WHEN OLD.status NOT IN ('draft', 'cancelled') OR OLD.ordered_at IS NOT NULL
+                BEGIN SELECT RAISE(ABORT, 'An ordered purchase order cannot be deleted.'); END");
+            foreach (['goods_receipts', 'goods_receipt_lines', 'supplier_credit_ledger', 'purchase_price_history'] as $table) {
+                DB::statement("CREATE TRIGGER {$table}_append_only_update BEFORE UPDATE ON {$table}
+                    BEGIN SELECT RAISE(ABORT, '{$table} is append-only purchasing evidence.'); END");
+                DB::statement("CREATE TRIGGER {$table}_append_only_delete BEFORE DELETE ON {$table}
+                    BEGIN SELECT RAISE(ABORT, '{$table} is append-only purchasing evidence.'); END");
+            }
+            DB::statement("CREATE TRIGGER suppliers_identity_guard BEFORE UPDATE ON suppliers
+                WHEN NEW.tenant_id IS NOT OLD.tenant_id
+                  OR NEW.idempotency_key IS NOT OLD.idempotency_key
+                  OR NEW.payload_hash IS NOT OLD.payload_hash
+                BEGIN SELECT RAISE(ABORT, 'Supplier identity is immutable.'); END");
+        }
     }
 
     public function down(): void
     {
+        // Destructive-rollback guard, before anything drops:
+        // purchasing evidence (receipts, credit, price
+        // history, purchase batches, ever-ordered POs) must
+        // not be destroyed while the stock and movements it
+        // explains survive — duplicate deliveries/invoices
+        // and id-reuse evidence corruption would follow.
+        $evidence = (Schema::hasTable('goods_receipts') && DB::table('goods_receipts')->exists())
+            || (Schema::hasTable('supplier_credit_ledger') && DB::table('supplier_credit_ledger')->exists())
+            || (Schema::hasTable('purchase_price_history') && DB::table('purchase_price_history')->exists())
+            || (Schema::hasTable('purchase_orders') && DB::table('purchase_orders')
+                ->where(fn ($q) => $q->whereNotIn('status', ['draft', 'cancelled'])->orWhereNotNull('ordered_at'))
+                ->exists())
+            || (Schema::hasTable('stock_batches') && DB::table('stock_batches')
+                ->where('source_type', 'purchase')->exists());
+        if ($evidence) {
+            throw new RuntimeException(
+                'Cannot roll back purchasing while receipt, credit, price-history or ordered purchase-order evidence exists: '
+                .'dropping it would destroy duplicate-prevention evidence while received stock survives.'
+            );
+        }
         Schema::dropIfExists('purchase_price_history');
         Schema::dropIfExists('supplier_credit_ledger');
         Schema::dropIfExists('goods_receipt_lines');
@@ -167,5 +348,12 @@ return new class extends Migration
         Schema::dropIfExists('purchase_order_lines');
         Schema::dropIfExists('purchase_orders');
         Schema::dropIfExists('suppliers');
+        if (DB::connection()->getDriverName() === 'pgsql') {
+            // Triggers dropped with their tables above.
+            DB::statement('DROP FUNCTION IF EXISTS guard_purchase_order_line_snapshot()');
+            DB::statement('DROP FUNCTION IF EXISTS guard_purchase_order_immutable()');
+            DB::statement('DROP FUNCTION IF EXISTS guard_purchasing_append_only()');
+            DB::statement('DROP FUNCTION IF EXISTS guard_supplier_identity()');
+        }
     }
 };
