@@ -796,6 +796,11 @@ class StockActions
                     if (! hash_equals((string) $replay->open_payload_hash, $payloadHash)) {
                         throw ValidationException::withMessages(['idempotency_key' => 'This key was already used for a different count.']);
                     }
+                    // A clock-only expiry crossing since the
+                    // original open is recorded, not masked.
+                    foreach ($ids as $ingredientId) {
+                        $this->evaluateLowStockAlert($branch, $ingredientId);
+                    }
 
                     return $replay->load('lines');
                 }
@@ -829,6 +834,10 @@ class StockActions
                             ->max('id'),
                         'active_key' => $branch->id.':'.$ingredientId,
                     ]);
+                }
+
+                foreach ($ids as $ingredientId) {
+                    $this->evaluateLowStockAlert($branch, $ingredientId);
                 }
 
                 return $count->load('lines');
@@ -895,6 +904,10 @@ class StockActions
             if ($locked->status !== 'open') {
                 if ($locked->submit_idempotency_key === $attrs['idempotency_key']
                     && hash_equals((string) $locked->submit_payload_hash, $payloadHash)) {
+                    foreach ($ingredientIds as $ingredientId) {
+                        $this->evaluateLowStockAlert($branch, (int) $ingredientId);
+                    }
+
                     return $locked->load('lines');
                 }
                 throw ValidationException::withMessages(['count' => 'This count is no longer open for submission.']);
@@ -937,6 +950,9 @@ class StockActions
                 'returned_for_rereview_at' => null,
                 'version' => $locked->version + 1,
             ])->save();
+            foreach ($ingredientIds as $ingredientId) {
+                $this->evaluateLowStockAlert($branch, (int) $ingredientId);
+            }
 
             return $locked->load('lines');
         });
@@ -958,21 +974,26 @@ class StockActions
      * when the absolute variance value exceeds BDT 1,000 or 2%
      * of counted value. If the approval-time figures newly
      * cross that trigger (they did not at submission), the
-     * count is returned for re-review once with the recomputed
-     * figures pinned, instead of approving stale numbers; the
-     * next approval on the same figures proceeds.
+     * count is returned for re-review with the recomputed
+     * figures pinned, instead of approving stale numbers.
+     * Approval then only proceeds when the caller acknowledges
+     * the exact pinned snapshot hash
+     * (rereview_snapshot_hash): a retry of the returned attempt
+     * — same key, or a concurrent approver who never saw the
+     * figures — is returned again, never approved.
      *
-     * @param  array{idempotency_key: string, reason?: string}  $attrs
+     * @param  array{idempotency_key: string, reason?: string, rereview_snapshot_hash?: string}  $attrs
      */
     public function approveStockCount(TenantMembership $actor, StockCount $count, array $attrs): StockCount
     {
         $branch = Branch::withoutTenantScope()->findOrFail($count->branch_id);
         $this->assertBranchActor($actor, $branch, 'inventory.counts.approve');
         $reason = trim((string) ($attrs['reason'] ?? '')) ?: 'count_variance';
+        $rereviewAck = isset($attrs['rereview_snapshot_hash']) ? (string) $attrs['rereview_snapshot_hash'] : null;
         $this->assertExternalIdempotencyKey($attrs['idempotency_key']);
-        $payloadHash = hash('sha256', json_encode([$count->id, $reason], JSON_THROW_ON_ERROR));
+        $payloadHash = hash('sha256', json_encode([$count->id, $reason, $rereviewAck], JSON_THROW_ON_ERROR));
 
-        $result = DB::transaction(function () use ($actor, $branch, $count, $reason, $attrs, $payloadHash) {
+        $result = DB::transaction(function () use ($actor, $branch, $count, $reason, $rereviewAck, $attrs, $payloadHash) {
             $this->claimIdempotencyKey($branch->tenant_id, $attrs['idempotency_key'], 'count_approve', $payloadHash);
             $ingredientIds = StockCountLine::withoutTenantScope()
                 ->where('stock_count_id', $count->id)
@@ -998,6 +1019,15 @@ class StockActions
                 ->orderBy('ingredient_id')
                 ->lockForUpdate()
                 ->get();
+
+            // Record any clock-only expiry crossing that
+            // happened while the count was in flight before a
+            // positive variance can mask it (paired excl/incl
+            // evaluation at posting covers expiry during the
+            // approval itself).
+            foreach ($lines as $line) {
+                $this->evaluateLowStockAlert($branch, $line->ingredient_id);
+            }
 
             // Plan every line before posting anything.
             $plans = [];
@@ -1028,15 +1058,28 @@ class StockActions
                         ]);
                     }
                     $adjustmentValue = -$consumption['total_cost_paisa'];
+                    foreach ($consumption['takes'] as $take) {
+                        if ($take['batch']->source_type === 'count_variance_unknown_cost') {
+                            // Consuming unknown-cost stock: the
+                            // adjustment value is unknown, not
+                            // the zero the batch carries.
+                            $unknownValue = true;
+                            $adjustmentValue = null;
+                            break;
+                        }
+                    }
                 } elseif (bccomp($adjustment, '0') > 0) {
                     $adjustmentValue = $this->weightedAverageValuePaisa($branch, $line->ingredient_id, $adjustment);
                     if ($adjustmentValue === null) {
                         // No cost basis anywhere: the batch is
-                        // created at zero value, but the unknown
-                        // value forces the review trigger below
-                        // instead of silently valuing it at zero.
+                        // created with unknown-cost provenance
+                        // (source_type + null movement/line
+                        // values), and the unknown value forces
+                        // the review trigger below instead of
+                        // silently valuing it at zero — and it
+                        // never becomes a zero cost basis for
+                        // later counts.
                         $unknownValue = true;
-                        $adjustmentValue = 0;
                     }
                 } else {
                     $adjustmentValue = 0;
@@ -1046,13 +1089,14 @@ class StockActions
                     $unknownValue = true;
                     $countedValue = 0;
                 }
-                $totalAbsValue = bcadd($totalAbsValue, (string) abs($adjustmentValue));
+                $totalAbsValue = bcadd($totalAbsValue, (string) abs((int) $adjustmentValue));
                 $totalCountedValue = bcadd($totalCountedValue, (string) ($countedValue ?? 0));
                 $plans[] = [
                     'line' => $line,
                     'expected_at_approval' => self::toInt($expectedAtApproval),
                     'adjustment' => self::toInt($adjustment),
                     'adjustment_value' => $adjustmentValue,
+                    'unknown_cost' => $adjustmentValue === null,
                     'consumption' => $consumption,
                 ];
             }
@@ -1061,9 +1105,10 @@ class StockActions
                 || bccomp($totalAbsValue, (string) self::COUNT_REVIEW_THRESHOLD_PAISA) > 0
                 || bccomp(bcmul($totalAbsValue, '50'), $totalCountedValue) > 0;
             if ($trigger && $locked->submitted_by_membership_id === $actor->id) {
-                throw new AuthorizationException(
-                    'The counter cannot approve their own count when the variance exceeds BDT 1,000 or 2% of counted value.',
-                );
+                // Return (committing the expiry-crossing
+                // evaluation above) and throw outside, so a
+                // denied approval does not roll the alert back.
+                return 'denied';
             }
 
             $submitAbsValue = '0';
@@ -1085,28 +1130,33 @@ class StockActions
                     fn (array $plan) => [$plan['line']->ingredient_id, $plan['expected_at_approval'], $plan['adjustment'], $plan['adjustment_value']],
                     $plans,
                 ), JSON_THROW_ON_ERROR));
-                if ($locked->rereview_snapshot_hash !== $snapshotHash) {
+                $acknowledged = $rereviewAck !== null && hash_equals($snapshotHash, $rereviewAck);
+                if (! $acknowledged) {
                     // Return for re-review: pin the recomputed
                     // figures and commit that return, posting
-                    // no adjustment. The approve claim is
-                    // released so the re-review approval is a
-                    // fresh attempt.
-                    foreach ($plans as $plan) {
-                        $plan['line']->forceFill([
-                            'expected_at_approval_milli' => $plan['expected_at_approval'],
-                            'adjustment_milli' => $plan['adjustment'],
-                            'adjustment_value_paisa' => $plan['adjustment_value'],
+                    // no adjustment. The approve claim is kept:
+                    // retrying this attempt (same key) repeats
+                    // the re-review outcome, and adding an
+                    // acknowledgement under the same key is a
+                    // payload conflict. Only a fresh attempt
+                    // acknowledging the exact pinned hash — the
+                    // approver has seen these figures — proceeds.
+                    // A concurrent approver who never saw them
+                    // cannot acknowledge and is returned too.
+                    if ($locked->rereview_snapshot_hash !== $snapshotHash) {
+                        foreach ($plans as $plan) {
+                            $plan['line']->forceFill([
+                                'expected_at_approval_milli' => $plan['expected_at_approval'],
+                                'adjustment_milli' => $plan['adjustment'],
+                                'adjustment_value_paisa' => $plan['adjustment_value'],
+                            ])->save();
+                        }
+                        $locked->forceFill([
+                            'rereview_snapshot_hash' => $snapshotHash,
+                            'returned_for_rereview_at' => now(),
+                            'version' => $locked->version + 1,
                         ])->save();
                     }
-                    $locked->forceFill([
-                        'rereview_snapshot_hash' => $snapshotHash,
-                        'returned_for_rereview_at' => now(),
-                        'version' => $locked->version + 1,
-                    ])->save();
-                    DB::table('stock_idempotency_keys')
-                        ->where('tenant_id', $branch->tenant_id)
-                        ->where('idempotency_key', $attrs['idempotency_key'])
-                        ->delete();
 
                     return 'rereview';
                 }
@@ -1128,13 +1178,14 @@ class StockActions
                     'created_at' => now(),
                 ];
                 $movementKey = $attrs['idempotency_key'].':'.$line->ingredient_id;
+                $createdBatchId = null;
                 if ($plan['adjustment'] < 0) {
                     foreach ($plan['consumption']['takes'] as $index => $take) {
                         $batch = $take['batch'];
                         StockMovement::create(array_merge($base, [
                             'batch_id' => $batch->id,
                             'quantity_milli' => -$take['quantity_milli'],
-                            'cost_paisa' => -$take['cost_paisa'],
+                            'cost_paisa' => $batch->source_type === 'count_variance_unknown_cost' ? null : -$take['cost_paisa'],
                             'idempotency_key' => $index === 0 ? $movementKey : null,
                             'payload_hash' => $index === 0 ? $payloadHash : null,
                         ]));
@@ -1160,19 +1211,20 @@ class StockActions
                         'quantity_milli' => $plan['adjustment'],
                         'remaining_milli' => $plan['adjustment'],
                         'allocated_milli' => 0,
-                        'unit_cost_micro' => self::unitCostMicro($plan['adjustment'], $plan['adjustment_value']),
-                        'batch_value_paisa' => $plan['adjustment_value'],
+                        'unit_cost_micro' => self::unitCostMicro($plan['adjustment'], (int) $plan['adjustment_value']),
+                        'batch_value_paisa' => (int) $plan['adjustment_value'],
                         'allocated_value_paisa' => 0,
-                        'source_type' => 'count_variance',
+                        'source_type' => $plan['unknown_cost'] ? 'count_variance_unknown_cost' : 'count_variance',
                         'source_id' => $locked->id,
                         'status' => 'active',
                         'idempotency_key' => $movementKey,
                         'payload_hash' => $payloadHash,
                     ]);
+                    $createdBatchId = $batch->id;
                     StockMovement::create(array_merge($base, [
                         'batch_id' => $batch->id,
                         'quantity_milli' => $plan['adjustment'],
-                        'cost_paisa' => $plan['adjustment_value'],
+                        'cost_paisa' => $plan['unknown_cost'] ? null : $plan['adjustment_value'],
                         'idempotency_key' => $movementKey,
                         'payload_hash' => $payloadHash,
                     ]));
@@ -1183,7 +1235,17 @@ class StockActions
                     'adjustment_value_paisa' => $plan['adjustment_value'],
                     'active_key' => null,
                 ])->save();
-                $this->evaluateLowStockAlert($branch, $line->ingredient_id);
+                if ($plan['adjustment'] > 0) {
+                    // Expiry during the approval itself: paired
+                    // excluding/including evaluation at one
+                    // instant, like a receipt, so the created
+                    // batch cannot mask the crossing.
+                    $instant = CarbonImmutable::now('UTC');
+                    $this->evaluateLowStockAlert($branch, $line->ingredient_id, $createdBatchId, $instant);
+                    $this->evaluateLowStockAlert($branch, $line->ingredient_id, null, $instant);
+                } else {
+                    $this->evaluateLowStockAlert($branch, $line->ingredient_id);
+                }
             }
 
             $locked->forceFill([
@@ -1198,6 +1260,11 @@ class StockActions
             return $locked->load('lines');
         });
 
+        if ($result === 'denied') {
+            throw new AuthorizationException(
+                'The counter cannot approve their own count when the variance exceeds BDT 1,000 or 2% of counted value.',
+            );
+        }
         if ($result === 'rereview') {
             throw ValidationException::withMessages([
                 'count' => 'The recomputed variance now crosses the review trigger; the count is returned for re-review with the updated figures.',
@@ -1248,6 +1315,10 @@ class StockActions
             if ($locked->status === 'rejected') {
                 if ($locked->reject_idempotency_key === $attrs['idempotency_key']
                     && hash_equals((string) $locked->reject_payload_hash, $payloadHash)) {
+                    foreach ($ingredientIds as $ingredientId) {
+                        $this->evaluateLowStockAlert($branch, (int) $ingredientId);
+                    }
+
                     return $locked->load('lines');
                 }
                 throw ValidationException::withMessages(['count' => 'This count is already rejected.']);
@@ -1256,6 +1327,9 @@ class StockActions
                 throw ValidationException::withMessages(['count' => 'An approved count cannot be rejected.']);
             }
 
+            foreach ($ingredientIds as $ingredientId) {
+                $this->evaluateLowStockAlert($branch, (int) $ingredientId);
+            }
             StockCountLine::withoutTenantScope()
                 ->where('stock_count_id', $locked->id)
                 ->update(['active_key' => null]);
@@ -1329,12 +1403,18 @@ class StockActions
             ->where('tenant_id', $branch->tenant_id)
             ->where('branch_id', $branch->id)
             ->where('ingredient_id', $ingredientId)
-            ->get(['quantity_milli', 'remaining_milli', 'batch_value_paisa', 'allocated_value_paisa']);
+            ->get(['quantity_milli', 'remaining_milli', 'batch_value_paisa', 'allocated_value_paisa', 'source_type']);
         $remainingQty = '0';
         $remainingValue = '0';
         $historicalQty = '0';
         $historicalValue = '0';
         foreach ($batches as $batch) {
+            if ($batch->source_type === 'count_variance_unknown_cost') {
+                // Unknown-cost provenance: its zero value is
+                // not a cost basis and must not dilute or
+                // become the weighted average.
+                continue;
+            }
             $remainingQty = bcadd($remainingQty, (string) $batch->remaining_milli);
             $remainingValue = bcadd($remainingValue, bcsub((string) $batch->batch_value_paisa, (string) $batch->allocated_value_paisa));
             $historicalQty = bcadd($historicalQty, (string) $batch->quantity_milli);
@@ -1360,7 +1440,7 @@ class StockActions
      */
     private function lockedPhysicalCandidates(Branch $branch, int $ingredientId): Collection
     {
-        return StockBatch::withoutTenantScope()
+        $candidates = StockBatch::withoutTenantScope()
             ->where('tenant_id', $branch->tenant_id)
             ->where('branch_id', $branch->id)
             ->where('ingredient_id', $ingredientId)
@@ -1374,6 +1454,8 @@ class StockActions
             ->get()
             ->filter(fn (StockBatch $batch) => $batch->remaining_milli > 0)
             ->values();
+
+        return $this->sortFefo($branch, $candidates, expiredFirst: true);
     }
 
     /**
@@ -1603,6 +1685,47 @@ class StockActions
     }
 
     /**
+     * FEFO order by effective expiry instant, applied after
+     * locking (callers hold the ingredient gate, so reordering
+     * locked rows cannot invert against another writer).
+     * Effective expiry is the earlier of expires_at and the
+     * end of expiry_date in the branch timezone; no expiry
+     * sorts last. Ordering by expiry_date alone consumed a
+     * fresh batch before an already-expired one sharing the
+     * same date, and ignored expires_at within a date.
+     * With $expiredFirst (physical count variance), expired
+     * batches — by status or by the clock — come first.
+     *
+     * @param  Collection<int, StockBatch>  $batches
+     * @return Collection<int, StockBatch>
+     */
+    private function sortFefo(Branch $branch, Collection $batches, bool $expiredFirst = false): Collection
+    {
+        $tz = $this->branchTimezone($branch);
+        $now = CarbonImmutable::now('UTC');
+        $key = function (StockBatch $batch) use ($tz, $now, $expiredFirst): array {
+            $instants = [];
+            if ($batch->expires_at !== null) {
+                $instants[] = CarbonImmutable::instance($batch->expires_at)->setTimezone('UTC')->getTimestamp();
+            }
+            if ($batch->expiry_date !== null) {
+                $instants[] = CarbonImmutable::parse($batch->expiry_date->format('Y-m-d'), $tz)
+                    ->endOfDay()->setTimezone('UTC')->getTimestamp();
+            }
+            $expired = $batch->status === 'expired' || $this->isExpired($batch, $tz, $now);
+
+            return [
+                $expiredFirst && $expired ? 0 : 1,
+                $instants === [] ? PHP_INT_MAX : min($instants),
+                CarbonImmutable::instance($batch->received_at)->setTimezone('UTC')->getTimestamp(),
+                $batch->id,
+            ];
+        };
+
+        return $batches->sortBy($key)->values();
+    }
+
+    /**
      * Lock FEFO candidate batches for one ingredient and drop
      * any that expired while waiting for the locks (plan 4.2).
      *
@@ -1614,7 +1737,7 @@ class StockActions
         $branchToday = CarbonImmutable::now($tz)->toDateString();
         $now = CarbonImmutable::now('UTC');
 
-        return StockBatch::withoutTenantScope()
+        $candidates = StockBatch::withoutTenantScope()
             ->where('tenant_id', $branch->tenant_id)
             ->where('branch_id', $branch->id)
             ->where('ingredient_id', $ingredientId)
@@ -1632,6 +1755,8 @@ class StockActions
                 && $batch->remaining_milli > 0
                 && ! $this->isExpired($batch, $tz))
             ->values();
+
+        return $this->sortFefo($branch, $candidates);
     }
 
     /**
@@ -1905,11 +2030,11 @@ class StockActions
         $freshNow = CarbonImmutable::now('UTC');
         $freshBranchToday = CarbonImmutable::now($tz)->toDateString();
         foreach ($candidates as $ingredientId => $batches) {
-            $candidates[$ingredientId] = $batches->filter(fn (StockBatch $batch) => $batch->status === 'active'
+            $candidates[$ingredientId] = $this->sortFefo($branch, $batches->filter(fn (StockBatch $batch) => $batch->status === 'active'
                 && $batch->remaining_milli > 0
                 && ($batch->expiry_date === null || $batch->expiry_date->format('Y-m-d') >= $freshBranchToday)
                 && ($batch->expires_at === null || CarbonImmutable::instance($batch->expires_at)->setTimezone('UTC')->gt($freshNow))
-            )->values();
+            )->values());
         }
 
         $shortages = [];
