@@ -21,6 +21,7 @@ use RuntimeException;
  * @property string|null $payable_reference
  * @property int|null $payable_amount_paisa
  * @property int|null $reversal_of_id
+ * @property int|null $actor_membership_id
  */
 class SupplierCreditLedgerEntry extends Model
 {
@@ -32,6 +33,7 @@ class SupplierCreditLedgerEntry extends Model
         'tenant_id', 'supplier_id', 'entry_type', 'amount_paisa',
         'source_type', 'source_id', 'payable_reference',
         'payable_amount_paisa', 'reversal_of_id', 'reason',
+        'actor_membership_id',
         'idempotency_key', 'payload_hash',
     ];
 
