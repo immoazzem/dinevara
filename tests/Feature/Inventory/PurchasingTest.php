@@ -7,11 +7,13 @@ use App\Modules\Inventory\Models\StockBatch;
 use App\Modules\Inventory\Models\StockMovement;
 use App\Modules\Purchasing\Models\GoodsReceipt;
 use App\Modules\Purchasing\Models\PurchaseOrder;
+use App\Modules\Purchasing\Models\PurchaseOrderLine;
 use App\Modules\Purchasing\Models\PurchasePriceHistory;
 use App\Modules\Purchasing\Models\Supplier;
 use App\Modules\Purchasing\Models\SupplierCreditLedgerEntry;
 use App\Modules\Tenancy\Models\TenantSetting;
 use Illuminate\Auth\Access\AuthorizationException;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
@@ -233,10 +235,144 @@ test('price history is append-only with as-of reads; migration rollback is popul
         ->toThrow(RuntimeException::class);
     expect(fn () => PurchasePriceHistory::query()->sole()->delete())->toThrow(RuntimeException::class);
 
+    // Populated rollback refuses: dropping the purchasing
+    // tables would destroy the receipt/credit/price-history
+    // evidence (and the invoice + idempotency duplicate
+    // guards) while the received batch and its movement
+    // survive pointing at receipt ids a re-apply would reuse
+    // for unrelated rows. Schema and data stay untouched.
+    $migration = require database_path('migrations/2026_12_30_000035_create_purchasing_tables.php');
+    expect(fn () => $migration->down())->toThrow(RuntimeException::class);
+    expect(Schema::hasTable('suppliers'))->toBeTrue()
+        ->and(Schema::hasTable('goods_receipts'))->toBeTrue()
+        ->and(StockBatch::query()->count())->toBe(1)
+        ->and(PurchaseOrder::query()->sole()->status)->toBe('received')
+        ->and(PurchasePriceHistory::query()->count())->toBe(1);
+});
+
+test('migration rollback succeeds with only draft/cancelled paperwork and re-applies', function () {
+    [, $branch, $manager, , $rice, $supplier] = purchasingWorld();
+    $draft = purchasingOrder($manager, $branch, $supplier, $rice);
+    $cancelled = purchasingOrder($manager, $branch, $supplier, $rice);
+    app(StockActions::class)->cancelPurchaseOrder($manager, $cancelled, ['idempotency_key' => 'po-rb-cancel']);
+    expect($draft->status)->toBe('draft');
+
     $migration = require database_path('migrations/2026_12_30_000035_create_purchasing_tables.php');
     $migration->down();
     expect(Schema::hasTable('suppliers'))->toBeFalse()
-        ->and(StockBatch::query()->count())->toBe(1); // batches survive
+        ->and(Schema::hasTable('purchase_orders'))->toBeFalse();
     $migration->up();
-    expect(Schema::hasTable('suppliers'))->toBeTrue();
+    expect(Schema::hasTable('suppliers'))->toBeTrue()
+        ->and(Schema::hasTable('purchase_orders'))->toBeTrue();
+});
+
+test('migration rollback refuses an ordered purchase order with no receipt yet', function () {
+    [, $branch, $manager, , $rice, $supplier] = purchasingWorld();
+    $po = purchasingOrder($manager, $branch, $supplier, $rice, ['supplier_invoice_no' => 'INV-ORDERED']);
+    app(StockActions::class)->orderPurchaseOrder($manager, $po, ['idempotency_key' => 'po-rb-order']);
+
+    $migration = require database_path('migrations/2026_12_30_000035_create_purchasing_tables.php');
+    expect(fn () => $migration->down())->toThrow(RuntimeException::class);
+    expect(PurchaseOrder::query()->sole()->supplier_invoice_no)->toBe('INV-ORDERED');
+    // Cancelling after ordering does not erase the evidence:
+    // the supplier saw this order and invoice.
+    app(StockActions::class)->cancelPurchaseOrder($manager, $po, ['idempotency_key' => 'po-rb-order-cancel']);
+    expect(fn () => $migration->down())->toThrow(RuntimeException::class);
+    expect(PurchaseOrder::query()->sole()->status)->toBe('cancelled');
+});
+
+test('supplier invoice is filled in once by the first receipt, then write-once', function () {
+    [, $branch, $manager, , $rice, $supplier] = purchasingWorld();
+    $po = purchasingOrder($manager, $branch, $supplier, $rice);
+    app(StockActions::class)->orderPurchaseOrder($manager, $po, ['idempotency_key' => 'po-inv-order']);
+    purchasingReceive($manager, $po, [
+        ['purchase_order_line_id' => $po->lines->sole()->id, 'accepted_milli' => 1_000_000],
+    ], ['supplier_invoice_no' => 'INV-FIRST']);
+    expect($po->fresh()->supplier_invoice_no)->toBe('INV-FIRST');
+    expect(fn () => purchasingReceive($manager, $po, [
+        ['purchase_order_line_id' => $po->lines->sole()->id, 'accepted_milli' => 1_000_000],
+    ], ['supplier_invoice_no' => 'INV-SECOND']))->toThrow(ValidationException::class);
+});
+
+test('PO snapshots and purchasing evidence are immutable at model and database level', function () {
+    [, $branch, $manager, , $rice, $supplier] = purchasingWorld();
+    $po = purchasingOrder($manager, $branch, $supplier, $rice, ['supplier_invoice_no' => 'INV-IMM']);
+    app(StockActions::class)->orderPurchaseOrder($manager, $po, ['idempotency_key' => 'po-imm-order']);
+    $lineId = $po->lines->sole()->id;
+    // Partial receipt with damage: batch + credit + history.
+    $receipt = purchasingReceive($manager, $po, [
+        ['purchase_order_line_id' => $lineId, 'accepted_milli' => 8_000_000, 'damaged_milli' => 2_000_000],
+    ]);
+    $line = PurchaseOrderLine::query()->sole();
+    $receiptLine = $receipt->lines->sole();
+    $credit = SupplierCreditLedgerEntry::query()->sole();
+
+    // Snapshot tampering through Eloquent is refused.
+    expect(fn () => $line->update(['unit_price_micro' => 1]))->toThrow(RuntimeException::class)
+        ->and(fn () => $line->update(['line_value_paisa' => 1]))->toThrow(RuntimeException::class)
+        ->and(fn () => $line->update(['ordered_milli' => 1]))->toThrow(RuntimeException::class)
+        ->and(fn () => $line->delete())->toThrow(RuntimeException::class)
+        ->and(fn () => $po->fresh()->update(['supplier_invoice_no' => 'INV-OTHER']))->toThrow(RuntimeException::class)
+        ->and(fn () => $receipt->update(['supplier_invoice_no' => 'INV-OTHER']))->toThrow(RuntimeException::class)
+        ->and(fn () => $receiptLine->update(['accepted_value_paisa' => 1]))->toThrow(RuntimeException::class)
+        ->and(fn () => $receiptLine->delete())->toThrow(RuntimeException::class)
+        ->and(fn () => $credit->update(['amount_paisa' => 1]))->toThrow(RuntimeException::class)
+        ->and(fn () => $credit->delete())->toThrow(RuntimeException::class)
+        ->and(fn () => $supplier->update(['idempotency_key' => 'supplier:other']))->toThrow(RuntimeException::class);
+    // Bulk writes bypassing Eloquent are refused by triggers.
+    // Savepoints: a trigger rejection aborts the PostgreSQL
+    // transaction unless nested.
+    $bulk = fn (callable $work) => expect(fn () => DB::transaction($work))->toThrow(Exception::class);
+    $bulk(fn () => DB::table('purchase_order_lines')->where('id', $lineId)->update(['unit_price_micro' => 1]));
+    $bulk(fn () => DB::table('purchase_order_lines')->where('id', $lineId)->update(['line_value_paisa' => 1]));
+    $bulk(fn () => DB::table('purchase_order_lines')->where('id', $lineId)->delete());
+    $bulk(fn () => DB::table('purchase_order_lines')->insert([
+        'tenant_id' => $line->tenant_id, 'purchase_order_id' => $po->id,
+        'ingredient_id' => $rice->id, 'ordered_milli' => 1_000,
+        'unit_price_micro' => 1, 'line_value_paisa' => 0,
+        'created_at' => now(), 'updated_at' => now(),
+    ]));
+    $bulk(fn () => DB::table('purchase_orders')->where('id', $po->id)->update(['supplier_invoice_no' => 'INV-OTHER']));
+    $bulk(fn () => DB::table('goods_receipt_lines')->where('id', $receiptLine->id)->update(['damaged_credit_paisa' => 0]));
+    $bulk(fn () => DB::table('supplier_credit_ledger')->where('id', $credit->id)->delete());
+    $bulk(fn () => DB::table('purchase_price_history')->update(['unit_cost_micro' => 1]));
+    $bulk(fn () => DB::table('purchase_price_history')->delete());
+
+    // Nothing moved; the replacement receipt still values
+    // from the original snapshot and completes the PO.
+    expect($line->fresh()->unit_price_micro)->toBe(4_600_000)
+        ->and($line->fresh()->line_value_paisa)->toBe(46_000)
+        ->and(app(StockActions::class)->supplierCreditBalancePaisa($supplier))->toBe(9_200);
+    purchasingReceive($manager, $po, [['purchase_order_line_id' => $lineId, 'accepted_milli' => 2_000_000]]);
+    expect($po->fresh()->status)->toBe('received')
+        ->and((int) StockBatch::query()->sum('batch_value_paisa'))->toBe(46_000);
+    // Supplier name/active stay editable.
+    app(StockActions::class)->setSupplierActive($manager, $supplier, false);
+    expect($supplier->fresh()->is_active)->toBeFalse();
+});
+
+test('draft creation replay returns the original after supplier and ingredient deactivation', function () {
+    [, $branch, $manager, , $rice, $supplier] = purchasingWorld();
+    $po = purchasingOrder($manager, $branch, $supplier, $rice, ['idempotency_key' => 'po-replay-draft']);
+
+    $rice->update(['is_active' => false]);
+    app(StockActions::class)->setSupplierActive($manager, $supplier, false);
+
+    // Exact replay is not a new order: active-state checks
+    // must not reject returning the original draft.
+    expect(purchasingOrder($manager, $branch, $supplier, $rice, ['idempotency_key' => 'po-replay-draft'])->id)
+        ->toBe($po->id)
+        ->and(PurchaseOrder::query()->count())->toBe(1);
+    // A genuinely new draft still requires active supplier
+    // and ingredient.
+    expect(fn () => purchasingOrder($manager, $branch, $supplier, $rice))->toThrow(ValidationException::class);
+    app(StockActions::class)->setSupplierActive($manager, $supplier, true);
+    expect(fn () => purchasingOrder($manager, $branch, $supplier, $rice))->toThrow(ValidationException::class);
+    // Ordering the existing draft re-checks ingredient
+    // activity, like it re-checks the supplier.
+    expect(fn () => app(StockActions::class)->orderPurchaseOrder($manager, $po, ['idempotency_key' => 'po-replay-order']))
+        ->toThrow(ValidationException::class);
+    $rice->update(['is_active' => true]);
+    expect(app(StockActions::class)->orderPurchaseOrder($manager, $po, ['idempotency_key' => 'po-replay-order'])->status)
+        ->toBe('ordered');
 });
