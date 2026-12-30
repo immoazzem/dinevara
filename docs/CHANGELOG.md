@@ -1,5 +1,24 @@
 # Changelog
 
+## 2026-12-30 — P3-02c low-stock alerts (plan 4.3)
+
+- Dependency security: openspout 4.33.1 -> 4.33.2 fixes two
+  reader-DoS advisories reported 2026-12-29; audit clean.
+
+- Reorder point per branch+ingredient
+  (`branch_ingredient_reorder_points`, migration 000031),
+  owner/manager via new `inventory.alerts.manage`; setting,
+  raising, lowering or removing evaluates immediately.
+- Stateful `stock_alerts`: one open alert per crossing
+  (partial unique index), opened when available stock
+  (active, unexpired batches) crosses below the point and
+  closed when it rises above it; exactly at the point is no
+  change. Evaluated inside receipt, waste/spoilage, expiry
+  write-off/sweep, shortage-resolution and serve-deduction
+  transactions under the ingredient gate; open/close events
+  (`inventory.low_stock.opened/closed`) go through the
+  outbox in the same transaction.
+
 ## 2026-12-29 — PR #46 residuals (Nila review)
 
 - Expiry sweep restricted to gated due-only batches: the

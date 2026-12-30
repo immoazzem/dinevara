@@ -1,5 +1,22 @@
 # Current State
 
+Updated: 2026-12-30 (P3-02c low-stock alerts, plan 4.3, after
+P3-02b merged 85c0d3d: migration 000031 adds
+branch_ingredient_reorder_points (unique branch+ingredient)
+and stateful stock_alerts (partial unique index: at most one
+open per branch+ingredient). setReorderPoint is owner/manager
+(new inventory.alerts.manage) and evaluates immediately;
+evaluation runs inside every availability-changing
+transaction — receipt, waste/spoilage, expiry write-off and
+sweep, shortage allocate-resolution, serve deduction — under
+the canonical ingredient gate, so concurrent crossings open
+exactly one alert. Available excludes expired batches; opens
+strictly below the point, closes strictly above it, exactly
+at the point changes nothing; open/close delivered via the
+domain-event outbox in the same transaction. No UI, counts
+or transfers yet — later P3-02 slices. Parent branch/PR/Nila;
+no merge)
+
 Updated: 2026-12-29 (PR #46 residuals, no merge: expiry sweep
 is restricted to gated due-only batches — snapshot and locked
 query both require branch-local expiry already passed, and the

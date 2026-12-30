@@ -206,3 +206,9 @@ All fixed by targeted in-constraint updates only (email-validator
 predis 3.8.2 -> 3.9.0); no other lock changes, composer.json
 unchanged, nothing ignored. `composer audit --locked` exits 0:
 "No security vulnerability advisories found", zero ignored.
+
+Dependency advisories fixed (2026-12-30): two new
+openspout/openspout reader-DoS advisories reported
+2026-12-29 (PKSA-9jxj-4k5r-h64d, PKSA-q68c-y5mx-rvtm,
+affected <=4.33.1) fixed in-constraint 4.33.1 -> 4.33.2;
+`composer audit --locked` clean, zero ignored.
