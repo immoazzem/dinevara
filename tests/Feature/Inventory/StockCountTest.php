@@ -3,6 +3,7 @@
 use App\Modules\Identity\Models\TenantMembership;
 use App\Modules\Inventory\Actions\RecipeActions;
 use App\Modules\Inventory\Actions\StockActions;
+use App\Modules\Inventory\Models\StockAlert;
 use App\Modules\Inventory\Models\StockBatch;
 use App\Modules\Inventory\Models\StockCount;
 use App\Modules\Inventory\Models\StockMovement;
@@ -175,8 +176,10 @@ test('approval recompute crossing the trigger returns for re-review once, postin
     expect($count->fresh()->status)->toBe('submitted')
         ->and(StockMovement::query()->where('type', 'count_variance')->count())->toBe(0);
 
-    // Re-review done: second approval posts exactly once.
-    countApprove($manager, $count);
+    // Re-review done: acknowledged approval posts exactly once.
+    countApprove($manager, $count, [
+        'rereview_snapshot_hash' => $count->fresh()->rereview_snapshot_hash,
+    ]);
     expect($count->fresh()->status)->toBe('approved')
         ->and((int) StockMovement::query()->where('type', 'count_variance')->sum('cost_paisa'))->toBe(-200_000)
         ->and((int) StockBatch::query()->sum('remaining_milli'))->toBe(10_000_000);
@@ -272,4 +275,154 @@ test('multi-ingredient count snapshots and adjusts each line; incomplete submit 
     countApprove($manager, $count);
     expect((int) StockBatch::query()->where('ingredient_id', $rice->id)->sum('remaining_milli'))->toBe(900_000)
         ->and((int) StockBatch::query()->where('ingredient_id', $egg->id)->sum('remaining_milli'))->toBe(550_000);
+});
+
+test('re-review cannot be bypassed by retrying approval without acknowledging the pinned figures', function () {
+    [, $branch, , $manager, $cashier] = stockWorld();
+    $rice = countIngredient($manager);
+    stockReceive($manager, $branch, $rice, 10_000_000, 6_000_000, ['expiry_date' => Carbon::now('Asia/Dhaka')->addMonth()->toDateString()]);
+    stockReceive($manager, $branch, $rice, 100_000, 200_000, ['expiry_date' => Carbon::now('Asia/Dhaka')->addDay()->toDateString()]);
+    $count = countOpen($cashier, $branch, [$rice->id]);
+    countSubmit($cashier, $count, [$rice->id => 10_000_000]);
+
+    // First attempt returns for re-review, pinning the figures.
+    expect(fn () => countApprove($manager, $count, ['idempotency_key' => 'rereview-approve-1']))
+        ->toThrow(ValidationException::class);
+    $pinned = $count->fresh()->rereview_snapshot_hash;
+    expect($pinned)->not->toBeNull()
+        ->and($count->fresh()->status)->toBe('submitted');
+
+    // An automatic retry of the same attempt (same key) gets
+    // the same re-review outcome, never an approval: the
+    // approver has not seen the pinned figures yet.
+    expect(fn () => countApprove($manager, $count, ['idempotency_key' => 'rereview-approve-1']))
+        ->toThrow(ValidationException::class);
+    // A fresh attempt that does not acknowledge the pinned
+    // figures is also returned, as is a wrong acknowledgement.
+    expect(fn () => countApprove($manager, $count, ['idempotency_key' => 'rereview-approve-2']))
+        ->toThrow(ValidationException::class)
+        ->and(fn () => countApprove($manager, $count, [
+            'idempotency_key' => 'rereview-approve-3',
+            'rereview_snapshot_hash' => str_repeat('0', 64),
+        ]))->toThrow(ValidationException::class);
+    expect($count->fresh()->status)->toBe('submitted')
+        ->and(StockMovement::query()->where('type', 'count_variance')->count())->toBe(0);
+
+    // Deliberate re-approval: new key + acknowledgement of the
+    // exact pinned figures posts exactly once.
+    countApprove($manager, $count, [
+        'idempotency_key' => 'rereview-approve-4',
+        'rereview_snapshot_hash' => $pinned,
+    ]);
+    expect($count->fresh()->status)->toBe('approved')
+        ->and((int) StockMovement::query()->where('type', 'count_variance')->sum('cost_paisa'))->toBe(-200_000);
+});
+
+test('positive variance with no cost basis keeps unknown-cost provenance, never becomes known zero', function () {
+    [$tenant, $branch, , $manager] = stockWorld();
+    $owner = TenantMembership::factory()->create(['tenant_id' => $tenant->id, 'role' => 'owner']);
+    $rice = countIngredient($manager);
+
+    // No batches at all: counted stock has no cost basis.
+    $count = countOpen($manager, $branch, [$rice->id]);
+    $submitted = countSubmit($manager, $count, [$rice->id => 500_000]);
+    expect($submitted->lines->sole()->variance_value_paisa)->toBeNull();
+    // Unknown value forces the review trigger: counter cannot
+    // approve own count, owner can.
+    expect(fn () => countApprove($manager, $count))->toThrow(AuthorizationException::class);
+    countApprove($owner, $count);
+
+    $created = StockBatch::query()->where('source_id', $count->id)->sole();
+    expect($created->source_type)->toBe('count_variance_unknown_cost')
+        ->and($created->batch_value_paisa)->toBe(0)
+        ->and($count->fresh()->lines->sole()->adjustment_value_paisa)->toBeNull()
+        ->and(StockMovement::query()->where('type', 'count_variance')->sole()->cost_paisa)->toBeNull();
+
+    // The unknown-cost batch must not become a zero cost basis:
+    // a further positive variance is still unknown-valued and
+    // still triggers separation, instead of valuing at zero.
+    $second = countOpen($manager, $branch, [$rice->id]);
+    $secondSubmitted = countSubmit($manager, $second, [$rice->id => 600_000]);
+    expect($secondSubmitted->lines->sole()->variance_value_paisa)->toBeNull()
+        ->and($secondSubmitted->lines->sole()->counted_value_paisa)->toBeNull();
+    expect(fn () => countApprove($manager, $second))->toThrow(AuthorizationException::class);
+    countApprove($owner, $second);
+    expect(StockBatch::query()->where('source_type', 'count_variance_unknown_cost')->count())->toBe(2);
+
+    // Once a known-cost batch exists, WAC comes from known
+    // batches only — unknown quantity does not dilute it.
+    stockReceive($manager, $branch, $rice, 1_000_000, 10_000);
+    $third = countOpen($manager, $branch, [$rice->id]);
+    $thirdSubmitted = countSubmit($manager, $third, [$rice->id => 1_800_000]);
+    // Physical 1,600g, variance +200g at known WAC 10,000/1,000g.
+    expect($thirdSubmitted->lines->sole()->variance_value_paisa)->toBe(2_000);
+});
+
+test('expiry crossing during a count is recorded at approval, not masked by positive variance', function () {
+    [, $branch, , $manager, $cashier] = stockWorld();
+    $rice = countIngredient($manager);
+    $batch = stockReceive($manager, $branch, $rice, 600_000, 6_000, [
+        'expires_at' => now()->addDay()->toIso8601String(),
+    ]);
+    app(StockActions::class)->setReorderPoint($manager, $branch, $rice, 500_000);
+
+    $count = countOpen($cashier, $branch, [$rice->id]);
+    countSubmit($cashier, $count, [$rice->id => 1_200_000]);
+    // The batch expires by the clock alone while the count is
+    // in flight; no sweep or movement evaluates the crossing.
+    $batch->forceFill(['expires_at' => now()->subMinute()])->save();
+    expect(StockAlert::query()->count())->toBe(0);
+
+    // Approval creates +600g, restoring availability above the
+    // point — but the crossing below it must be recorded first.
+    countApprove($manager, $count);
+    $alert = StockAlert::query()->sole();
+    expect($alert->status)->toBe('closed')
+        ->and($alert->opened_available_milli)->toBe(0)
+        ->and($alert->closed_available_milli)->toBe(600_000);
+});
+
+test('FEFO consumes expired batch first even when expiry dates tie, and earliest expires_at first', function () {
+    [, $branch, , $manager, $cashier] = stockWorld();
+    $rice = countIngredient($manager);
+    $sameDate = Carbon::now('Asia/Dhaka')->addDay()->toDateString();
+    // Fresh batch received first, same expiry_date.
+    $fresh = stockReceive($manager, $branch, $rice, 500_000, 5_000, ['expiry_date' => $sameDate]);
+    // Batch with the same expiry_date but already expired by
+    // its expires_at instant, received later.
+    $expired = StockBatch::create([
+        'tenant_id' => $manager->tenant_id, 'branch_id' => $branch->id, 'ingredient_id' => $rice->id,
+        'received_at' => now(), 'expiry_date' => $sameDate, 'expires_at' => now()->subHour(),
+        'quantity_milli' => 500_000, 'remaining_milli' => 500_000, 'allocated_milli' => 0,
+        'unit_cost_micro' => 10_000_000, 'batch_value_paisa' => 5_000, 'allocated_value_paisa' => 0,
+        'status' => 'expired', 'source_type' => 'opening',
+    ]);
+    StockMovement::create([
+        'tenant_id' => $manager->tenant_id, 'branch_id' => $branch->id, 'ingredient_id' => $rice->id,
+        'batch_id' => $expired->id, 'type' => 'receipt', 'quantity_milli' => 500_000,
+        'cost_paisa' => 5_000, 'reference_type' => 'stock_batch', 'reference_id' => $expired->id,
+        'business_date' => Carbon::now('Asia/Dhaka')->toDateString(), 'created_at' => now(),
+    ]);
+
+    $count = countOpen($cashier, $branch, [$rice->id]);
+    countSubmit($cashier, $count, [$rice->id => 600_000]);
+    countApprove($manager, $count);
+    // Negative variance 400g comes off the expired batch first.
+    expect($expired->fresh()->remaining_milli)->toBe(100_000)
+        ->and($fresh->fresh()->remaining_milli)->toBe(500_000);
+
+    // Allocatable FEFO: same expiry_date, earlier expires_at
+    // instant is consumed before a later-received tie-break.
+    $egg = countIngredient($manager, 'Egg');
+    $laterInstant = stockReceive($manager, $branch, $egg, 500_000, 5_000, ['expiry_date' => $sameDate]);
+    $earlierInstant = stockReceive($manager, $branch, $egg, 500_000, 5_000, [
+        'expiry_date' => $sameDate,
+        'expires_at' => now()->addHours(2)->toIso8601String(),
+    ]);
+    app(StockActions::class)->recordMovement($cashier, $branch, $egg, [
+        'type' => 'waste', 'quantity_milli' => 400_000, 'reason' => 'dropped',
+        'idempotency_key' => 'fefo-instant-waste',
+    ]);
+    expect($earlierInstant->fresh()->remaining_milli)->toBe(100_000)
+        ->and($laterInstant->fresh()->remaining_milli)->toBe(500_000);
 });

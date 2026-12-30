@@ -1131,3 +1131,60 @@ test('concurrent count approvals post the variance exactly once', function () {
         ->and((int) DB::table('stock_movements')->where('type', 'count_variance')->sum('quantity_milli'))->toBe(-10_000)
         ->and((int) DB::table('stock_batches')->where('id', $batch->id)->value('remaining_milli'))->toBe(990_000);
 });
+
+test('concurrent approvals cannot bypass re-review; acknowledged approval posts once', function () {
+    [$tenant, $branch, , $manager, $rice] = stockRaceWorld();
+    $cashier = TenantMembership::factory()->create(['tenant_id' => $tenant->id, 'role' => 'cashier']);
+    $actions = app(StockActions::class);
+    $actions->receiveBatch($manager, $branch, $rice, [
+        'quantity_milli' => 10_000_000, 'batch_value_paisa' => 6_000_000,
+        'source_type' => 'opening', 'idempotency_key' => 'rereview-race-cheap',
+        'expiry_date' => now('Asia/Dhaka')->addMonth()->toDateString(),
+    ]);
+    $expensive = $actions->receiveBatch($manager, $branch, $rice, [
+        'quantity_milli' => 100_000, 'batch_value_paisa' => 200_000,
+        'source_type' => 'opening', 'idempotency_key' => 'rereview-race-expensive',
+        'expiry_date' => now('Asia/Dhaka')->addDay()->toDateString(),
+    ]);
+    $count = $actions->openStockCount($cashier, $branch, [$rice->id], ['idempotency_key' => 'rereview-race-open']);
+    $actions->submitStockCount($cashier, $count, [$rice->id => 10_000_000], ['idempotency_key' => 'rereview-race-submit']);
+    [$managerId, $countId] = [$manager->id, $count->id];
+
+    // Two approvers race with different keys, neither having
+    // seen the recomputed figures. The first is returned for
+    // re-review; the second, already in flight behind the
+    // lock-holder/gates, must not approve on the pinned hash
+    // it never acknowledged.
+    [$results, $blocked] = stockRaceTwoWriters($expensive->id,
+        function () use ($managerId, $countId) {
+            app(StockActions::class)->approveStockCount(
+                TenantMembership::query()->findOrFail($managerId),
+                StockCount::withoutTenantScope()->findOrFail($countId),
+                ['idempotency_key' => 'rereview-race-approve-a'],
+            );
+        },
+        function () use ($managerId, $countId) {
+            app(StockActions::class)->approveStockCount(
+                TenantMembership::query()->findOrFail($managerId),
+                StockCount::withoutTenantScope()->findOrFail($countId),
+                ['idempotency_key' => 'rereview-race-approve-b'],
+            );
+        },
+    );
+
+    expect($blocked)->toBe([true, true])
+        ->and($results[0])->toContain('re-review')
+        ->and($results[1])->toContain('re-review')
+        ->and(DB::table('stock_counts')->where('id', $countId)->value('status'))->toBe('submitted')
+        ->and(DB::table('stock_movements')->where('type', 'count_variance')->count())->toBe(0);
+
+    // Deliberate acknowledged re-approval posts exactly once.
+    $pinned = DB::table('stock_counts')->where('id', $countId)->value('rereview_snapshot_hash');
+    app(StockActions::class)->approveStockCount(
+        TenantMembership::query()->findOrFail($managerId),
+        StockCount::withoutTenantScope()->findOrFail($countId),
+        ['idempotency_key' => 'rereview-race-approve-c', 'rereview_snapshot_hash' => $pinned],
+    );
+    expect(DB::table('stock_counts')->where('id', $countId)->value('status'))->toBe('approved')
+        ->and((int) DB::table('stock_movements')->where('type', 'count_variance')->sum('cost_paisa'))->toBe(-200_000);
+});
