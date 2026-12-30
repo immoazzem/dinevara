@@ -1,5 +1,29 @@
 # Current State
 
+Updated: 2026-12-31 (P3-03b supplier returns & credit
+application/reversal, plan 5.2, no merge: migration 000036
+adds append-only supplier_returns plus payable/reversal
+columns on the credit ledger. A return references one goods
+receipt line — on-hand quantity leaves by a `return`
+movement, consumed quantity (deduction/waste/spoilage/
+shortage-resolution outflows net of earlier consumed
+returns) records a zero-quantity valuation-adjustment cost
+variance, and transferred/count-missing stock rejects
+instead of masquerading as consumed. Credit grants at the
+batch cumulative proportional value; physical movement
+carries the cumulative take cost and variance absorbs the
+rounding paisa, so movements sum to the credit. Credit
+application pins payable reference+amount, cumulative net
+applications never exceed the payable or outstanding
+credit; reversal (partial allowed) of a grant/application
+is a new entry, grant reversal never below zero balance,
+reversals themselves irreversible. Supplier row lock
+serialises all credit mutations; genuine PG races for
+competing/same-key returns, applications, reversals and
+return-vs-waste. Rollback 000036 refuses with return/
+application/reversal evidence. No UI; food-cost gate next.
+Parent branch/PR/Nila; MH merge approval still required)
+
 Updated: 2026-12-31 (PR #50 residual P1s, no merge: the
 PO-line trigger now locks the parent purchase-order row
 before reading its status, so bulk line insert/delete

@@ -1,5 +1,34 @@
 # Changelog
 
+## 2026-12-31 — P3-03b supplier returns & credit application/reversal (no merge)
+
+- Supplier returns (plan 5.2): migration 000036 adds
+  append-only `supplier_returns` (model + trigger guards,
+  populated rollback refuses) and payable/reversal columns
+  on `supplier_credit_ledger`. A return references one goods
+  receipt line: on-hand stock leaves by a `return` movement,
+  already-consumed quantity records a zero-quantity
+  valuation-adjustment cost variance without touching
+  consumed allocations, and stock that left by transfer or
+  count variance rejects rather than posing as consumed.
+  Credit is granted at the batch cumulative proportional
+  value across partial returns; the physical movement
+  carries the cumulative take cost and the variance absorbs
+  any rounding paisa, so movement costs sum to the credit
+  granted exactly.
+- Credit application/reversal: application pins the payable
+  reference and amount, cumulative net applications never
+  exceed the payable or the outstanding credit, and reversal
+  of a grant or application (partial allowed) is a new
+  ledger entry — grant reversal cannot push the balance
+  below zero, a reversal cannot itself be reversed, and the
+  balance stays derivable from the ledger. The supplier row
+  lock serialises every credit mutation.
+- Genuine PostgreSQL races (pg_blocking_pids): competing and
+  same-key returns, competing applications spending one
+  balance, competing reversals over the remainder, and
+  return-vs-waste on the last batch.
+
 ## 2026-12-31 — PR #50 residual P1s (no merge)
 
 - PO-line trigger parent lock: the migration 000035 line
