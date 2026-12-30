@@ -572,45 +572,34 @@ test('credit application is capped by outstanding credit and payable, and revers
     $grant = SupplierCreditLedgerEntry::query()->sole();
     expect(app(StockActions::class)->supplierCreditBalancePaisa($supplier))->toBe(9_200);
 
-    expect(fn () => app(StockActions::class)->applySupplierCredit($cashier, $supplier, [
-        'amount_paisa' => 100, 'payable_reference' => 'PAY-1', 'payable_amount_paisa' => 5_000,
-        'idempotency_key' => 'cred-cashier',
+    expect(fn () => app(StockActions::class)->applySupplierCredit($cashier, $po, [
+        'amount_paisa' => 100, 'idempotency_key' => 'cred-cashier',
     ]))->toThrow(AuthorizationException::class);
-    // Cannot exceed the payable, nor the outstanding credit.
-    expect(fn () => app(StockActions::class)->applySupplierCredit($manager, $supplier, [
-        'amount_paisa' => 5_001, 'payable_reference' => 'PAY-1', 'payable_amount_paisa' => 5_000,
-        'idempotency_key' => 'cred-over-payable',
-    ]))->toThrow(ValidationException::class);
-    expect(fn () => app(StockActions::class)->applySupplierCredit($manager, $supplier, [
-        'amount_paisa' => 9_201, 'payable_reference' => 'PAY-2', 'payable_amount_paisa' => 20_000,
-        'idempotency_key' => 'cred-over-balance',
+    // Cannot exceed the outstanding credit (the payable cap
+    // itself is proven where the balance exceeds the PO total
+    // in the derived-payable test below).
+    expect(fn () => app(StockActions::class)->applySupplierCredit($manager, $po, [
+        'amount_paisa' => 9_201, 'idempotency_key' => 'cred-over-balance',
     ]))->toThrow(ValidationException::class);
 
-    $applied = app(StockActions::class)->applySupplierCredit($manager, $supplier, [
-        'amount_paisa' => 4_000, 'payable_reference' => 'PAY-1', 'payable_amount_paisa' => 5_000,
-        'idempotency_key' => 'cred-apply-1',
+    $applied = app(StockActions::class)->applySupplierCredit($manager, $po, [
+        'amount_paisa' => 4_000, 'idempotency_key' => 'cred-apply-1',
     ]);
     expect($applied->entry_type)->toBe('credit_applied')
+        ->and($applied->source_type)->toBe('purchase_order')
+        ->and($applied->source_id)->toBe($po->id)
+        ->and($applied->payable_amount_paisa)->toBe(46_000)
+        ->and($applied->actor_membership_id)->toBe($manager->id)
         ->and(app(StockActions::class)->supplierCreditBalancePaisa($supplier))->toBe(5_200);
-    // Replay posts once; cumulative applications against the
-    // same payable cannot exceed it even in slices.
-    expect(app(StockActions::class)->applySupplierCredit($manager, $supplier, [
-        'amount_paisa' => 4_000, 'payable_reference' => 'PAY-1', 'payable_amount_paisa' => 5_000,
-        'idempotency_key' => 'cred-apply-1',
+    // Replay posts once; slices cannot exceed the balance.
+    expect(app(StockActions::class)->applySupplierCredit($manager, $po, [
+        'amount_paisa' => 4_000, 'idempotency_key' => 'cred-apply-1',
     ])->id)->toBe($applied->id);
-    expect(fn () => app(StockActions::class)->applySupplierCredit($manager, $supplier, [
-        'amount_paisa' => 1_001, 'payable_reference' => 'PAY-1', 'payable_amount_paisa' => 5_000,
-        'idempotency_key' => 'cred-apply-over',
+    expect(fn () => app(StockActions::class)->applySupplierCredit($manager, $po, [
+        'amount_paisa' => 5_201, 'idempotency_key' => 'cred-apply-over',
     ]))->toThrow(ValidationException::class);
-    // The payable amount for a reference is pinned: inflating
-    // it on a later slice is a conflict, not new capacity.
-    expect(fn () => app(StockActions::class)->applySupplierCredit($manager, $supplier, [
-        'amount_paisa' => 1_000, 'payable_reference' => 'PAY-1', 'payable_amount_paisa' => 9_000,
-        'idempotency_key' => 'cred-apply-inflate',
-    ]))->toThrow(ValidationException::class);
-    app(StockActions::class)->applySupplierCredit($manager, $supplier, [
-        'amount_paisa' => 1_000, 'payable_reference' => 'PAY-1', 'payable_amount_paisa' => 5_000,
-        'idempotency_key' => 'cred-apply-2',
+    app(StockActions::class)->applySupplierCredit($manager, $po, [
+        'amount_paisa' => 1_000, 'idempotency_key' => 'cred-apply-2',
     ]);
     expect(app(StockActions::class)->supplierCreditBalancePaisa($supplier))->toBe(4_200);
 
@@ -626,9 +615,8 @@ test('credit application is capped by outstanding credit and payable, and revers
         'amount_paisa' => 500, 'reason' => 'payment bounced', 'idempotency_key' => 'cred-rev-1',
     ])->id)->toBe($reversal->id)
         ->and(app(StockActions::class)->supplierCreditBalancePaisa($supplier))->toBe(4_700);
-    app(StockActions::class)->applySupplierCredit($manager, $supplier, [
-        'amount_paisa' => 500, 'payable_reference' => 'PAY-1', 'payable_amount_paisa' => 5_000,
-        'idempotency_key' => 'cred-apply-3',
+    app(StockActions::class)->applySupplierCredit($manager, $po, [
+        'amount_paisa' => 500, 'idempotency_key' => 'cred-apply-3',
     ]);
     expect(app(StockActions::class)->supplierCreditBalancePaisa($supplier))->toBe(4_200);
     // Reversals cannot exceed the unreversed remainder, and a
@@ -677,10 +665,12 @@ test('migration 000036 rollback succeeds empty and re-applies', function () {
     $migration = require database_path('migrations/2026_12_31_000036_supplier_returns_and_credit_application.php');
     $migration->down();
     expect(Schema::hasTable('supplier_returns'))->toBeFalse()
-        ->and(Schema::hasColumn('supplier_credit_ledger', 'reversal_of_id'))->toBeFalse();
+        ->and(Schema::hasColumn('supplier_credit_ledger', 'reversal_of_id'))->toBeFalse()
+        ->and(Schema::hasColumn('supplier_credit_ledger', 'actor_membership_id'))->toBeFalse();
     $migration->up();
     expect(Schema::hasTable('supplier_returns'))->toBeTrue()
-        ->and(Schema::hasColumn('supplier_credit_ledger', 'reversal_of_id'))->toBeTrue();
+        ->and(Schema::hasColumn('supplier_credit_ledger', 'reversal_of_id'))->toBeTrue()
+        ->and(Schema::hasColumn('supplier_credit_ledger', 'actor_membership_id'))->toBeTrue();
 });
 
 test('return siblings: transferred stock and damaged-only lines reject; inactive supplier still settles; alert opens', function () {
@@ -721,9 +711,8 @@ test('return siblings: transferred stock and damaged-only lines reject; inactive
     expect(fn () => app(StockActions::class)->recordSupplierReturn($otherManager, $receiptLine, [
         'quantity_milli' => 1_000_000, 'reason' => 'claim', 'idempotency_key' => 'ret-cross',
     ]))->toThrow(AuthorizationException::class);
-    expect(fn () => app(StockActions::class)->applySupplierCredit($otherManager, $supplier, [
-        'amount_paisa' => 100, 'payable_reference' => 'PAY-X', 'payable_amount_paisa' => 100,
-        'idempotency_key' => 'cred-cross',
+    expect(fn () => app(StockActions::class)->applySupplierCredit($otherManager, $po, [
+        'amount_paisa' => 100, 'idempotency_key' => 'cred-cross',
     ]))->toThrow(AuthorizationException::class);
 
     // Inactive supplier takes no new orders, but existing
@@ -736,9 +725,136 @@ test('return siblings: transferred stock and damaged-only lines reject; inactive
     ]);
     expect($return->physical_milli)->toBe(2_000_000)
         ->and(DB::table('stock_alerts')->where('branch_id', $branch->id)->where('status', 'open')->count())->toBe(1);
-    $applied = app(StockActions::class)->applySupplierCredit($manager, $supplier, [
-        'amount_paisa' => 1_000, 'payable_reference' => 'PAY-OLD', 'payable_amount_paisa' => 1_000,
-        'idempotency_key' => 'cred-inactive',
+    $applied = app(StockActions::class)->applySupplierCredit($manager, $po, [
+        'amount_paisa' => 1_000, 'idempotency_key' => 'cred-inactive',
     ]);
     expect($applied->entry_type)->toBe('credit_applied');
+});
+
+test('credit payable is derived from an ordered PO, ledger entries carry actor, internal keys are reserved', function () {
+    [$tenant, $branch, $manager, , $rice, $supplier] = purchasingWorld();
+    $actions = app(StockActions::class);
+
+    // Grant 50,600 paisa of credit: damaged 9,200 + return of
+    // the accepted 8 kg (36,800) on PO1, plus a 1 kg return
+    // (4,600) on PO2. PO2's gross payable is its immutable
+    // line total, 46,000 — less than the outstanding credit.
+    $po1 = purchasingOrder($manager, $branch, $supplier, $rice);
+    $actions->orderPurchaseOrder($manager, $po1, ['idempotency_key' => 'po-derived-1-order']);
+    $receipt1 = purchasingReceive($manager, $po1, [
+        ['purchase_order_line_id' => $po1->lines->sole()->id, 'accepted_milli' => 8_000_000, 'damaged_milli' => 2_000_000],
+    ]);
+    $actions->recordSupplierReturn($manager, $receipt1->lines->sole(), [
+        'quantity_milli' => 8_000_000, 'reason' => 'claim', 'idempotency_key' => 'ret-derived-1',
+    ]);
+    $po2 = purchasingOrder($manager, $branch, $supplier, $rice, ['supplier_invoice_no' => 'INV-DERIVED']);
+    $actions->orderPurchaseOrder($manager, $po2, ['idempotency_key' => 'po-derived-2-order']);
+    $receipt2 = purchasingReceive($manager, $po2, [
+        ['purchase_order_line_id' => $po2->lines->sole()->id, 'accepted_milli' => 10_000_000],
+    ]);
+    $actions->recordSupplierReturn($manager, $receipt2->lines->sole(), [
+        'quantity_milli' => 1_000_000, 'reason' => 'claim', 'idempotency_key' => 'ret-derived-2',
+    ]);
+    expect($actions->supplierCreditBalancePaisa($supplier))->toBe(50_600)
+        ->and(SupplierCreditLedgerEntry::query()->pluck('actor_membership_id')->unique()->all())
+        ->toBe([$manager->id]);
+
+    // A draft or cancelled PO is not a payable, however large
+    // a caller-declared amount might claim it to be.
+    $draft = purchasingOrder($manager, $branch, $supplier, $rice);
+    expect(fn () => $actions->applySupplierCredit($manager, $draft, [
+        'amount_paisa' => 1_000, 'idempotency_key' => 'cred-derived-draft',
+    ]))->toThrow(ValidationException::class);
+    $cancelled = purchasingOrder($manager, $branch, $supplier, $rice);
+    $actions->orderPurchaseOrder($manager, $cancelled, ['idempotency_key' => 'po-derived-cancel-order']);
+    $actions->cancelPurchaseOrder($manager, $cancelled, ['idempotency_key' => 'po-derived-cancel']);
+    expect(fn () => $actions->applySupplierCredit($manager, $cancelled, [
+        'amount_paisa' => 1_000, 'idempotency_key' => 'cred-derived-cancelled',
+    ]))->toThrow(ValidationException::class);
+
+    // Branch-assigned manager of another branch cannot apply
+    // credit against this branch's payable.
+    $otherBranch = $tenant->branches()->create(['name' => 'Other', 'slug' => 'other', 'is_active' => true]);
+    $pinned = TenantMembership::factory()->create([
+        'tenant_id' => $tenant->id, 'role' => 'manager', 'branch_id' => $otherBranch->id,
+    ]);
+    expect(fn () => $actions->applySupplierCredit($pinned, $po2, [
+        'amount_paisa' => 1_000, 'idempotency_key' => 'cred-derived-pinned',
+    ]))->toThrow(AuthorizationException::class);
+
+    // The cap is the PO total derived from its snapshots, not
+    // a caller-declared figure: 46,001 rejects despite the
+    // 50,600 balance, 46,000 lands with derived evidence, and
+    // one more paisa exceeds the cumulative payable.
+    expect(fn () => $actions->applySupplierCredit($manager, $po2, [
+        'amount_paisa' => 46_001, 'idempotency_key' => 'cred-derived-over',
+    ]))->toThrow(ValidationException::class);
+    $applied = $actions->applySupplierCredit($manager, $po2, [
+        'amount_paisa' => 46_000, 'idempotency_key' => 'cred-derived-apply',
+    ]);
+    expect($applied->source_type)->toBe('purchase_order')
+        ->and($applied->source_id)->toBe($po2->id)
+        ->and($applied->payable_reference)->toBe('INV-DERIVED')
+        ->and($applied->payable_amount_paisa)->toBe(46_000)
+        ->and($applied->actor_membership_id)->toBe($manager->id)
+        ->and($actions->supplierCreditBalancePaisa($supplier))->toBe(4_600);
+    expect(fn () => $actions->applySupplierCredit($manager, $po2, [
+        'amount_paisa' => 1, 'idempotency_key' => 'cred-derived-one-more',
+    ]))->toThrow(ValidationException::class);
+
+    // Reversal carries its actor too, and deleting the
+    // membership afterwards keeps the historical attribution.
+    $reversal = $actions->reverseSupplierCredit($manager, $applied, [
+        'amount_paisa' => 46_000, 'reason' => 'settled in cash', 'idempotency_key' => 'cred-derived-reverse',
+    ]);
+    expect($reversal->actor_membership_id)->toBe($manager->id);
+    $manager->delete();
+    expect(SupplierCreditLedgerEntry::query()->whereNotNull('actor_membership_id')->count())
+        ->toBe(SupplierCreditLedgerEntry::query()->count());
+
+    // Internal credit-grant keys live in a reserved namespace:
+    // external callers cannot claim one and block a future
+    // grant insert, under any of the internal prefixes.
+    foreach (['internal:supplier-return-credit:1', 'supplier-return-credit:1', 'damaged-credit:goods-receipt-line:1'] as $key) {
+        expect(fn () => $actions->createSupplier($manager, [
+            'name' => 'Squatter', 'idempotency_key' => $key,
+        ]))->toThrow(ValidationException::class);
+    }
+    expect(SupplierCreditLedgerEntry::query()
+        ->where('entry_type', 'credit_grant')
+        ->pluck('idempotency_key')
+        ->every(fn (string $key) => str_starts_with($key, 'internal:')))->toBeTrue();
+});
+
+test('an ordered PO with net applied credit cannot be cancelled until the application reverses', function () {
+    [, $branch, $manager, , $rice, $supplier] = purchasingWorld();
+    $actions = app(StockActions::class);
+    $po1 = purchasingOrder($manager, $branch, $supplier, $rice);
+    $actions->orderPurchaseOrder($manager, $po1, ['idempotency_key' => 'po-cancel-guard-1-order']);
+    purchasingReceive($manager, $po1, [
+        ['purchase_order_line_id' => $po1->lines->sole()->id, 'accepted_milli' => 8_000_000, 'damaged_milli' => 2_000_000],
+    ]);
+
+    $future = purchasingOrder($manager, $branch, $supplier, $rice);
+    $actions->orderPurchaseOrder($manager, $future, ['idempotency_key' => 'po-cancel-guard-2-order']);
+    $applied = $actions->applySupplierCredit($manager, $future, [
+        'amount_paisa' => 5_000, 'idempotency_key' => 'cred-cancel-guard-apply',
+    ]);
+    expect(fn () => $actions->cancelPurchaseOrder($manager, $future, [
+        'idempotency_key' => 'po-cancel-guard-cancel',
+    ]))->toThrow(ValidationException::class);
+    expect($future->fresh()->status)->toBe('ordered');
+
+    $actions->reverseSupplierCredit($manager, $applied, [
+        'reason' => 'order abandoned', 'idempotency_key' => 'cred-cancel-guard-reverse',
+    ]);
+    expect($actions->cancelPurchaseOrder($manager, $future, [
+        'idempotency_key' => 'po-cancel-guard-cancel-2',
+    ])->status)->toBe('cancelled');
+    // Exact replay of the reversed application still returns
+    // the original entry instead of re-deciding on the
+    // now-cancelled payable.
+    expect($actions->applySupplierCredit($manager, $future, [
+        'amount_paisa' => 5_000, 'idempotency_key' => 'cred-cancel-guard-apply',
+    ])->id)->toBe($applied->id);
 });

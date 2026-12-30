@@ -1962,15 +1962,17 @@ test('concurrent credit applications cannot both spend one balance', function ()
     [, $supplierId] = purchasingRaceReceive($manager, $poId, $lineId, 'cred-compete', 400_000, 600_000);
     // Damaged credit: 600g of 1kg @ ৳46.00 = 2,760 paisa.
     $managerId = $manager->id;
-    $apply = fn (string $key, string $ref) => function () use ($managerId, $supplierId, $key, $ref) {
+    // The payable is the race PO itself (gross 4,600); the
+    // 2,760 balance is what the two applications compete for.
+    $apply = fn (string $key) => function () use ($managerId, $poId, $key) {
         app(StockActions::class)->applySupplierCredit(
             TenantMembership::query()->findOrFail($managerId),
-            Supplier::withoutTenantScope()->findOrFail($supplierId),
-            ['amount_paisa' => 2_000, 'payable_reference' => $ref, 'payable_amount_paisa' => 10_000, 'idempotency_key' => $key],
+            PurchaseOrder::withoutTenantScope()->findOrFail($poId),
+            ['amount_paisa' => 2_000, 'idempotency_key' => $key],
         );
     };
     [$results, $blocked] = stockRaceTwoWriters(
-        $supplierId, $apply('cred-race-1', 'PAY-R1'), $apply('cred-race-2', 'PAY-R2'), 'suppliers',
+        $supplierId, $apply('cred-race-1'), $apply('cred-race-2'), 'suppliers',
     );
 
     expect($blocked)->toBe([true, true])
@@ -1987,8 +1989,8 @@ test('concurrent credit reversals cannot exceed the unreversed remainder', funct
     [, $supplierId] = purchasingRaceReceive($manager, $poId, $lineId, 'cred-rev', 400_000, 600_000);
     $applied = app(StockActions::class)->applySupplierCredit(
         $manager,
-        Supplier::withoutTenantScope()->findOrFail($supplierId),
-        ['amount_paisa' => 2_000, 'payable_reference' => 'PAY-REV', 'payable_amount_paisa' => 10_000, 'idempotency_key' => 'cred-rev-apply'],
+        PurchaseOrder::withoutTenantScope()->findOrFail($poId),
+        ['amount_paisa' => 2_000, 'idempotency_key' => 'cred-rev-apply'],
     );
     $managerId = $manager->id;
     $appliedId = $applied->id;
