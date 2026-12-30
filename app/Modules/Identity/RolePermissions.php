@@ -52,6 +52,9 @@ class RolePermissions
         // (manager to the BDT 5,000 ceiling, owner above).
         'inventory.movements.record' => ['owner', 'manager', 'cashier', 'kitchen'],
         'inventory.writeoff' => ['owner', 'manager'],
+        // Plan 4.3 reorder points are branch inventory policy:
+        // owner/manager only, like recipes/transfers.
+        'inventory.alerts.manage' => ['owner', 'manager'],
     ];
 
     public static function allows(?TenantMembership $membership, string $ability): bool
