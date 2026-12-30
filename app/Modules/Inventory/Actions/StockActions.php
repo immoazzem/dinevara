@@ -2082,9 +2082,10 @@ class StockActions
         if ($ingredients->count() !== count($normalised)) {
             throw ValidationException::withMessages(['lines' => 'An ingredient belongs to another restaurant.']);
         }
-        if ($ingredients->contains(fn (Ingredient $i) => ! $i->is_active)) {
-            throw ValidationException::withMessages(['lines' => 'An ingredient is inactive; reactivate it before ordering.']);
-        }
+        // Ingredient/supplier activity is checked inside the
+        // transaction after the replay lookup: an exact retry
+        // returns the original draft even if either was
+        // deactivated since (plan 10.5, manual-receipt rule).
         $invoiceNo = trim((string) ($attrs['supplier_invoice_no'] ?? '')) ?: null;
         $this->assertExternalIdempotencyKey($attrs['idempotency_key']);
         $payloadHash = hash('sha256', json_encode(
@@ -2110,6 +2111,16 @@ class StockActions
                 }
                 if (! $lockedSupplier->is_active) {
                     throw ValidationException::withMessages(['supplier' => 'This supplier is inactive and cannot take new orders.']);
+                }
+                $lockedIngredients = Ingredient::withoutTenantScope()
+                    ->where('tenant_id', $branch->tenant_id)
+                    ->whereIn('id', array_keys($normalised))
+                    ->orderBy('id')
+                    ->lockForUpdate()
+                    ->get();
+                if ($lockedIngredients->count() !== count($normalised)
+                    || $lockedIngredients->contains(fn (Ingredient $i) => ! $i->is_active)) {
+                    throw ValidationException::withMessages(['lines' => 'An ingredient is inactive; reactivate it before ordering.']);
                 }
                 if ($invoiceNo !== null && PurchaseOrder::withoutTenantScope()
                     ->where('supplier_id', $supplier->id)
@@ -2183,6 +2194,24 @@ class StockActions
             }
             if (! $supplier->is_active) {
                 throw ValidationException::withMessages(['supplier' => 'This supplier is inactive and cannot take new orders.']);
+            }
+            // Ingredient activity is re-checked at ordering,
+            // like the supplier's: either may have been
+            // deactivated while the order sat in draft. The
+            // replay path above returns before these checks.
+            $ingredientIds = PurchaseOrderLine::withoutTenantScope()
+                ->where('purchase_order_id', $locked->id)
+                ->orderBy('ingredient_id')
+                ->pluck('ingredient_id');
+            $ingredients = Ingredient::withoutTenantScope()
+                ->where('tenant_id', $branch->tenant_id)
+                ->whereIn('id', $ingredientIds)
+                ->orderBy('id')
+                ->lockForUpdate()
+                ->get();
+            if ($ingredients->count() !== $ingredientIds->count()
+                || $ingredients->contains(fn (Ingredient $i) => ! $i->is_active)) {
+                throw ValidationException::withMessages(['lines' => 'An ingredient is inactive; reactivate it before ordering.']);
             }
             $locked->forceFill([
                 'status' => 'ordered',
