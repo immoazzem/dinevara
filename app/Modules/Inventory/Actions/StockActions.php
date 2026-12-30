@@ -2257,6 +2257,17 @@ class StockActions
                     'purchase_order' => 'Only a draft or ordered purchase order with no receipts can be cancelled.',
                 ]);
             }
+            // Credit applied against this order's payable is
+            // spent against a purchase that must still happen:
+            // cancelling would strand the application on a
+            // payable that no longer exists. Reverse the
+            // application first. The order lock serialises
+            // this check against a concurrent application.
+            if (bccomp($this->netAppliedCreditPaisa($locked), '0') > 0) {
+                throw ValidationException::withMessages([
+                    'purchase_order' => 'Supplier credit is applied against this order; reverse the application before cancelling.',
+                ]);
+            }
             $locked->forceFill([
                 'status' => 'cancelled',
                 'cancelled_by_membership_id' => $actor->id,
@@ -2527,7 +2538,8 @@ class StockActions
                             'amount_paisa' => $plan['damaged_credit'],
                             'source_type' => 'goods_receipt_line',
                             'source_id' => $receiptLine->id,
-                            'idempotency_key' => 'damaged-credit:goods-receipt-line:'.$receiptLine->id,
+                            'actor_membership_id' => $actor->id,
+                            'idempotency_key' => 'internal:damaged-credit:goods-receipt-line:'.$receiptLine->id,
                             'payload_hash' => hash('sha256', json_encode(
                                 [$receiptLine->id, $plan['damaged_credit']], JSON_THROW_ON_ERROR,
                             )),
@@ -2758,7 +2770,8 @@ class StockActions
                 'source_type' => 'supplier_return',
                 'source_id' => $return->id,
                 'reason' => $reason,
-                'idempotency_key' => 'supplier-return-credit:'.$return->id,
+                'actor_membership_id' => $actor->id,
+                'idempotency_key' => 'internal:supplier-return-credit:'.$return->id,
                 'payload_hash' => hash('sha256', json_encode(
                     [$return->id, $creditAmount], JSON_THROW_ON_ERROR,
                 )),
@@ -2774,44 +2787,48 @@ class StockActions
     }
 
     /**
-     * Apply supplier credit against a future purchase payable
-     * (plan 5.2). The payable is identified by reference with
-     * its amount pinned on first application: cumulative net
-     * applications against that reference (applications minus
-     * their reversals) can never exceed the payable, and no
-     * application can exceed the outstanding credit. The
-     * supplier row lock serialises every credit mutation, so
-     * concurrent applications cannot both spend one balance.
-     * Idempotent per tenant key.
+     * Apply supplier credit against a purchase order payable
+     * (plan 5.2). The payable is never caller-declared: it is
+     * an ordered (or partly/fully received) purchase order of
+     * the supplier, and its amount is derived from the order's
+     * immutable line snapshots — the gross purchase value the
+     * credit settles part of. Cumulative net applications
+     * against that order (applications minus their reversals)
+     * can never exceed the derived payable, and no application
+     * can exceed the outstanding credit. The supplier row lock
+     * serialises every credit mutation and the order lock
+     * serialises against cancellation, so concurrent
+     * applications cannot both spend one balance or one
+     * payable, and an order carrying net applied credit cannot
+     * be cancelled out from under it. Idempotent per tenant
+     * key; an exact replay returns the original entry even if
+     * the order has since been cancelled after a reversal.
      *
-     * @param  array{amount_paisa: int, payable_reference: string, payable_amount_paisa: int, reason?: string|null, idempotency_key: string}  $attrs
+     * @param  array{amount_paisa: int, reason?: string|null, idempotency_key: string}  $attrs
      */
-    public function applySupplierCredit(TenantMembership $actor, Supplier $supplier, array $attrs): SupplierCreditLedgerEntry
+    public function applySupplierCredit(TenantMembership $actor, PurchaseOrder $payableOrder, array $attrs): SupplierCreditLedgerEntry
     {
-        if ($actor->tenant_id !== $supplier->tenant_id
-            || ! RolePermissions::allows($actor, 'purchasing.orders.manage')) {
-            throw new AuthorizationException('You cannot apply supplier credit.');
-        }
+        $branch = Branch::withoutTenantScope()->findOrFail($payableOrder->branch_id);
+        $this->assertPurchasingActor($actor, $branch, 'purchasing.orders.manage');
         $amount = (int) $attrs['amount_paisa'];
-        $payableReference = trim((string) $attrs['payable_reference']);
-        $payableAmount = (int) $attrs['payable_amount_paisa'];
         $reason = trim((string) ($attrs['reason'] ?? '')) ?: null;
-        if ($amount <= 0 || $payableReference === '' || $payableAmount <= 0) {
+        if ($amount <= 0) {
             throw ValidationException::withMessages([
-                'amount_paisa' => 'Credit application needs a positive amount, a payable reference and its amount.',
+                'amount_paisa' => 'Credit application needs a positive amount.',
             ]);
         }
         $this->assertExternalIdempotencyKey($attrs['idempotency_key']);
         $payloadHash = hash('sha256', json_encode(
-            [$supplier->id, $amount, $payableReference, $payableAmount, $reason], JSON_THROW_ON_ERROR,
+            [$payableOrder->id, $payableOrder->supplier_id, $amount, $reason], JSON_THROW_ON_ERROR,
         ));
 
-        return DB::transaction(function () use ($supplier, $amount, $payableReference, $payableAmount, $reason, $attrs, $payloadHash) {
-            $this->claimIdempotencyKey($supplier->tenant_id, $attrs['idempotency_key'], 'supplier_credit_apply', $payloadHash);
-            Supplier::withoutTenantScope()->whereKey($supplier->id)->lockForUpdate()->firstOrFail();
+        return DB::transaction(function () use ($actor, $branch, $payableOrder, $amount, $reason, $attrs, $payloadHash) {
+            $this->claimIdempotencyKey($branch->tenant_id, $attrs['idempotency_key'], 'supplier_credit_apply', $payloadHash);
+            $supplier = Supplier::withoutTenantScope()->whereKey($payableOrder->supplier_id)->lockForUpdate()->firstOrFail();
+            $locked = PurchaseOrder::withoutTenantScope()->whereKey($payableOrder->id)->lockForUpdate()->firstOrFail();
 
             $replay = SupplierCreditLedgerEntry::withoutTenantScope()
-                ->where('tenant_id', $supplier->tenant_id)
+                ->where('tenant_id', $branch->tenant_id)
                 ->where('idempotency_key', $attrs['idempotency_key'])
                 ->first();
             if ($replay !== null) {
@@ -2821,48 +2838,81 @@ class StockActions
 
                 return $replay;
             }
+            if (! in_array($locked->status, ['ordered', 'partially_received', 'received'], true)) {
+                throw ValidationException::withMessages([
+                    'purchase_order' => 'Only an ordered purchase order is a payable credit can settle.',
+                ]);
+            }
             if ($amount > $this->supplierCreditBalancePaisa($supplier)) {
                 throw ValidationException::withMessages([
                     'amount_paisa' => 'Credit application exceeds the outstanding supplier credit.',
                 ]);
             }
-            $entries = SupplierCreditLedgerEntry::withoutTenantScope()
-                ->where('tenant_id', $supplier->tenant_id)
-                ->where('supplier_id', $supplier->id)
-                ->where('payable_reference', $payableReference)
-                ->get();
-            $netApplied = '0';
-            foreach ($entries as $entry) {
-                if ($entry->entry_type === 'credit_applied') {
-                    if ((int) $entry->payable_amount_paisa !== $payableAmount) {
-                        throw ValidationException::withMessages([
-                            'payable_amount_paisa' => 'This payable reference already carries a different payable amount.',
-                        ]);
-                    }
-                    $netApplied = bcadd($netApplied, (string) $entry->amount_paisa);
-                } elseif ($entry->entry_type === 'credit_reversed' && $entry->reversal_of_id !== null) {
-                    $netApplied = bcsub($netApplied, (string) $entry->amount_paisa);
-                }
-            }
-            if (bccomp(bcadd($netApplied, (string) $amount), (string) $payableAmount) > 0) {
+            $payableAmount = $this->purchaseOrderPayablePaisa($locked);
+            if ($payableAmount <= 0
+                || bccomp(bcadd($this->netAppliedCreditPaisa($locked), (string) $amount), (string) $payableAmount) > 0) {
                 throw ValidationException::withMessages([
-                    'amount_paisa' => 'Credit application exceeds the payable amount for this reference.',
+                    'amount_paisa' => 'Credit application exceeds the purchase order payable amount.',
                 ]);
             }
 
             return SupplierCreditLedgerEntry::create([
-                'tenant_id' => $supplier->tenant_id,
-                'supplier_id' => $supplier->id,
+                'tenant_id' => $branch->tenant_id,
+                'supplier_id' => $locked->supplier_id,
                 'entry_type' => 'credit_applied',
                 'amount_paisa' => $amount,
-                'source_type' => 'purchase_payable',
-                'payable_reference' => $payableReference,
+                'source_type' => 'purchase_order',
+                'source_id' => $locked->id,
+                'payable_reference' => $locked->supplier_invoice_no ?? 'PO-'.$locked->id,
                 'payable_amount_paisa' => $payableAmount,
                 'reason' => $reason,
+                'actor_membership_id' => $actor->id,
                 'idempotency_key' => $attrs['idempotency_key'],
                 'payload_hash' => $payloadHash,
             ]);
         });
+    }
+
+    /** Gross payable of a purchase order: its immutable line snapshot total. */
+    private function purchaseOrderPayablePaisa(PurchaseOrder $po): int
+    {
+        $total = '0';
+        foreach (PurchaseOrderLine::withoutTenantScope()
+            ->where('purchase_order_id', $po->id)->get(['line_value_paisa']) as $line) {
+            $total = bcadd($total, (string) $line->line_value_paisa);
+        }
+
+        return self::toInt($total);
+    }
+
+    /**
+     * Net credit applied against one purchase order payable:
+     * applications sourced to the order minus reversals of
+     * those applications, as a bcmath string.
+     */
+    private function netAppliedCreditPaisa(PurchaseOrder $po): string
+    {
+        $applications = SupplierCreditLedgerEntry::withoutTenantScope()
+            ->where('tenant_id', $po->tenant_id)
+            ->where('supplier_id', $po->supplier_id)
+            ->where('entry_type', 'credit_applied')
+            ->where('source_type', 'purchase_order')
+            ->where('source_id', $po->id)
+            ->get(['id', 'amount_paisa']);
+        $net = '0';
+        foreach ($applications as $application) {
+            $net = bcadd($net, (string) $application->amount_paisa);
+        }
+        if ($applications->isNotEmpty()) {
+            foreach (SupplierCreditLedgerEntry::withoutTenantScope()
+                ->where('entry_type', 'credit_reversed')
+                ->whereIn('reversal_of_id', $applications->pluck('id'))
+                ->get(['amount_paisa']) as $reversal) {
+                $net = bcsub($net, (string) $reversal->amount_paisa);
+            }
+        }
+
+        return $net;
     }
 
     /**
@@ -2897,7 +2947,7 @@ class StockActions
             [$entry->id, $requestedAmount, $reason], JSON_THROW_ON_ERROR,
         ));
 
-        return DB::transaction(function () use ($entry, $requestedAmount, $reason, $attrs, $payloadHash) {
+        return DB::transaction(function () use ($actor, $entry, $requestedAmount, $reason, $attrs, $payloadHash) {
             $this->claimIdempotencyKey($entry->tenant_id, $attrs['idempotency_key'], 'supplier_credit_reverse', $payloadHash);
             $supplier = Supplier::withoutTenantScope()->whereKey($entry->supplier_id)->lockForUpdate()->firstOrFail();
             $locked = SupplierCreditLedgerEntry::withoutTenantScope()->whereKey($entry->id)->lockForUpdate()->firstOrFail();
@@ -2948,6 +2998,7 @@ class StockActions
                 'payable_amount_paisa' => $locked->payable_amount_paisa,
                 'reversal_of_id' => $locked->id,
                 'reason' => $reason,
+                'actor_membership_id' => $actor->id,
                 'idempotency_key' => $attrs['idempotency_key'],
                 'payload_hash' => $payloadHash,
             ]);
@@ -3440,13 +3491,24 @@ class StockActions
         return is_int($value) && $value >= 0 ? $value : $default;
     }
 
-    /** Internal serve keys are reserved; external callers cannot claim one. */
+    /**
+     * Internal idempotency keys are reserved; external callers
+     * cannot claim one. Serve deductions and the supplier
+     * credit grants posted as a side effect of a receipt or
+     * return generate their own keys — if a caller could claim
+     * that namespace first, the grant insert would collide and
+     * roll the whole receipt/return back. The pre-namespace
+     * grant prefixes stay reserved too, so keys already issued
+     * under them cannot be squatted either.
+     */
     private function assertExternalIdempotencyKey(string $key): void
     {
-        if (str_starts_with($key, 'serve:')) {
-            throw ValidationException::withMessages([
-                'idempotency_key' => 'This idempotency key prefix is reserved for serve deductions.',
-            ]);
+        foreach (['serve:', 'internal:', 'damaged-credit:', 'supplier-return-credit:'] as $prefix) {
+            if (str_starts_with($key, $prefix)) {
+                throw ValidationException::withMessages([
+                    'idempotency_key' => 'This idempotency key prefix is reserved for internal operations.',
+                ]);
+            }
         }
     }
 
