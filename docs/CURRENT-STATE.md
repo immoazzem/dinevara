@@ -1,5 +1,27 @@
 # Current State
 
+Updated: 2026-12-30 (P3-02e branch transfers, plan 4.5,
+after counts merged aadf2f4: migration 000034 adds
+stock_transfers/lines/allocations plus source_batch_id and
+unique transfer_allocation_id on batches. Request moves
+nothing; approval locks source batches FEFO, writes one
+allocation per source batch preserving its individual cost,
+expiry and allocated paisa value (never blended; unknown
+cost stays null) and posts transfer_out — stock available at
+neither branch, valued in transit at source costs. Dispatch
+marks in_transit; receipt creates one destination batch per
+allocation at the preserved value with source identity link
+and transfer_in movements (expired-in-transit received as
+expired physical stock); retried receipt finds existing
+destination batches. Cancel before receipt reverses
+allocations exactly onto source batches. All steps
+tenant-idempotent via the cross-action registry;
+inventory.transfers.manage (owner/manager, branch-assigned
+actors act only on their branch's step); gates taken for both
+branches in branch-id order. Low-stock alerts evaluate at
+both ends. No UI yet; P3-03 suppliers next. Parent
+branch/PR/Nila; no merge)
+
 Updated: 2026-12-30 (PR #48 denied-outcome residual, no
 merge: a separation-denied count approval now persists
 outcome='denied' on its idempotency registry key, like the

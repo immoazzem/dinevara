@@ -1,5 +1,26 @@
 # Changelog
 
+## 2026-12-30 — P3-02e branch transfers (plan 4.5)
+
+- Migration 000034: `stock_transfers`, `stock_transfer_lines`,
+  `stock_transfer_allocations` (unique per line+source batch),
+  `stock_batches.source_batch_id` identity link and unique
+  `transfer_allocation_id`.
+- Request → approve (FEFO allocations per source batch,
+  per-batch cost/expiry/allocated paisa preserved, never
+  blended; `transfer_out` posted, in-transit valued at source
+  costs, available at neither branch) → dispatch → receive
+  (one destination batch per allocation at preserved value,
+  `transfer_in` per batch; expired-in-transit received as
+  expired). Cancel before receipt reverses exactly onto
+  source batches. Fixture F exact (৳440 + ৳92 = ৳532 in
+  transit, tenant net zero).
+- Unknown-cost provenance survives transfers as null
+  (`transfer_unknown_cost`), never known zero.
+  `inventory.transfers.manage` owner/manager; per-step
+  tenant idempotency; genuine PG races (approve-vs-waste,
+  concurrent receives) with pg_blocking_pids proof.
+
 ## 2026-12-30 — PR #48 denied-outcome residual
 
 - Separation-denied approval persists `outcome='denied'` on
