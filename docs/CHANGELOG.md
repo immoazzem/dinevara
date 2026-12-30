@@ -1,5 +1,27 @@
 # Changelog
 
+## 2026-12-31 — PR #50 residual P1s (no merge)
+
+- PO-line trigger parent lock: the migration 000035 line
+  guard read the parent PO status without locking, so a
+  bulk line insert/delete could pass the draft check while
+  ordering was in flight and commit into an ordered order.
+  The trigger now locks the parent row first (ordering
+  locks the same row), blocks, re-reads the committed
+  status and rejects — proven with genuine PostgreSQL
+  races (pg_blocking_pids) for both insert and delete.
+  Lines of a cancelled-after-ordering PO are also no
+  longer deletable (model + trigger); never-ordered
+  cancelled paperwork still is.
+- Immutable-evidence actor ids are historical attribution
+  with no foreign key (PO created/ordered/cancelled,
+  goods-receipt received-by; price-history goods_receipt_id
+  likewise), like stock_movements: ON DELETE SET NULL
+  would UPDATE immutable/append-only evidence and trip its
+  guard trigger, making staff memberships undeletable.
+  Deleting the membership now succeeds and the recorded
+  ids stay as recorded.
+
 ## 2026-12-31 — PR #50 corrective (Nila P1/P2, no merge)
 
 - Immutable PO snapshots enforced, not just documented:

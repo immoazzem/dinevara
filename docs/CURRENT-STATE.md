@@ -1,5 +1,24 @@
 # Current State
 
+Updated: 2026-12-31 (PR #50 residual P1s, no merge: the
+PO-line trigger now locks the parent purchase-order row
+before reading its status, so bulk line insert/delete
+serializes against ordering instead of passing on a stale
+draft snapshot and committing into an ordered order —
+genuine PG races proven blocked via pg_blocking_pids, then
+rejected. Lines of a cancelled-after-ordering PO can no
+longer be deleted (model + trigger, ordered_at evidence),
+matching PO deletion; never-ordered cancelled lines still
+can. Actor ids on immutable purchasing evidence (PO
+created/ordered/cancelled, goods-receipt received-by) are
+historical attribution with no foreign key, like
+stock_movements: ON DELETE SET NULL would UPDATE the
+evidence and trip its guard trigger, making staff
+undeletable; deleting the membership now succeeds and the
+recorded ids stay. Price-history goods_receipt_id is the
+same historical-reference sibling. Parent uploads PR #50 +
+Nila re-review; MH merge approval still required)
+
 Updated: 2026-12-31 (PR #50 corrective, Nila P1/P2, no
 merge: PO snapshots and purchasing evidence are immutable
 at model and database level — line snapshot fields never
