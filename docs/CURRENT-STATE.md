@@ -1,5 +1,22 @@
 # Current State
 
+Updated: 2026-12-30 (PR #48 denied-outcome residual, no
+merge: a separation-denied count approval now persists
+outcome='denied' on its idempotency registry key, like the
+re-review return, so a same-key retry replays the denial
+even after later movements drop the trigger or a fresh
+attempt has since approved — concurrent same-key retries
+proven with pg_blocking_pids; only a fresh attempt can
+approve the smaller figures. Sibling sweep: count approval
+is the only claimed stock action that commits a non-success
+outcome and throws outside its transaction; every other
+claimed action (receipt, movement, expiry write-off,
+shortage resolution, count open/submit/reject, serve
+deduction) throws inside its transaction, rolling the claim
+back with everything else, so those keys stay reusable and
+carry no outcome. Parent uploads PR #48 + Nila re-review;
+MH merge approval still required)
+
 Updated: 2026-12-30 (PR #48 residuals, no merge: a count
 approval returned for re-review persists that outcome on its
 idempotency registry key (migration 000033 outcome), so a

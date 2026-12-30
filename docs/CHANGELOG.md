@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-12-30 — PR #48 denied-outcome residual
+
+- Separation-denied approval persists `outcome='denied'` on
+  its idempotency registry key: a same-key retry replays the
+  denial even after the trigger drops or a fresh attempt has
+  approved; only a fresh attempt can approve. Sibling sweep
+  confirmed count approval is the only claimed stock action
+  committing a non-success outcome — all other claimed
+  actions roll their claim back on failure, keys reusable.
+
 ## 2026-12-30 — PR #48 residuals
 
 - Re-review outcome persisted on the idempotency registry
