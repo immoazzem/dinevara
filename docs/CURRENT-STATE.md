@@ -1,5 +1,24 @@
 # Current State
 
+Updated: 2026-12-30 (PR #49 corrective, Nila P1s, no merge:
+transfer cancel restores the source batch's cumulative
+valuation position (allocated value recomputed for the
+reduced allocated quantity, reversal movement carries the
+value actually returned) instead of subtracting the
+originally allocated paisa, which stranded the rounding an
+intervening consumption absorbed; unknown-cost reversal
+stays null. Receipt and cancel run paired
+excluding/including low-stock evaluations at one instant —
+all created destination batches excluded, restored quantity
+subtracted — so expiry crossings during the receipt/reversal
+open their alert instead of being masked (genuine PG races,
+above-point close + exactly-on-point hold; concurrent
+receive-vs-cancel exactly one outcome). Migration 000034
+rollback is populated-safe on SQLite (transfer tables first,
+FK enforcement deferred to commit during the batch-column
+rebuild) and re-applies. Parent uploads PR #49 + Nila
+re-review; MH merge approval still required)
+
 Updated: 2026-12-30 (P3-02e branch transfers, plan 4.5,
 after counts merged aadf2f4: migration 000034 adds
 stock_transfers/lines/allocations plus source_batch_id and

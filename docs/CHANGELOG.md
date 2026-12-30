@@ -1,5 +1,29 @@
 # Changelog
 
+## 2026-12-30 — PR #49 corrective (Nila P1s, no merge)
+
+- Transfer cancel restores the source batch's cumulative
+  valuation position instead of subtracting the originally
+  allocated paisa: intervening consumption can absorb the
+  rounding an allocation skipped (or the reverse), and
+  subtracting the original figure stranded that paisa in
+  allocated value, misvaluing restored stock. The reversal
+  movement carries the value actually returned; unknown-cost
+  reversal stays null.
+- Transfer receipt and cancel run paired
+  excluding/including low-stock evaluations at one instant
+  (all created destination batches excluded; restored
+  quantity subtracted), so an expiry crossing at the
+  destination/source during the receipt/reversal opens its
+  alert instead of being masked by arriving/restored stock —
+  genuine PG races, above-point close and exactly-on-point
+  hold.
+- Migration 000034 rollback works populated on SQLite:
+  transfer tables drop first and FK enforcement defers to
+  commit while the batch link columns rebuild; batches and
+  ledger survive, re-apply verified. Concurrent
+  receive-vs-cancel race: exactly one terminal outcome.
+
 ## 2026-12-30 — P3-02e branch transfers (plan 4.5)
 
 - Migration 000034: `stock_transfers`, `stock_transfer_lines`,
