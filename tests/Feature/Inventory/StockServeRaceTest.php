@@ -6,6 +6,7 @@ use App\Modules\Inventory\Actions\RecipeActions;
 use App\Modules\Inventory\Actions\StockActions;
 use App\Modules\Inventory\Models\Ingredient;
 use App\Modules\Inventory\Models\Recipe;
+use App\Modules\Inventory\Models\StockCount;
 use App\Modules\Inventory\Models\StockShortage;
 use App\Modules\Kitchen\Actions\KitchenActions;
 use App\Modules\Kitchen\Models\KitchenTicketItem;
@@ -44,7 +45,7 @@ afterEach(function () {
     // cleanup must bypass its guard trigger.
     DB::statement("SET session_replication_role = 'replica'");
     foreach ([
-        'domain_event_outbox', 'stock_alerts', 'branch_ingredient_reorder_points', 'stock_idempotency_keys', 'stock_shortages', 'stock_movements', 'stock_allocations', 'stock_deductions', 'stock_batches',
+        'domain_event_outbox', 'stock_alerts', 'branch_ingredient_reorder_points', 'stock_count_lines', 'stock_counts', 'stock_idempotency_keys', 'stock_shortages', 'stock_movements', 'stock_allocations', 'stock_deductions', 'stock_batches',
         'kitchen_ticket_items', 'kitchen_tickets', 'order_item_modifiers', 'order_items', 'order_events', 'orders',
         'modifier_recipe_effects', 'recipe_version_lines', 'recipe_versions', 'recipes', 'ingredients',
         'branch_products', 'products', 'categories', 'branches', 'tenant_memberships', 'tenant_settings',
@@ -1040,4 +1041,93 @@ test('expiry sweep passes are bounded per branch and the remainder waits for the
     // The bounded remainder is picked up by the next sweep.
     expect(app(StockActions::class)->markExpiredBatches($branch))->toBe(1)
         ->and(DB::table('stock_batches')->where('status', 'active')->count())->toBe(0);
+});
+
+test('concurrent count opens for one ingredient: exactly one in-flight count', function () {
+    [, $branch, , $manager, $rice] = stockRaceWorld();
+    $batch = app(StockActions::class)->receiveBatch($manager, $branch, $rice, [
+        'quantity_milli' => 1_000_000, 'batch_value_paisa' => 10_000,
+        'source_type' => 'opening', 'idempotency_key' => 'count-race-batch',
+    ]);
+    [$managerId, $branchId, $riceId, $tenantId] = [$manager->id, $branch->id, $rice->id, $branch->tenant_id];
+
+    // The batch lock-holder stalls writer A only if A locks
+    // batches; count open serialises on the ingredient gate
+    // instead, so hold the gate directly: both opens must
+    // prove pg_blocking_pids contention behind it.
+    DB::commit();
+    DB::disconnect();
+    $dir = sys_get_temp_dir().'/dinevara-count-race-'.getmypid().'-'.uniqid();
+    mkdir($dir, 0777, true);
+    $holder = stockRaceChild($dir, 'holder', function () use ($dir, $tenantId, $branchId, $riceId) {
+        DB::beginTransaction();
+        DB::select('SELECT pg_advisory_xact_lock(hashtextextended(?, 0))', ["dinevara-stock:{$tenantId}:{$branchId}:{$riceId}"]);
+        file_put_contents("{$dir}/locked", '1');
+        stockRaceWaitFile("{$dir}/release");
+        DB::commit();
+    });
+    $open = fn (string $key) => function () use ($managerId, $branchId, $riceId, $key) {
+        app(StockActions::class)->openStockCount(
+            TenantMembership::withoutTenantScope()->findOrFail($managerId),
+            Branch::withoutTenantScope()->findOrFail($branchId),
+            [$riceId],
+            ['idempotency_key' => $key],
+        );
+    };
+    $a = stockRaceChild($dir, 'a', $open('count-race-open-a'));
+    $b = stockRaceChild($dir, 'b', $open('count-race-open-b'));
+    DB::reconnect();
+    touch("{$dir}/holder.go");
+    stockRaceWaitFile("{$dir}/locked");
+    touch("{$dir}/a.go");
+    $blockedA = stockRaceWaitBlocked($dir, 'a');
+    touch("{$dir}/b.go");
+    $blockedB = stockRaceWaitBlocked($dir, 'b');
+    touch("{$dir}/release");
+    pcntl_waitpid($holder, $status);
+    pcntl_waitpid($a, $status);
+    pcntl_waitpid($b, $status);
+    $results = [
+        (string) @file_get_contents("{$dir}/a.txt"),
+        (string) @file_get_contents("{$dir}/b.txt"),
+    ];
+    DB::beginTransaction();
+
+    sort($results);
+    expect([$blockedA, $blockedB])->toBe([true, true])
+        ->and($results[0])->toBe('done')
+        ->and($results[1])->toStartWith('error:')
+        ->and(DB::table('stock_counts')->count())->toBe(1)
+        ->and(DB::table('stock_count_lines')->whereNotNull('active_key')->count())->toBe(1)
+        ->and((int) DB::table('stock_count_lines')->value('expected_milli'))->toBe(1_000_000);
+});
+
+test('concurrent count approvals post the variance exactly once', function () {
+    [, $branch, , $manager, $rice] = stockRaceWorld();
+    $batch = app(StockActions::class)->receiveBatch($manager, $branch, $rice, [
+        'quantity_milli' => 1_000_000, 'batch_value_paisa' => 10_000,
+        'source_type' => 'opening', 'idempotency_key' => 'count-approve-race-batch',
+    ]);
+    $actions = app(StockActions::class);
+    $count = $actions->openStockCount($manager, $branch, [$rice->id], ['idempotency_key' => 'count-approve-race-open']);
+    $actions->submitStockCount($manager, $count, [$rice->id => 990_000], ['idempotency_key' => 'count-approve-race-submit']);
+    [$managerId, $countId] = [$manager->id, $count->id];
+
+    $approve = fn (string $key) => function () use ($managerId, $countId, $key) {
+        app(StockActions::class)->approveStockCount(
+            TenantMembership::withoutTenantScope()->findOrFail($managerId),
+            StockCount::withoutTenantScope()->findOrFail($countId),
+            ['idempotency_key' => $key],
+        );
+    };
+    [$results, $blocked] = stockRaceTwoWriters($batch->id, $approve('count-approve-race-a'), $approve('count-approve-race-b'));
+
+    sort($results);
+    expect($blocked)->toBe([true, true])
+        ->and($results[0])->toBe('done')
+        ->and($results[1])->toStartWith('error:')
+        ->and(DB::table('stock_counts')->where('status', 'approved')->count())->toBe(1)
+        ->and(DB::table('stock_movements')->where('type', 'count_variance')->count())->toBe(1)
+        ->and((int) DB::table('stock_movements')->where('type', 'count_variance')->sum('quantity_milli'))->toBe(-10_000)
+        ->and((int) DB::table('stock_batches')->where('id', $batch->id)->value('remaining_milli'))->toBe(990_000);
 });
