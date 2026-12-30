@@ -18,5 +18,5 @@ class StockIdempotencyKey extends Model
 {
     use BelongsToTenant;
 
-    protected $fillable = ['tenant_id', 'idempotency_key', 'action', 'payload_hash'];
+    protected $fillable = ['tenant_id', 'idempotency_key', 'action', 'payload_hash', 'outcome'];
 }

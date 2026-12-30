@@ -6,6 +6,7 @@ use App\Modules\Inventory\Actions\RecipeActions;
 use App\Modules\Inventory\Actions\StockActions;
 use App\Modules\Inventory\Models\Ingredient;
 use App\Modules\Inventory\Models\Recipe;
+use App\Modules\Inventory\Models\StockCount;
 use App\Modules\Inventory\Models\StockShortage;
 use App\Modules\Kitchen\Actions\KitchenActions;
 use App\Modules\Kitchen\Models\KitchenTicketItem;
@@ -14,9 +15,11 @@ use App\Modules\Menu\Models\Product;
 use App\Modules\Ordering\Actions\PlaceOrder;
 use App\Modules\Platform\Models\Tenant;
 use App\Modules\Tenancy\TenantContext;
+use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
 
 /**
  * Genuine PostgreSQL races (plan 3.4): forked workers serve
@@ -44,7 +47,7 @@ afterEach(function () {
     // cleanup must bypass its guard trigger.
     DB::statement("SET session_replication_role = 'replica'");
     foreach ([
-        'domain_event_outbox', 'stock_alerts', 'branch_ingredient_reorder_points', 'stock_idempotency_keys', 'stock_shortages', 'stock_movements', 'stock_allocations', 'stock_deductions', 'stock_batches',
+        'domain_event_outbox', 'stock_alerts', 'branch_ingredient_reorder_points', 'stock_count_lines', 'stock_counts', 'stock_idempotency_keys', 'stock_shortages', 'stock_movements', 'stock_allocations', 'stock_deductions', 'stock_batches',
         'kitchen_ticket_items', 'kitchen_tickets', 'order_item_modifiers', 'order_items', 'order_events', 'orders',
         'modifier_recipe_effects', 'recipe_version_lines', 'recipe_versions', 'recipes', 'ingredients',
         'branch_products', 'products', 'categories', 'branches', 'tenant_memberships', 'tenant_settings',
@@ -231,11 +234,11 @@ function stockRaceWaitFile(string $path, int $timeoutSeconds = 30): bool
 }
 
 /** Child body: hold a batch row lock until the release file appears. */
-function stockRaceLockHolder(string $dir, int $batchId): callable
+function stockRaceLockHolder(string $dir, int $batchId, string $table = 'stock_batches'): callable
 {
-    return function () use ($dir, $batchId) {
+    return function () use ($dir, $batchId, $table) {
         DB::beginTransaction();
-        DB::table('stock_batches')->where('id', $batchId)->lockForUpdate()->first();
+        DB::table($table)->where('id', $batchId)->lockForUpdate()->first();
         file_put_contents("{$dir}/locked", '1');
         stockRaceWaitFile("{$dir}/release");
         DB::commit();
@@ -391,13 +394,13 @@ test('receipt cannot interleave a multi-ingredient serve decision', function () 
  *
  * @return array{0: list<string>, 1: list<bool>}
  */
-function stockRaceTwoWriters(int $batchId, callable $first, callable $second): array
+function stockRaceTwoWriters(int $batchId, callable $first, callable $second, string $table = 'stock_batches'): array
 {
     DB::commit();
     DB::disconnect();
     $dir = sys_get_temp_dir().'/dinevara-stock-writers-'.getmypid().'-'.uniqid();
     mkdir($dir, 0777, true);
-    $holder = stockRaceChild($dir, 'holder', stockRaceLockHolder($dir, $batchId));
+    $holder = stockRaceChild($dir, 'holder', stockRaceLockHolder($dir, $batchId, $table));
     $a = stockRaceChild($dir, 'a', $first);
     $b = stockRaceChild($dir, 'b', $second);
     DB::reconnect();
@@ -1040,4 +1043,254 @@ test('expiry sweep passes are bounded per branch and the remainder waits for the
     // The bounded remainder is picked up by the next sweep.
     expect(app(StockActions::class)->markExpiredBatches($branch))->toBe(1)
         ->and(DB::table('stock_batches')->where('status', 'active')->count())->toBe(0);
+});
+
+test('concurrent count opens for one ingredient: exactly one in-flight count', function () {
+    [, $branch, , $manager, $rice] = stockRaceWorld();
+    $batch = app(StockActions::class)->receiveBatch($manager, $branch, $rice, [
+        'quantity_milli' => 1_000_000, 'batch_value_paisa' => 10_000,
+        'source_type' => 'opening', 'idempotency_key' => 'count-race-batch',
+    ]);
+    [$managerId, $branchId, $riceId, $tenantId] = [$manager->id, $branch->id, $rice->id, $branch->tenant_id];
+
+    // The batch lock-holder stalls writer A only if A locks
+    // batches; count open serialises on the ingredient gate
+    // instead, so hold the gate directly: both opens must
+    // prove pg_blocking_pids contention behind it.
+    DB::commit();
+    DB::disconnect();
+    $dir = sys_get_temp_dir().'/dinevara-count-race-'.getmypid().'-'.uniqid();
+    mkdir($dir, 0777, true);
+    $holder = stockRaceChild($dir, 'holder', function () use ($dir, $tenantId, $branchId, $riceId) {
+        DB::beginTransaction();
+        DB::select('SELECT pg_advisory_xact_lock(hashtextextended(?, 0))', ["dinevara-stock:{$tenantId}:{$branchId}:{$riceId}"]);
+        file_put_contents("{$dir}/locked", '1');
+        stockRaceWaitFile("{$dir}/release");
+        DB::commit();
+    });
+    $open = fn (string $key) => function () use ($managerId, $branchId, $riceId, $key) {
+        app(StockActions::class)->openStockCount(
+            TenantMembership::withoutTenantScope()->findOrFail($managerId),
+            Branch::withoutTenantScope()->findOrFail($branchId),
+            [$riceId],
+            ['idempotency_key' => $key],
+        );
+    };
+    $a = stockRaceChild($dir, 'a', $open('count-race-open-a'));
+    $b = stockRaceChild($dir, 'b', $open('count-race-open-b'));
+    DB::reconnect();
+    touch("{$dir}/holder.go");
+    stockRaceWaitFile("{$dir}/locked");
+    touch("{$dir}/a.go");
+    $blockedA = stockRaceWaitBlocked($dir, 'a');
+    touch("{$dir}/b.go");
+    $blockedB = stockRaceWaitBlocked($dir, 'b');
+    touch("{$dir}/release");
+    pcntl_waitpid($holder, $status);
+    pcntl_waitpid($a, $status);
+    pcntl_waitpid($b, $status);
+    $results = [
+        (string) @file_get_contents("{$dir}/a.txt"),
+        (string) @file_get_contents("{$dir}/b.txt"),
+    ];
+    DB::beginTransaction();
+
+    sort($results);
+    expect([$blockedA, $blockedB])->toBe([true, true])
+        ->and($results[0])->toBe('done')
+        ->and($results[1])->toStartWith('error:')
+        ->and(DB::table('stock_counts')->count())->toBe(1)
+        ->and(DB::table('stock_count_lines')->whereNotNull('active_key')->count())->toBe(1)
+        ->and((int) DB::table('stock_count_lines')->value('expected_milli'))->toBe(1_000_000);
+});
+
+test('concurrent count approvals post the variance exactly once', function () {
+    [, $branch, , $manager, $rice] = stockRaceWorld();
+    $batch = app(StockActions::class)->receiveBatch($manager, $branch, $rice, [
+        'quantity_milli' => 1_000_000, 'batch_value_paisa' => 10_000,
+        'source_type' => 'opening', 'idempotency_key' => 'count-approve-race-batch',
+    ]);
+    $actions = app(StockActions::class);
+    $count = $actions->openStockCount($manager, $branch, [$rice->id], ['idempotency_key' => 'count-approve-race-open']);
+    $actions->submitStockCount($manager, $count, [$rice->id => 990_000], ['idempotency_key' => 'count-approve-race-submit']);
+    [$managerId, $countId] = [$manager->id, $count->id];
+
+    $approve = fn (string $key) => function () use ($managerId, $countId, $key) {
+        app(StockActions::class)->approveStockCount(
+            TenantMembership::withoutTenantScope()->findOrFail($managerId),
+            StockCount::withoutTenantScope()->findOrFail($countId),
+            ['idempotency_key' => $key],
+        );
+    };
+    [$results, $blocked] = stockRaceTwoWriters($batch->id, $approve('count-approve-race-a'), $approve('count-approve-race-b'));
+
+    sort($results);
+    expect($blocked)->toBe([true, true])
+        ->and($results[0])->toBe('done')
+        ->and($results[1])->toStartWith('error:')
+        ->and(DB::table('stock_counts')->where('status', 'approved')->count())->toBe(1)
+        ->and(DB::table('stock_movements')->where('type', 'count_variance')->count())->toBe(1)
+        ->and((int) DB::table('stock_movements')->where('type', 'count_variance')->sum('quantity_milli'))->toBe(-10_000)
+        ->and((int) DB::table('stock_batches')->where('id', $batch->id)->value('remaining_milli'))->toBe(990_000);
+});
+
+test('concurrent approvals cannot bypass re-review; acknowledged approval posts once', function () {
+    [$tenant, $branch, , $manager, $rice] = stockRaceWorld();
+    $cashier = TenantMembership::factory()->create(['tenant_id' => $tenant->id, 'role' => 'cashier']);
+    $actions = app(StockActions::class);
+    $actions->receiveBatch($manager, $branch, $rice, [
+        'quantity_milli' => 10_000_000, 'batch_value_paisa' => 6_000_000,
+        'source_type' => 'opening', 'idempotency_key' => 'rereview-race-cheap',
+        'expiry_date' => now('Asia/Dhaka')->addMonth()->toDateString(),
+    ]);
+    $expensive = $actions->receiveBatch($manager, $branch, $rice, [
+        'quantity_milli' => 100_000, 'batch_value_paisa' => 200_000,
+        'source_type' => 'opening', 'idempotency_key' => 'rereview-race-expensive',
+        'expiry_date' => now('Asia/Dhaka')->addDay()->toDateString(),
+    ]);
+    $count = $actions->openStockCount($cashier, $branch, [$rice->id], ['idempotency_key' => 'rereview-race-open']);
+    $actions->submitStockCount($cashier, $count, [$rice->id => 10_000_000], ['idempotency_key' => 'rereview-race-submit']);
+    [$managerId, $countId] = [$manager->id, $count->id];
+
+    // Two approvers race with different keys, neither having
+    // seen the recomputed figures. The first is returned for
+    // re-review; the second, already in flight behind the
+    // lock-holder/gates, must not approve on the pinned hash
+    // it never acknowledged.
+    [$results, $blocked] = stockRaceTwoWriters($expensive->id,
+        function () use ($managerId, $countId) {
+            app(StockActions::class)->approveStockCount(
+                TenantMembership::query()->findOrFail($managerId),
+                StockCount::withoutTenantScope()->findOrFail($countId),
+                ['idempotency_key' => 'rereview-race-approve-a'],
+            );
+        },
+        function () use ($managerId, $countId) {
+            app(StockActions::class)->approveStockCount(
+                TenantMembership::query()->findOrFail($managerId),
+                StockCount::withoutTenantScope()->findOrFail($countId),
+                ['idempotency_key' => 'rereview-race-approve-b'],
+            );
+        },
+    );
+
+    expect($blocked)->toBe([true, true])
+        ->and($results[0])->toContain('re-review')
+        ->and($results[1])->toContain('re-review')
+        ->and(DB::table('stock_counts')->where('id', $countId)->value('status'))->toBe('submitted')
+        ->and(DB::table('stock_movements')->where('type', 'count_variance')->count())->toBe(0);
+
+    // Deliberate acknowledged re-approval posts exactly once.
+    $pinned = DB::table('stock_counts')->where('id', $countId)->value('rereview_snapshot_hash');
+    app(StockActions::class)->approveStockCount(
+        TenantMembership::query()->findOrFail($managerId),
+        StockCount::withoutTenantScope()->findOrFail($countId),
+        ['idempotency_key' => 'rereview-race-approve-c', 'rereview_snapshot_hash' => $pinned],
+    );
+    expect(DB::table('stock_counts')->where('id', $countId)->value('status'))->toBe('approved')
+        ->and((int) DB::table('stock_movements')->where('type', 'count_variance')->sum('cost_paisa'))->toBe(-200_000);
+});
+
+test('concurrent same-key re-review retries replay the outcome after the trigger drops', function () {
+    [$tenant, $branch, , $manager, $rice] = stockRaceWorld();
+    $cashier = TenantMembership::factory()->create(['tenant_id' => $tenant->id, 'role' => 'cashier']);
+    $actions = app(StockActions::class);
+    $actions->receiveBatch($manager, $branch, $rice, [
+        'quantity_milli' => 10_000_000, 'batch_value_paisa' => 6_000_000,
+        'source_type' => 'opening', 'idempotency_key' => 'rereview-drop-race-cheap',
+        'expiry_date' => now('Asia/Dhaka')->addMonth()->toDateString(),
+    ]);
+    $expensive = $actions->receiveBatch($manager, $branch, $rice, [
+        'quantity_milli' => 100_000, 'batch_value_paisa' => 200_000,
+        'source_type' => 'opening', 'idempotency_key' => 'rereview-drop-race-expensive',
+        'expiry_date' => now('Asia/Dhaka')->addDay()->toDateString(),
+    ]);
+    $count = $actions->openStockCount($cashier, $branch, [$rice->id], ['idempotency_key' => 'rereview-drop-race-open']);
+    $actions->submitStockCount($cashier, $count, [$rice->id => 10_000_000], ['idempotency_key' => 'rereview-drop-race-submit']);
+    try {
+        $actions->approveStockCount($manager, $count, ['idempotency_key' => 'rereview-drop-race-approve']);
+        $this->fail('first approval should return for re-review');
+    } catch (ValidationException) {
+    }
+    // Trigger drops: waste most of the expensive batch.
+    $actions->recordMovement($manager, $branch, $rice, [
+        'type' => 'waste', 'quantity_milli' => 90_000, 'reason' => 'dropped',
+        'idempotency_key' => 'rereview-drop-race-waste',
+    ]);
+    [$managerId, $countId] = [$manager->id, $count->id];
+    $retry = fn () => function () use ($managerId, $countId) {
+        app(StockActions::class)->approveStockCount(
+            TenantMembership::query()->findOrFail($managerId),
+            StockCount::withoutTenantScope()->findOrFail($countId),
+            ['idempotency_key' => 'rereview-drop-race-approve'],
+        );
+    };
+    [$results, $blocked] = stockRaceTwoWriters($countId, $retry(), $retry(), 'stock_counts');
+
+    expect($blocked)->toBe([true, true])
+        ->and($results[0])->toContain('re-review')
+        ->and($results[1])->toContain('re-review')
+        ->and(DB::table('stock_counts')->where('id', $countId)->value('status'))->toBe('submitted')
+        ->and(DB::table('stock_movements')->where('type', 'count_variance')->count())->toBe(0)
+        ->and(DB::table('stock_idempotency_keys')->where('idempotency_key', 'rereview-drop-race-approve')->value('outcome'))->toBe('rereview');
+
+    // A fresh attempt approves on the now-small figures.
+    app(StockActions::class)->approveStockCount(
+        TenantMembership::query()->findOrFail($managerId),
+        StockCount::withoutTenantScope()->findOrFail($countId),
+        ['idempotency_key' => 'rereview-drop-race-fresh'],
+    );
+    expect(DB::table('stock_counts')->where('id', $countId)->value('status'))->toBe('approved');
+});
+
+test('concurrent same-key separation-denied retries replay the outcome after the trigger drops', function () {
+    [, $branch, , $manager, $rice] = stockRaceWorld();
+    $actions = app(StockActions::class);
+    $actions->receiveBatch($manager, $branch, $rice, [
+        'quantity_milli' => 10_000_000, 'batch_value_paisa' => 6_000_000,
+        'source_type' => 'opening', 'idempotency_key' => 'denied-drop-race-cheap',
+        'expiry_date' => now('Asia/Dhaka')->addMonth()->toDateString(),
+    ]);
+    $actions->receiveBatch($manager, $branch, $rice, [
+        'quantity_milli' => 100_000, 'batch_value_paisa' => 200_000,
+        'source_type' => 'opening', 'idempotency_key' => 'denied-drop-race-expensive',
+        'expiry_date' => now('Asia/Dhaka')->addDay()->toDateString(),
+    ]);
+    // Manager counts and submits: separation denies approval.
+    $count = $actions->openStockCount($manager, $branch, [$rice->id], ['idempotency_key' => 'denied-drop-race-open']);
+    $actions->submitStockCount($manager, $count, [$rice->id => 10_000_000], ['idempotency_key' => 'denied-drop-race-submit']);
+    try {
+        $actions->approveStockCount($manager, $count, ['idempotency_key' => 'denied-drop-race-approve']);
+        $this->fail('first approval should be separation-denied');
+    } catch (AuthorizationException) {
+    }
+    // Trigger drops: waste most of the expensive batch.
+    $actions->recordMovement($manager, $branch, $rice, [
+        'type' => 'waste', 'quantity_milli' => 90_000, 'reason' => 'dropped',
+        'idempotency_key' => 'denied-drop-race-waste',
+    ]);
+    [$managerId, $countId] = [$manager->id, $count->id];
+    $retry = fn () => function () use ($managerId, $countId) {
+        app(StockActions::class)->approveStockCount(
+            TenantMembership::query()->findOrFail($managerId),
+            StockCount::withoutTenantScope()->findOrFail($countId),
+            ['idempotency_key' => 'denied-drop-race-approve'],
+        );
+    };
+    [$results, $blocked] = stockRaceTwoWriters($countId, $retry(), $retry(), 'stock_counts');
+
+    expect($blocked)->toBe([true, true])
+        ->and($results[0])->toContain('counter cannot approve')
+        ->and($results[1])->toContain('counter cannot approve')
+        ->and(DB::table('stock_counts')->where('id', $countId)->value('status'))->toBe('submitted')
+        ->and(DB::table('stock_movements')->where('type', 'count_variance')->count())->toBe(0)
+        ->and(DB::table('stock_idempotency_keys')->where('idempotency_key', 'denied-drop-race-approve')->value('outcome'))->toBe('denied');
+
+    // A fresh attempt approves on the now-small figures.
+    app(StockActions::class)->approveStockCount(
+        TenantMembership::query()->findOrFail($managerId),
+        StockCount::withoutTenantScope()->findOrFail($countId),
+        ['idempotency_key' => 'denied-drop-race-fresh'],
+    );
+    expect(DB::table('stock_counts')->where('id', $countId)->value('status'))->toBe('approved');
 });

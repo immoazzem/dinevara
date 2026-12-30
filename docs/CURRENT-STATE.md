@@ -1,5 +1,81 @@
 # Current State
 
+Updated: 2026-12-30 (PR #48 denied-outcome residual, no
+merge: a separation-denied count approval now persists
+outcome='denied' on its idempotency registry key, like the
+re-review return, so a same-key retry replays the denial
+even after later movements drop the trigger or a fresh
+attempt has since approved — concurrent same-key retries
+proven with pg_blocking_pids; only a fresh attempt can
+approve the smaller figures. Sibling sweep: count approval
+is the only claimed stock action that commits a non-success
+outcome and throws outside its transaction; every other
+claimed action (receipt, movement, expiry write-off,
+shortage resolution, count open/submit/reject, serve
+deduction) throws inside its transaction, rolling the claim
+back with everything else, so those keys stay reusable and
+carry no outcome. Parent uploads PR #48 + Nila re-review;
+MH merge approval still required)
+
+Updated: 2026-12-30 (PR #48 residuals, no merge: a count
+approval returned for re-review persists that outcome on its
+idempotency registry key (migration 000033 outcome), so a
+same-key retry replays re-review even after later movements
+drop the trigger — concurrent same-key retries proven with
+pg_blocking_pids; a fresh attempt may then approve.
+Unknown-cost batches stay unknown through every consumer:
+serve allocation/movement/deduction total, waste, expiry
+write-off and shortage allocate-resolution all record null
+cost (allocations/deduction total now nullable), and unknown
+write-off value needs the owner since it cannot be shown
+under any threshold. Parent uploads PR #48 + Nila
+re-review; MH merge approval still required)
+
+Updated: 2026-12-30 (PR #48 corrective, no merge: re-review
+cannot be bypassed by retry — approval after a return for
+re-review requires acknowledging the exact pinned
+rereview_snapshot_hash, so a same-key retry or a concurrent
+approver who never saw the recomputed figures is returned
+again (genuine PG race, pg_blocking_pids); positive variance
+with no cost basis keeps unknown-cost provenance
+(source_type count_variance_unknown_cost, null movement/line
+values, excluded from weighted-average basis so it never
+becomes known zero or dilutes known cost; consuming it is
+unknown-valued too); clock-only expiry crossings during a
+count are evaluated at open/submit/approve/reject and paired
+excluding/including the created batch at approval, so a
+positive variance cannot mask the crossing, and a separation
+denial commits the alert; FEFO orders by effective expiry
+instant (earlier of expires_at and end of expiry_date,
+expired first for physical count variance) instead of
+expiry_date alone, so an expired batch sharing a date with
+a fresh one is consumed first. Parent uploads PR #48 +
+Nila re-review; MH merge approval still required)
+
+Updated: 2026-12-30 (P3-02d stock counts, plan 4.4, after
+P3-02c merged dbb5a38: migration 000032 adds stock_counts +
+stock_count_lines. Opening snapshots physical expected
+quantities (expired included) and the movement watermark
+under the ingredient gates; at most one in-flight
+(open/submitted) count per branch+ingredient via the lines'
+active_key unique index. Submission reconciles post-snapshot
+physical movements (shortage demand excluded) and stores
+variance + weighted-average value snapshots. Approval
+recomputes expected at approval, carries the counted
+quantity forward by post-submission movements (target never
+below zero), and posts count_variance movements only —
+negative FEFO across physical batches (expired first, partly
+consumed expired batches stay expired), positive as a new
+batch at weighted-average cost (unknown cost basis forces
+the review trigger instead of valuing at zero). Separation:
+counter cannot approve own count over BDT 1,000 or 2% of
+counted value; approval figures newly crossing the trigger
+return the count for re-review once with pinned figures.
+Reject frees the guard. inventory.counts.record
+(owner/manager/cashier/kitchen), inventory.counts.approve
+(owner/manager). No UI/transfers yet. Parent branch/PR/Nila;
+no merge)
+
 Updated: 2026-12-30 (PR #47 P2 residuals, no merge: expiry
 during a receipt — after the pre-receipt evaluation, while the
 batch insert waits — no longer masks the low-stock crossing.

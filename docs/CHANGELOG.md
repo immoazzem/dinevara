@@ -1,5 +1,81 @@
 # Changelog
 
+## 2026-12-30 — PR #48 denied-outcome residual
+
+- Separation-denied approval persists `outcome='denied'` on
+  its idempotency registry key: a same-key retry replays the
+  denial even after the trigger drops or a fresh attempt has
+  approved; only a fresh attempt can approve. Sibling sweep
+  confirmed count approval is the only claimed stock action
+  committing a non-success outcome — all other claimed
+  actions roll their claim back on failure, keys reusable.
+
+## 2026-12-30 — PR #48 residuals
+
+- Re-review outcome persisted on the idempotency registry
+  (migration 000033): a same-key approval retry replays the
+  re-review return even after the trigger drops; only a
+  fresh attempt can approve the smaller figures.
+- Unknown-cost consumption is null-valued everywhere:
+  serve allocations/movements/deduction totals, waste,
+  expiry write-off and shortage allocation no longer record
+  known zero, and unknown write-off value requires the
+  owner.
+
+## 2026-12-30 — PR #48 corrective (stock counts review)
+
+- Re-review acknowledgement: after approval returns a count
+  for re-review with pinned figures, approval only proceeds
+  with the exact `rereview_snapshot_hash` acknowledged;
+  same-key retries and concurrent approvers who never saw
+  the figures are returned again instead of approving.
+- Unknown-cost provenance: positive variance with no cost
+  basis creates a `count_variance_unknown_cost` batch with
+  null movement/line values, excluded from the
+  weighted-average basis (never known zero, never diluting
+  known cost); consuming unknown-cost stock is
+  unknown-valued and triggers separation.
+- Count expiry crossings: low-stock evaluation runs at
+  count open/submit/approve/reject, paired
+  excluding/including the created batch at approval, so a
+  clock-only expiry crossing during a count is recorded
+  rather than masked by positive variance.
+- FEFO by effective expiry instant (earlier of `expires_at`
+  and end of `expiry_date`; expired first for physical
+  count variance), fixing same-date expired/fresh ordering.
+
+## 2026-12-30 — P3-02d stock counts (plan 4.4)
+
+- Count sessions per branch + ingredient set
+  (`stock_counts`/`stock_count_lines`, migration 000032):
+  opening snapshots physical expected quantities (expired
+  stock included) and the movement-ledger watermark under
+  the ingredient gates; at most one in-flight count per
+  branch+ingredient (`active_key` unique index). Trading
+  never blocks: post-snapshot physical movements reconcile
+  at submission (`expected_at_submit = snapshot +
+  post-snapshot movements`, shortage demand excluded) and
+  again at approval, where the counted quantity is carried
+  forward by post-submission movements so intervening
+  trading is never double-counted and the target never goes
+  below zero.
+- Approval posts `count_variance` movements only — batch
+  quantities are never edited directly, so the ledger
+  reconciles to the milli-unit. Negative variance allocates
+  FEFO across physical batches (expired first; a partly
+  consumed expired batch stays expired); positive variance
+  creates a batch at weighted-average cost, with an unknown
+  cost basis forcing the review trigger rather than valuing
+  at zero.
+- Separation (plan 4.4): the counter cannot approve their
+  own count when absolute variance value exceeds BDT 1,000
+  or 2% of counted value; if approval-time figures newly
+  cross the trigger, the count returns for re-review once
+  with the recomputed figures pinned. New abilities
+  `inventory.counts.record` (owner/manager/cashier/kitchen)
+  and `inventory.counts.approve` (owner/manager). Every step
+  is tenant-idempotent through the cross-action registry.
+
 ## 2026-12-30 — PR #47 P2 residuals (Nila review)
 
 - Expiry during a receipt: stock expiring after the
