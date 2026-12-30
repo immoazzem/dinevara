@@ -44,7 +44,7 @@ afterEach(function () {
     // cleanup must bypass its guard trigger.
     DB::statement("SET session_replication_role = 'replica'");
     foreach ([
-        'stock_idempotency_keys', 'stock_shortages', 'stock_movements', 'stock_allocations', 'stock_deductions', 'stock_batches',
+        'domain_event_outbox', 'stock_alerts', 'branch_ingredient_reorder_points', 'stock_idempotency_keys', 'stock_shortages', 'stock_movements', 'stock_allocations', 'stock_deductions', 'stock_batches',
         'kitchen_ticket_items', 'kitchen_tickets', 'order_item_modifiers', 'order_items', 'order_events', 'orders',
         'modifier_recipe_effects', 'recipe_version_lines', 'recipe_versions', 'recipes', 'ingredients',
         'branch_products', 'products', 'categories', 'branches', 'tenant_memberships', 'tenant_settings',
@@ -733,4 +733,63 @@ test('expiry sweep does not lock batches that are not due yet', function () {
         ->and($result)->toBe('done')
         ->and(DB::table('stock_batches')->where('id', $riceBatch->id)->value('status'))->toBe('expired')
         ->and(DB::table('stock_batches')->where('id', $futureBatch->id)->value('status'))->toBe('active');
+});
+
+test('concurrent wastes crossing the reorder point open exactly one low-stock alert', function () {
+    [, $branch, , $manager, $rice] = stockRaceWorld();
+    $batch = app(StockActions::class)->receiveBatch($manager, $branch, $rice, [
+        'quantity_milli' => 1_000_000,
+        'batch_value_paisa' => 1_000,
+        'source_type' => 'opening',
+        'idempotency_key' => 'low-stock-race-batch',
+    ]);
+    app(StockActions::class)->setReorderPoint($manager, $branch, $rice, 500_000);
+    $managerId = $manager->id;
+    $branchId = $branch->id;
+    $riceId = $rice->id;
+
+    // Two 300g wastes race from 1,000g: each alone stays above
+    // the 500g point, together they cross to 400g. A
+    // lock-holder stalls waste 0 on the batch lock; waste 1
+    // must prove blocked behind it (pg_blocking_pids), and
+    // exactly one alert + one outbox event may open.
+    DB::commit();
+    DB::disconnect();
+    $dir = sys_get_temp_dir().'/dinevara-low-stock-race-'.getmypid().'-'.uniqid();
+    mkdir($dir, 0777, true);
+    $holder = stockRaceChild($dir, 'holder', stockRaceLockHolder($dir, $batch->id));
+    $wastes = [];
+    foreach ([0, 1] as $i) {
+        $wastes[$i] = stockRaceChild($dir, "waste{$i}", function () use ($managerId, $branchId, $riceId, $i) {
+            app(StockActions::class)->recordMovement(
+                TenantMembership::withoutTenantScope()->findOrFail($managerId),
+                Branch::withoutTenantScope()->findOrFail($branchId),
+                Ingredient::withoutTenantScope()->findOrFail($riceId),
+                ['type' => 'waste', 'quantity_milli' => 300_000, 'reason' => 'preparation_loss',
+                    'idempotency_key' => 'low-stock-race-waste-'.$i],
+            );
+        });
+    }
+    DB::reconnect();
+    touch("{$dir}/holder.go");
+    stockRaceWaitFile("{$dir}/locked");
+    $blocked = [];
+    foreach ([0, 1] as $i) {
+        touch("{$dir}/waste{$i}.go");
+        $blocked[] = stockRaceWaitBlocked($dir, "waste{$i}");
+    }
+    touch("{$dir}/release");
+    pcntl_waitpid($holder, $status);
+    foreach ($wastes as $pid) {
+        pcntl_waitpid($pid, $status);
+    }
+    $results = [(string) @file_get_contents("{$dir}/waste0.txt"), (string) @file_get_contents("{$dir}/waste1.txt")];
+    DB::beginTransaction();
+
+    expect($blocked)->toBe([true, true])
+        ->and($results)->toBe(['done', 'done'])
+        ->and((int) DB::table('stock_batches')->where('id', $batch->id)->value('remaining_milli'))->toBe(400_000)
+        ->and(DB::table('stock_alerts')->where('status', 'open')->count())->toBe(1)
+        ->and(DB::table('stock_alerts')->count())->toBe(1)
+        ->and(DB::table('domain_event_outbox')->where('event_type', 'inventory.low_stock.opened')->count())->toBe(1);
 });
