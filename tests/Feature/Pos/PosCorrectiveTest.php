@@ -17,7 +17,7 @@ function posSetup(): array
     app(TenantSettings::class)->set('billing.vat_rate_bp', 0);
     app(TenantSettings::class)->set('billing.service_charge_bp', 0);
     app(TenantContext::class)->setBranch($branch);
-    $table = DiningTable::query()->where('name', 'T1')->firstOrFail();
+    $table = DiningTable::query()->where('branch_id', $branch->id)->where('name', 'T1')->orderBy('id')->firstOrFail();
 
     return [$tenant, $branch, $biryani, $kebab, $table];
 }

@@ -15,7 +15,7 @@ test('pos flow: pay before serving keeps table open until kitchen finishes (spec
     [$tenant, $branch, $biryani] = billingWorld();
     app(TenantSettings::class)->set('billing.vat_rate_bp', 500);
     app(TenantSettings::class)->set('billing.service_charge_bp', 0);
-    $table = DiningTable::query()->where('name', 'T1')->firstOrFail();
+    $table = DiningTable::query()->where('branch_id', $branch->id)->where('name', 'T1')->orderBy('id')->firstOrFail();
     app(TenantContext::class)->setBranch($branch);
 
     $component = Livewire::test(PosScreen::class)
@@ -54,7 +54,7 @@ test('manager override closes a paid table before serving; cashier cannot overri
     [$tenant, $branch, $biryani] = billingWorld();
     app(TenantSettings::class)->set('billing.vat_rate_bp', 0);
     app(TenantSettings::class)->set('billing.service_charge_bp', 0);
-    $table = DiningTable::query()->where('name', 'T1')->firstOrFail();
+    $table = DiningTable::query()->where('branch_id', $branch->id)->where('name', 'T1')->orderBy('id')->firstOrFail();
     app(TenantContext::class)->setBranch($branch);
 
     // billingWorld's acting membership is a cashier: override must fail.
