@@ -267,10 +267,14 @@ test('cancel after intervening consumption restores the cumulative valuation pos
     // the transfer skipped). Cancelling must put the batch back
     // on its cumulative position — allocated 1, allocated value
     // round(1/5 x 2) = 0, remaining 4 worth the full 2 — with
-    // the reversal movement carrying the 1 paisa actually
-    // returned, not the 0 originally allocated. Subtracting the
-    // original 0 strands 1 paisa in allocated value and leaves
-    // the restored stock undervalued.
+    // the batch restored to that position. Classification:
+    // the transfer pair must net to zero at tenant level
+    // (plan 4.5), so the reversal carries the 0 originally
+    // allocated, and the 1 paisa of rounding the waste
+    // absorbed is reclassified out of expense by a separate
+    // zero-quantity valuation adjustment — putting it on the
+    // transfer_in would book phantom transfer income and
+    // leave waste expense overstated.
     $riceBatch = stockReceive($manager, $main, $rice, 5_000, 2);
     $t1 = transferRequest($manager, $main, $banani, [$rice->id => 1_000]);
     transferApprove($manager, $t1);
@@ -284,9 +288,15 @@ test('cancel after intervening consumption restores the cumulative valuation pos
     expect($riceBatch->fresh()->remaining_milli)->toBe(4_000)
         ->and($riceBatch->fresh()->allocated_milli)->toBe(1_000)
         ->and($riceBatch->fresh()->allocated_value_paisa)->toBe(0)
-        ->and(StockMovement::query()->where('type', 'transfer_in')->where('ingredient_id', $rice->id)->sole()->cost_paisa)->toBe(1);
+        ->and(StockMovement::query()->where('type', 'transfer_in')->where('ingredient_id', $rice->id)->sole()->cost_paisa)->toBe(0)
+        ->and((int) StockMovement::query()->whereIn('type', ['transfer_out', 'transfer_in'])->where('ingredient_id', $rice->id)->sum('cost_paisa'))->toBe(0);
+    $riceAdj = StockMovement::query()->where('type', 'valuation_adjustment')->where('ingredient_id', $rice->id)->sole();
+    expect($riceAdj->quantity_milli)->toBe(0)
+        ->and($riceAdj->cost_paisa)->toBe(1)
+        ->and($riceAdj->batch_id)->toBe($riceBatch->id);
     // Consuming the rest expenses exactly the batch value in
-    // total: waste 1 - reversal 1 + final 2 = 2.
+    // total: waste 1 - adjustment 1 + final 2 = 2, and the
+    // transfer pair nets zero.
     $final = $actions->recordMovement($manager, $main, $rice, [
         'type' => 'waste', 'quantity_milli' => 4_000, 'reason' => 'dropped',
         'idempotency_key' => 'tf-strand-rice-final',
@@ -297,9 +307,11 @@ test('cancel after intervening consumption restores the cumulative valuation pos
     // Egg, the mirror direction: 5 units worth 3 paisa.
     // Transfer 1 (round(1/5 x 3) = 1), waste 1 (round(2/5 x 3)
     // - 1 = 0). Cancel restores allocated 1 / value 1 /
-    // remaining 4 worth 2, reversal carrying 0 — subtracting
-    // the original 1 would leave allocated value 0 and the
-    // restored stock overvalued at the full 3.
+    // remaining 4 worth 2. The reversal carries the original
+    // 1 so transfers net zero; the -1 rounding delta is a
+    // valuation adjustment expense (the waste really cost
+    // round(3/5) = 1, not 0) instead of a hidden transfer
+    // loss.
     $eggBatch = stockReceive($manager, $main, $egg, 5_000, 3);
     $t2 = transferRequest($manager, $main, $banani, [$egg->id => 1_000]);
     transferApprove($manager, $t2);
@@ -313,7 +325,9 @@ test('cancel after intervening consumption restores the cumulative valuation pos
     expect($eggBatch->fresh()->remaining_milli)->toBe(4_000)
         ->and($eggBatch->fresh()->allocated_milli)->toBe(1_000)
         ->and($eggBatch->fresh()->allocated_value_paisa)->toBe(1)
-        ->and(StockMovement::query()->where('type', 'transfer_in')->where('ingredient_id', $egg->id)->sole()->cost_paisa)->toBe(0);
+        ->and(StockMovement::query()->where('type', 'transfer_in')->where('ingredient_id', $egg->id)->sole()->cost_paisa)->toBe(1)
+        ->and((int) StockMovement::query()->whereIn('type', ['transfer_out', 'transfer_in'])->where('ingredient_id', $egg->id)->sum('cost_paisa'))->toBe(0)
+        ->and(StockMovement::query()->where('type', 'valuation_adjustment')->where('ingredient_id', $egg->id)->sole()->cost_paisa)->toBe(-1);
 
     // Unknown cost cancels as unknown: reversal value null,
     // never a computed zero.
@@ -332,7 +346,41 @@ test('cancel after intervening consumption restores the cumulative valuation pos
     expect($oilBatch->fresh()->remaining_milli)->toBe(5_000)
         ->and($oilBatch->fresh()->allocated_milli)->toBe(0)
         ->and($oilBatch->fresh()->allocated_value_paisa)->toBe(0)
-        ->and(StockMovement::query()->where('type', 'transfer_in')->where('ingredient_id', $oil->id)->sole()->cost_paisa)->toBeNull();
+        ->and(StockMovement::query()->where('type', 'transfer_in')->where('ingredient_id', $oil->id)->sole()->cost_paisa)->toBeNull()
+        ->and(StockMovement::query()->where('type', 'valuation_adjustment')->where('ingredient_id', $oil->id)->count())->toBe(0);
+});
+
+test('migration 000034 rollback refuses while a transfer is approved or in transit', function () {
+    [, $main, $banani, $manager, , $rice] = transferWorld();
+    $batch = stockReceive($manager, $main, $rice, 500_000, 5_000);
+    $transfer = transferRequest($manager, $main, $banani, [$rice->id => 500_000]);
+    transferApprove($manager, $transfer);
+    $migration = require database_path('migrations/2026_12_30_000034_create_stock_transfers_tables.php');
+
+    // Approved: source stock is already deducted and valued
+    // in transit only by the transfer tables. Dropping them
+    // would strand that stock/value with no destination and
+    // no way back — rollback must refuse, untouched.
+    expect(fn () => $migration->down())->toThrow(RuntimeException::class);
+    expect(Schema::hasTable('stock_transfers'))->toBeTrue()
+        ->and($transfer->fresh()->status)->toBe('approved')
+        ->and($batch->fresh()->remaining_milli)->toBe(0);
+
+    transferDispatch($manager, $transfer);
+    expect(fn () => $migration->down())->toThrow(RuntimeException::class);
+    expect(Schema::hasTable('stock_transfers'))->toBeTrue()
+        ->and($transfer->fresh()->status)->toBe('in_transit');
+
+    // Once cancelled the stock is back at the source, so
+    // rollback is safe again and re-applies.
+    app(StockActions::class)->cancelStockTransfer($manager, $transfer, [
+        'idempotency_key' => 'tf-rollback-cancel', 'reason' => 'changed mind',
+    ]);
+    $migration->down();
+    expect(Schema::hasTable('stock_transfers'))->toBeFalse()
+        ->and($batch->fresh()->remaining_milli)->toBe(500_000);
+    $migration->up();
+    expect(Schema::hasTable('stock_transfers'))->toBeTrue();
 });
 
 test('migration 000034 rolls back and re-applies on a populated transfer', function () {
