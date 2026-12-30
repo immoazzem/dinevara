@@ -73,9 +73,10 @@ class PurchaseOrderLine extends Model
             }
         });
         static::deleting(function (PurchaseOrderLine $line) {
-            $status = PurchaseOrder::withoutTenantScope()
-                ->whereKey($line->purchase_order_id)->value('status');
-            if ($status !== null && ! in_array($status, ['draft', 'cancelled'], true)) {
+            $parent = PurchaseOrder::withoutTenantScope()
+                ->whereKey($line->purchase_order_id)->first(['status', 'ordered_at']);
+            if ($parent !== null
+                && (! in_array($parent->status, ['draft', 'cancelled'], true) || $parent->ordered_at !== null)) {
                 throw new RuntimeException('Lines of an ordered purchase order cannot be deleted.');
             }
         });
