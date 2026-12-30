@@ -54,6 +54,19 @@ use Illuminate\Validation\ValidationException;
  */
 class StockActions
 {
+    /**
+     * Bound on expiry-sweep passes per branch per call. A pass
+     * normally marks everything due; extra passes only catch
+     * batches expiring after the snapshot while the sweep waits
+     * on locks. The bound keeps a continuous stream of new
+     * expiries in one branch from starving later branches in
+     * the hourly run — the remainder waits for the next sweep.
+     * Allocation and availability exclude expired batches
+     * regardless, so deferral only delays status marking and
+     * any sweep-opened alert, never safety.
+     */
+    public const MAX_EXPIRY_SWEEP_PASSES_PER_BRANCH = 10;
+
     public function __construct(private readonly OutboxRecorder $outbox) {}
 
     /**
@@ -169,8 +182,13 @@ class StockActions
                 // crossing since the last evaluation opens its
                 // alert before this receipt can mask it by
                 // restoring availability above the point (or
-                // exactly onto it). The post-receipt evaluation
-                // below then closes it if warranted.
+                // exactly onto it). This pre-check alone is not
+                // enough — stock can also expire after it, while
+                // the batch insert waits (e.g. on an FK key-share
+                // against a locked ingredient row) — so the
+                // post-receipt evaluations below re-check the
+                // excluding-new-batch state at the same instant
+                // as the including state.
                 $this->evaluateLowStockAlert($branch, $ingredient->id);
 
                 $batch = StockBatch::create([
@@ -207,7 +225,17 @@ class StockActions
                     'reason' => $reason,
                     'created_at' => now(),
                 ]);
-                $this->evaluateLowStockAlert($branch, $ingredient->id);
+                // Excluding then including the new batch, both
+                // at one instant: a crossing that happened after
+                // the pre-check (during the insert wait) opens
+                // its alert on the excluding evaluation before
+                // the including evaluation closes it again — or
+                // leaves it open when the receipt lands exactly
+                // on the point. Separate instants could straddle
+                // the expiry and mask the crossing either way.
+                $evaluationInstant = CarbonImmutable::now('UTC');
+                $this->evaluateLowStockAlert($branch, $ingredient->id, $batch->id, $evaluationInstant);
+                $this->evaluateLowStockAlert($branch, $ingredient->id, null, $evaluationInstant);
 
                 return $batch;
             });
@@ -441,6 +469,16 @@ class StockActions
      * write-off consumes it. Allocation independently re-checks
      * expiry, so a missed sweep can never allocate expired stock.
      * Idempotent catch-up scan; returns batches marked.
+     *
+     * Caveat: branches are swept sequentially and passes are
+     * bounded per branch (MAX_EXPIRY_SWEEP_PASSES_PER_BRANCH),
+     * so one branch cannot starve the rest, but a very large
+     * branch count can still make the hourly run exceed an hour
+     * (the schedule is withoutOverlapping, so the next run is
+     * skipped, not queued). Marking and sweep-opened alerts are
+     * then delayed; allocation/availability stay correct
+     * because they re-check expiry themselves, and receipt /
+     * serve / waste evaluations record crossings meanwhile.
      */
     public function markExpiredBatches(?Branch $branch = null): int
     {
@@ -450,14 +488,17 @@ class StockActions
         $marked = 0;
         foreach ($branches as $candidate) {
             $tz = $this->branchTimezone($candidate);
-            // Repeat passes until a snapshot finds nothing due:
-            // a batch can cross expiry after the snapshot (while
-            // this sweep waits on gates/batch locks) for an
-            // ingredient the snapshot never gated. That crossing
-            // belongs to this sweep call, not the next hourly
-            // run. Each pass marks or shrinks the due set, so
-            // the loop terminates.
-            while (true) {
+            // Repeat passes until a snapshot finds nothing due,
+            // bounded per branch: a batch can cross expiry after
+            // the snapshot (while this sweep waits on gates/batch
+            // locks) for an ingredient the snapshot never gated,
+            // and that crossing belongs to this sweep call, not
+            // the next hourly run — but an unbounded loop would
+            // let a continuous stream of expiries in this branch
+            // starve every later branch. Past the bound the
+            // remainder waits for the next sweep (see caveat in
+            // the docblock).
+            for ($pass = 0; $pass < self::MAX_EXPIRY_SWEEP_PASSES_PER_BRANCH; $pass++) {
                 // Due-only, evaluated fresh on each call: expiry_date
                 // before the branch-local today, or expires_at at or
                 // before now (UTC) — the same rule isExpired applies.
@@ -713,7 +754,7 @@ class StockActions
      * changes nothing. Open/close go to the outbox in the same
      * transaction, so a rolled-back movement alerts nobody.
      */
-    private function evaluateLowStockAlert(Branch $branch, int $ingredientId): void
+    private function evaluateLowStockAlert(Branch $branch, int $ingredientId, ?int $excludeBatchId = null, ?CarbonImmutable $at = null): void
     {
         $config = BranchIngredientReorderPoint::withoutTenantScope()
             ->where('branch_id', $branch->id)
@@ -724,7 +765,7 @@ class StockActions
             return;
         }
 
-        $available = $this->availableMilli($branch, $ingredientId);
+        $available = $this->availableMilli($branch, $ingredientId, $excludeBatchId, $at);
         $point = (string) $config->reorder_point_milli;
 
         if (bccomp($available, $point) < 0) {
@@ -789,15 +830,21 @@ class StockActions
         ], $branch->tenant_id);
     }
 
-    /** Available milli-units as a bcmath string: active, unexpired batches only. */
-    private function availableMilli(Branch $branch, int $ingredientId): string
+    /**
+     * Available milli-units as a bcmath string: active,
+     * unexpired batches only, optionally excluding one batch
+     * (the just-received batch, for the receipt crossing check)
+     * and evaluated at a caller-supplied instant so paired
+     * excluding/including evaluations share one clock reading.
+     */
+    private function availableMilli(Branch $branch, int $ingredientId, ?int $excludeBatchId = null, ?CarbonImmutable $at = null): string
     {
         $tz = $this->branchTimezone($branch);
         // One instant for the query cutoff and every batch
         // re-check: separate clock reads could include a batch
         // in the query and exclude it in the filter (or the
         // reverse across branch midnight).
-        $now = CarbonImmutable::now('UTC');
+        $now = $at ?? CarbonImmutable::now('UTC');
         $branchToday = $now->setTimezone($tz)->toDateString();
         $available = '0';
         $batches = StockBatch::withoutTenantScope()
@@ -806,6 +853,7 @@ class StockActions
             ->where('ingredient_id', $ingredientId)
             ->where('status', 'active')
             ->where('remaining_milli', '>', 0)
+            ->when($excludeBatchId !== null, fn ($q) => $q->where('id', '!=', $excludeBatchId))
             ->where(fn ($q) => $q->whereNull('expiry_date')->orWhere('expiry_date', '>=', $branchToday))
             ->where(fn ($q) => $q->whereNull('expires_at')->orWhere('expires_at', '>', $now))
             ->get(['remaining_milli', 'expiry_date', 'expires_at', 'status']);
