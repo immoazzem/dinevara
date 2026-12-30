@@ -213,7 +213,17 @@ test('shared table loyalty needs an explicit customer and credits only them', fu
     LoyaltyTransaction::create(['tenant_id' => $tenant->id, 'customer_id' => $customer->id, 'points_delta' => 300, 'reason' => 'earn']);
     LoyaltyTransaction::create(['tenant_id' => $tenant->id, 'customer_id' => $other->id, 'points_delta' => 300, 'reason' => 'earn']);
 
-    $table = DiningTable::query()->where('branch_id', $branch->id)->firstOrFail();
+    // Dedicated table, never an unordered pick from the seeded
+    // floor: ScreenshotSeeder leaves T3/T5 with active sessions,
+    // and PostgreSQL gives no row order without ORDER BY, so in
+    // a full suite (heap churn from earlier committed/deleted
+    // concurrency rows) firstOrFail() intermittently returned
+    // occupied T3 and open() threw "already has an active
+    // session". A table this test owns cannot be occupied.
+    $table = DiningTable::create([
+        'tenant_id' => $tenant->id, 'branch_id' => $branch->id,
+        'name' => 'SHARED-'.Str::upper(Str::random(6)), 'zone' => 'main', 'seats' => 4, 'status_cache' => 'free',
+    ]);
     $session = app(TableSessionActions::class)->open($table, 2, null, 'pos');
     app(PlaceOrder::class)->execute($branch, [['product_id' => $kacchi->id, 'qty' => 1]], (string) Str::uuid(), $session, null, 'qr', 'dine_in', 'A', '+8801712345678', true, $customer);
     app(PlaceOrder::class)->execute($branch, [['product_id' => $kacchi->id, 'qty' => 1]], (string) Str::uuid(), $session, null, 'qr', 'dine_in', 'B', '+8801812345678', true, $other);
