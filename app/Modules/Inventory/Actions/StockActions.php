@@ -116,24 +116,27 @@ class StockActions
         // registry check also rejects a key another stock
         // action already claimed (cross-action reuse).
         $this->assertIdempotencyKeyMatches($branch->tenant_id, $attrs['idempotency_key'], 'receipt', $payloadHash);
-        $existing = $this->batchByIdempotencyKey($branch->tenant_id, $attrs['idempotency_key']);
-        if ($existing !== null) {
-            return $this->replayReceipt($existing, $payloadHash);
-        }
+        // A replay still enters the gated transaction below:
+        // expiry may have crossed the reorder point since the
+        // original receipt, and that crossing is evaluated
+        // there even though no new stock arrives.
+        $isReplay = $this->batchByIdempotencyKey($branch->tenant_id, $attrs['idempotency_key']) !== null;
 
-        if (! $ingredient->is_active) {
+        if (! $isReplay && ! $ingredient->is_active) {
             throw ValidationException::withMessages(['ingredient' => 'This ingredient is inactive; reactivate it before receiving stock.']);
         }
-        if ($quantityMilli <= 0) {
+        if (! $isReplay && $quantityMilli <= 0) {
             throw ValidationException::withMessages(['quantity_milli' => 'Batch quantity must be positive.']);
         }
-        if ($valuePaisa < 0) {
+        if (! $isReplay && $valuePaisa < 0) {
             throw ValidationException::withMessages(['batch_value_paisa' => 'Batch value cannot be negative.']);
         }
-        if (! in_array($sourceType, ['manual', 'opening'], true)) {
+        if (! $isReplay && ! in_array($sourceType, ['manual', 'opening'], true)) {
             throw ValidationException::withMessages(['source_type' => 'Only manual or opening batches can be recorded here; purchasing receipts arrive in P3-03.']);
         }
-        $this->assertNotExpired($expiryDate, $expiresAt, $tz);
+        if (! $isReplay) {
+            $this->assertNotExpired($expiryDate, $expiresAt, $tz);
+        }
 
         try {
             return DB::transaction(function () use ($actor, $branch, $ingredient, $quantityMilli, $valuePaisa, $sourceType, $expiryDate, $expiresAt, $receivedAt, $reason, $attrs, $payloadHash, $tz) {
@@ -146,7 +149,10 @@ class StockActions
 
                 $winner = $this->batchByIdempotencyKey($branch->tenant_id, $attrs['idempotency_key']);
                 if ($winner !== null) {
-                    return $this->replayReceipt($winner, $payloadHash);
+                    $batch = $this->replayReceipt($winner, $payloadHash);
+                    $this->evaluateLowStockAlert($branch, $ingredient->id);
+
+                    return $batch;
                 }
 
                 // Re-validate after any gate wait: the ingredient
@@ -157,6 +163,15 @@ class StockActions
                     throw ValidationException::withMessages(['ingredient' => 'This ingredient is inactive; reactivate it before receiving stock.']);
                 }
                 $this->assertNotExpired($expiryDate, $expiresAt, $tz);
+
+                // Expiry crosses by the clock alone, with no
+                // movement: evaluate the pre-receipt state so a
+                // crossing since the last evaluation opens its
+                // alert before this receipt can mask it by
+                // restoring availability above the point (or
+                // exactly onto it). The post-receipt evaluation
+                // below then closes it if warranted.
+                $this->evaluateLowStockAlert($branch, $ingredient->id);
 
                 $batch = StockBatch::create([
                     'tenant_id' => $branch->tenant_id,
@@ -435,66 +450,76 @@ class StockActions
         $marked = 0;
         foreach ($branches as $candidate) {
             $tz = $this->branchTimezone($candidate);
-            // Due-only, evaluated fresh on each call: expiry_date
-            // before the branch-local today, or expires_at at or
-            // before now (UTC) — the same rule isExpired applies.
-            $due = function ($query) use ($tz) {
-                $branchToday = CarbonImmutable::now($tz)->toDateString();
-                $now = CarbonImmutable::now('UTC');
-                $query->where(fn ($q) => $q->whereNotNull('expiry_date')->where('expiry_date', '<', $branchToday))
-                    ->orWhere(fn ($q) => $q->whereNotNull('expires_at')->where('expires_at', '<=', $now));
-            };
-            // Canonical lock order, same as every other stock
-            // writer: ingredient gates (id order) before batch
-            // row locks. Locking batches first inverted against
-            // serves/resolutions holding a gate and waiting on
-            // a batch (deadlock). The snapshot is due-only, and
-            // the locked query below is restricted to exactly
-            // those gated ingredients: a due batch for an
-            // ingredient that appears after the snapshot was
-            // never gated, so locking it would break the order
-            // (concurrent sweeps with disjoint stale snapshots
-            // deadlock on each other's ungated batches). It
-            // waits for the next sweep; allocation re-checks
-            // expiry independently meanwhile.
-            $ingredientIds = StockBatch::withoutTenantScope()
-                ->where('tenant_id', $candidate->tenant_id)
-                ->where('branch_id', $candidate->id)
-                ->where('status', 'active')
-                ->where('remaining_milli', '>', 0)
-                ->where($due)
-                ->distinct()
-                ->pluck('ingredient_id')
-                ->map(fn ($id) => (int) $id)
-                ->all();
-            if ($ingredientIds === []) {
-                continue;
-            }
-            $marked += DB::transaction(function () use ($candidate, $tz, $ingredientIds, $due) {
-                $this->lockIngredientGates($candidate->tenant_id, $candidate->id, $ingredientIds);
-                $batches = StockBatch::withoutTenantScope()
+            // Repeat passes until a snapshot finds nothing due:
+            // a batch can cross expiry after the snapshot (while
+            // this sweep waits on gates/batch locks) for an
+            // ingredient the snapshot never gated. That crossing
+            // belongs to this sweep call, not the next hourly
+            // run. Each pass marks or shrinks the due set, so
+            // the loop terminates.
+            while (true) {
+                // Due-only, evaluated fresh on each call: expiry_date
+                // before the branch-local today, or expires_at at or
+                // before now (UTC) — the same rule isExpired applies.
+                $passNow = CarbonImmutable::now('UTC');
+                $due = function ($query) use ($tz, $passNow) {
+                    $branchToday = $passNow->setTimezone($tz)->toDateString();
+                    $now = $passNow;
+                    $query->where(fn ($q) => $q->whereNotNull('expiry_date')->where('expiry_date', '<', $branchToday))
+                        ->orWhere(fn ($q) => $q->whereNotNull('expires_at')->where('expires_at', '<=', $now));
+                };
+                // Canonical lock order, same as every other stock
+                // writer: ingredient gates (id order) before batch
+                // row locks. Locking batches first inverted against
+                // serves/resolutions holding a gate and waiting on
+                // a batch (deadlock). The snapshot is due-only, and
+                // the locked query below is restricted to exactly
+                // those gated ingredients: a due batch for an
+                // ingredient that appears after the snapshot was
+                // never gated, so locking it would break the order
+                // (concurrent sweeps with disjoint stale snapshots
+                // deadlock on each other's ungated batches). It
+                // waits for the next pass of this sweep, which
+                // snapshots and gates it properly.
+                $ingredientIds = StockBatch::withoutTenantScope()
                     ->where('tenant_id', $candidate->tenant_id)
                     ->where('branch_id', $candidate->id)
-                    ->whereIn('ingredient_id', $ingredientIds)
                     ->where('status', 'active')
                     ->where('remaining_milli', '>', 0)
                     ->where($due)
-                    ->orderBy('ingredient_id')
-                    ->orderBy('id')
-                    ->lockForUpdate()
-                    ->get()
-                    ->filter(fn (StockBatch $batch) => $this->isExpired($batch, $tz));
-                foreach ($batches as $batch) {
-                    $batch->forceFill(['status' => 'expired', 'version' => $batch->version + 1])->save();
+                    ->distinct()
+                    ->pluck('ingredient_id')
+                    ->map(fn ($id) => (int) $id)
+                    ->all();
+                if ($ingredientIds === []) {
+                    break;
                 }
-                // Expiry drops availability without a movement;
-                // the sweep is where that crossing is evaluated.
-                foreach ($batches->pluck('ingredient_id')->unique() as $ingredientId) {
-                    $this->evaluateLowStockAlert($candidate, (int) $ingredientId);
-                }
+                $marked += DB::transaction(function () use ($candidate, $tz, $ingredientIds, $due, $passNow) {
+                    $this->lockIngredientGates($candidate->tenant_id, $candidate->id, $ingredientIds);
+                    $batches = StockBatch::withoutTenantScope()
+                        ->where('tenant_id', $candidate->tenant_id)
+                        ->where('branch_id', $candidate->id)
+                        ->whereIn('ingredient_id', $ingredientIds)
+                        ->where('status', 'active')
+                        ->where('remaining_milli', '>', 0)
+                        ->where($due)
+                        ->orderBy('ingredient_id')
+                        ->orderBy('id')
+                        ->lockForUpdate()
+                        ->get()
+                        ->filter(fn (StockBatch $batch) => $this->isExpired($batch, $tz, $passNow));
+                    foreach ($batches as $batch) {
+                        $batch->forceFill(['status' => 'expired', 'version' => $batch->version + 1])->save();
+                    }
+                    // Expiry drops availability without a movement;
+                    // the sweep is where that crossing is evaluated.
+                    foreach ($batches->pluck('ingredient_id')->unique() as $ingredientId) {
+                        $this->evaluateLowStockAlert($candidate, (int) $ingredientId);
+                    }
 
-                return $batches->count();
-            });
+                    return $batches->count();
+                });
+            }
         }
 
         return $marked;
@@ -656,7 +681,7 @@ class StockActions
 
             if ($reorderPointMilli === null) {
                 $config?->delete();
-                $this->closeOpenLowStockAlert($branch, $ingredient->id, null);
+                $this->closeOpenLowStockAlert($branch, $ingredient->id, null, $this->availableMilli($branch, $ingredient->id));
 
                 return null;
             }
@@ -727,12 +752,12 @@ class StockActions
                 ], $branch->tenant_id);
             }
         } elseif (bccomp($available, $point) > 0) {
-            $this->closeOpenLowStockAlert($branch, $ingredientId, $config->reorder_point_milli);
+            $this->closeOpenLowStockAlert($branch, $ingredientId, $config->reorder_point_milli, $available);
         }
     }
 
     /** Close the open alert, if any, with its outbox event. Gate held by caller. */
-    private function closeOpenLowStockAlert(Branch $branch, int $ingredientId, ?int $reorderPointMilli): void
+    private function closeOpenLowStockAlert(Branch $branch, int $ingredientId, ?int $reorderPointMilli, string $available): void
     {
         $open = StockAlert::withoutTenantScope()
             ->where('branch_id', $branch->id)
@@ -743,7 +768,11 @@ class StockActions
         if ($open === null) {
             return;
         }
-        $available = $this->availableMilli($branch, $ingredientId);
+        // $available is the caller's decision snapshot, never
+        // recomputed here: closing can block on the alert row
+        // while a batch expires, and a fresh-clock recompute
+        // would record a closed_available at/below the point,
+        // contradicting the above-point close decision.
         // Cap only the stored snapshot: availability beyond
         // int64 is still correctly "above the point" by bcmath.
         $snapshot = bccomp($available, (string) PHP_INT_MAX) > 0 ? PHP_INT_MAX : self::toInt($available);
@@ -764,8 +793,12 @@ class StockActions
     private function availableMilli(Branch $branch, int $ingredientId): string
     {
         $tz = $this->branchTimezone($branch);
-        $branchToday = CarbonImmutable::now($tz)->toDateString();
+        // One instant for the query cutoff and every batch
+        // re-check: separate clock reads could include a batch
+        // in the query and exclude it in the filter (or the
+        // reverse across branch midnight).
         $now = CarbonImmutable::now('UTC');
+        $branchToday = $now->setTimezone($tz)->toDateString();
         $available = '0';
         $batches = StockBatch::withoutTenantScope()
             ->where('tenant_id', $branch->tenant_id)
@@ -777,7 +810,7 @@ class StockActions
             ->where(fn ($q) => $q->whereNull('expires_at')->orWhere('expires_at', '>', $now))
             ->get(['remaining_milli', 'expiry_date', 'expires_at', 'status']);
         foreach ($batches as $batch) {
-            if (! $this->isExpired($batch, $tz)) {
+            if (! $this->isExpired($batch, $tz, $now)) {
                 $available = bcadd($available, (string) $batch->remaining_milli);
             }
         }
@@ -876,15 +909,16 @@ class StockActions
         }
     }
 
-    private function isExpired(StockBatch $batch, string $tz): bool
+    private function isExpired(StockBatch $batch, string $tz, ?CarbonImmutable $now = null): bool
     {
+        $now ??= CarbonImmutable::now('UTC');
         if ($batch->expiry_date !== null
-            && $batch->expiry_date->format('Y-m-d') < CarbonImmutable::now($tz)->toDateString()) {
+            && $batch->expiry_date->format('Y-m-d') < $now->setTimezone($tz)->toDateString()) {
             return true;
         }
 
         return $batch->expires_at !== null
-            && ! CarbonImmutable::instance($batch->expires_at)->setTimezone('UTC')->gt(CarbonImmutable::now('UTC'));
+            && ! CarbonImmutable::instance($batch->expires_at)->setTimezone('UTC')->gt($now);
     }
 
     /**
