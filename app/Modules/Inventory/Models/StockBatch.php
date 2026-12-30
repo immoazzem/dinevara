@@ -36,6 +36,7 @@ class StockBatch extends Model
         'tenant_id', 'branch_id', 'ingredient_id', 'received_at', 'expiry_date', 'expires_at',
         'quantity_milli', 'remaining_milli', 'allocated_milli', 'unit_cost_micro',
         'batch_value_paisa', 'allocated_value_paisa', 'source_type', 'source_id',
+        'source_batch_id', 'transfer_allocation_id',
         'status', 'version', 'idempotency_key', 'payload_hash',
     ];
 

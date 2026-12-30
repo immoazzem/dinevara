@@ -59,6 +59,9 @@ class RolePermissions
         // included, ADR-0012); adjustment approval is not.
         'inventory.counts.record' => ['owner', 'manager', 'cashier', 'kitchen'],
         'inventory.counts.approve' => ['owner', 'manager'],
+        // Plan 10.4: branch transfers move valued stock between
+        // branches; owner/manager only.
+        'inventory.transfers.manage' => ['owner', 'manager'],
     ];
 
     public static function allows(?TenantMembership $membership, string $ability): bool

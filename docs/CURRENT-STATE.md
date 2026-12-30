@@ -1,5 +1,62 @@
 # Current State
 
+Updated: 2026-12-30 (PR #49 residual P1s, no merge:
+transfer cancel classification is exact — the reversal
+transfer_in carries the originally allocated paisa so the
+transfer pair nets to zero at tenant level, the batch still
+restores its cumulative valuation position, and the rounding
+delta an intervening consumption absorbed is reclassified by
+a separate zero-quantity valuation_adjustment movement
+(consumption expense, never transfer income/loss; unknown
+cost posts none). Migration 000034 rollback now refuses
+while any transfer is approved/in_transit — that stock is
+deducted at the source and held only by the transfer
+tables, so dropping them would strand it; receive or cancel
+first. Requested/cancelled/received roll back as before.
+Parent uploads PR #49 + Nila re-review; MH merge approval
+still required)
+
+Updated: 2026-12-30 (PR #49 corrective, Nila P1s, no merge:
+transfer cancel restores the source batch's cumulative
+valuation position (allocated value recomputed for the
+reduced allocated quantity, reversal movement carries the
+value actually returned) instead of subtracting the
+originally allocated paisa, which stranded the rounding an
+intervening consumption absorbed; unknown-cost reversal
+stays null. Receipt and cancel run paired
+excluding/including low-stock evaluations at one instant —
+all created destination batches excluded, restored quantity
+subtracted — so expiry crossings during the receipt/reversal
+open their alert instead of being masked (genuine PG races,
+above-point close + exactly-on-point hold; concurrent
+receive-vs-cancel exactly one outcome). Migration 000034
+rollback is populated-safe on SQLite (transfer tables first,
+FK enforcement deferred to commit during the batch-column
+rebuild) and re-applies. Parent uploads PR #49 + Nila
+re-review; MH merge approval still required)
+
+Updated: 2026-12-30 (P3-02e branch transfers, plan 4.5,
+after counts merged aadf2f4: migration 000034 adds
+stock_transfers/lines/allocations plus source_batch_id and
+unique transfer_allocation_id on batches. Request moves
+nothing; approval locks source batches FEFO, writes one
+allocation per source batch preserving its individual cost,
+expiry and allocated paisa value (never blended; unknown
+cost stays null) and posts transfer_out — stock available at
+neither branch, valued in transit at source costs. Dispatch
+marks in_transit; receipt creates one destination batch per
+allocation at the preserved value with source identity link
+and transfer_in movements (expired-in-transit received as
+expired physical stock); retried receipt finds existing
+destination batches. Cancel before receipt reverses
+allocations exactly onto source batches. All steps
+tenant-idempotent via the cross-action registry;
+inventory.transfers.manage (owner/manager, branch-assigned
+actors act only on their branch's step); gates taken for both
+branches in branch-id order. Low-stock alerts evaluate at
+both ends. No UI yet; P3-03 suppliers next. Parent
+branch/PR/Nila; no merge)
+
 Updated: 2026-12-30 (PR #48 denied-outcome residual, no
 merge: a separation-denied count approval now persists
 outcome='denied' on its idempotency registry key, like the
