@@ -629,7 +629,7 @@ test('concurrent cross-action reuse of one tenant key: exactly one action posts'
             + DB::table('stock_batches')->where('idempotency_key', 'cross-race-key')->count())->toBe(1);
 });
 
-test('expiry sweep leaves a due batch whose ingredient appeared after its gate snapshot', function () {
+test('expiry sweep catches a due batch whose ingredient appeared after its gate snapshot', function () {
     [, $branch, , $manager, $rice] = stockRaceWorld();
     $egg = app(RecipeActions::class)->createIngredient($manager, ['name_en' => 'Egg', 'canonical_unit' => 'pcs']);
     $riceBatch = app(StockActions::class)->receiveBatch($manager, $branch, $rice, [
@@ -646,7 +646,8 @@ test('expiry sweep leaves a due batch whose ingredient appeared after its gate s
     // sweep never gated: locking/marking it anyway inverts the
     // canonical gate -> batch order (concurrent sweeps with
     // disjoint stale snapshots can deadlock on each other's
-    // ungated batches). It must wait for the next sweep.
+    // ungated batches). It must wait for a later pass of the
+    // same sweep, which snapshots and gates it properly.
     DB::commit();
     DB::disconnect();
     $dir = sys_get_temp_dir().'/dinevara-sweep-snapshot-'.getmypid().'-'.uniqid();
@@ -684,11 +685,10 @@ test('expiry sweep leaves a due batch whose ingredient appeared after its gate s
     expect($blocked)->toBeTrue()
         ->and($result)->toBe('done')
         ->and(DB::table('stock_batches')->where('id', $riceBatch->id)->value('status'))->toBe('expired')
-        ->and(DB::table('stock_batches')->where('id', $eggBatchId)->value('status'))->toBe('active');
-
-    // The next sweep gates egg and marks it.
-    expect(app(StockActions::class)->markExpiredBatches(Branch::withoutTenantScope()->findOrFail($branchId)))->toBe(1)
         ->and(DB::table('stock_batches')->where('id', $eggBatchId)->value('status'))->toBe('expired');
+
+    // Nothing remains due for a further sweep.
+    expect(app(StockActions::class)->markExpiredBatches(Branch::withoutTenantScope()->findOrFail($branchId)))->toBe(0);
 });
 
 test('expiry sweep does not lock batches that are not due yet', function () {
@@ -792,4 +792,126 @@ test('concurrent wastes crossing the reorder point open exactly one low-stock al
         ->and(DB::table('stock_alerts')->where('status', 'open')->count())->toBe(1)
         ->and(DB::table('stock_alerts')->count())->toBe(1)
         ->and(DB::table('domain_event_outbox')->where('event_type', 'inventory.low_stock.opened')->count())->toBe(1);
+});
+
+test('sweep catches an expiry crossing that happens after its snapshot', function () {
+    [, $branch, , $manager, $rice] = stockRaceWorld();
+    $egg = app(RecipeActions::class)->createIngredient($manager, ['name_en' => 'Egg', 'canonical_unit' => 'g']);
+    $riceBatch = app(StockActions::class)->receiveBatch($manager, $branch, $rice, [
+        'quantity_milli' => 600_000, 'batch_value_paisa' => 600,
+        'source_type' => 'opening', 'idempotency_key' => 'sweep-cross-rice',
+        'expires_at' => now()->addHour()->toIso8601String(),
+    ]);
+    DB::table('stock_batches')->where('id', $riceBatch->id)->update(['expires_at' => now()->subHour()]);
+    $eggExpiry = now()->addSeconds(5);
+    $eggBatch = app(StockActions::class)->receiveBatch($manager, $branch, $egg, [
+        'quantity_milli' => 600_000, 'batch_value_paisa' => 600,
+        'source_type' => 'opening', 'idempotency_key' => 'sweep-cross-egg',
+        'expires_at' => $eggExpiry->toIso8601String(),
+    ]);
+    app(StockActions::class)->setReorderPoint($manager, $branch, $rice, 500_000);
+    app(StockActions::class)->setReorderPoint($manager, $branch, $egg, 500_000);
+    $branchId = $branch->id;
+
+    // Snapshot sees only rice due; the sweep then blocks on the
+    // held rice batch lock while egg crosses expiry. One sweep
+    // call must still mark egg and open its alert, not leave
+    // the crossing for the next hourly run.
+    DB::commit();
+    DB::disconnect();
+    $dir = sys_get_temp_dir().'/dinevara-sweep-cross-'.getmypid().'-'.uniqid();
+    mkdir($dir, 0777, true);
+    $holder = stockRaceChild($dir, 'holder', stockRaceLockHolder($dir, $riceBatch->id));
+    $sweep = stockRaceChild($dir, 'sweep', function () use ($branchId) {
+        app(StockActions::class)->markExpiredBatches(Branch::withoutTenantScope()->findOrFail($branchId));
+    });
+    DB::reconnect();
+    touch("{$dir}/holder.go");
+    stockRaceWaitFile("{$dir}/locked");
+    touch("{$dir}/sweep.go");
+    $blocked = stockRaceWaitBlocked($dir, 'sweep');
+    $wait = $eggExpiry->timestamp - time() + 1;
+    if ($wait > 0) {
+        sleep($wait);
+    }
+    touch("{$dir}/release");
+    pcntl_waitpid($holder, $status);
+    pcntl_waitpid($sweep, $status);
+    $result = (string) @file_get_contents("{$dir}/sweep.txt");
+    DB::beginTransaction();
+
+    expect($blocked)->toBeTrue()
+        ->and($result)->toBe('done')
+        ->and(DB::table('stock_batches')->where('id', $riceBatch->id)->value('status'))->toBe('expired')
+        ->and(DB::table('stock_batches')->where('id', $eggBatch->id)->value('status'))->toBe('expired')
+        ->and(DB::table('stock_alerts')->where('ingredient_id', $egg->id)->where('status', 'open')->count())->toBe(1)
+        ->and(DB::table('stock_alerts')->where('status', 'open')->count())->toBe(2);
+});
+
+test('alert close snapshot is the decision availability, not a later clock', function () {
+    [$tenant, $branch, , $manager, $rice] = stockRaceWorld();
+    $expiry = now()->addSeconds(5);
+    app(StockActions::class)->receiveBatch($manager, $branch, $rice, [
+        'quantity_milli' => 600_000, 'batch_value_paisa' => 600,
+        'source_type' => 'opening', 'idempotency_key' => 'close-clock-batch',
+        'expires_at' => $expiry->toIso8601String(),
+    ]);
+    app(StockActions::class)->setReorderPoint($manager, $branch, $rice, 500_000);
+    $alertId = DB::table('stock_alerts')->insertGetId([
+        'tenant_id' => $tenant->id, 'branch_id' => $branch->id, 'ingredient_id' => $rice->id,
+        'status' => 'open', 'reorder_point_milli' => 500_000, 'opened_available_milli' => 400_000,
+        'opened_at' => now(), 'created_at' => now(), 'updated_at' => now(),
+    ]);
+    $managerId = $manager->id;
+    $branchId = $branch->id;
+    $riceId = $rice->id;
+
+    // Available is 600k (above the point) when the receipt
+    // evaluates, but closing blocks on the held alert row and
+    // the batch expires during the wait. The close must record
+    // the 600k decision snapshot — never a recomputed 1k that
+    // contradicts closing for being above the point — and the
+    // post-receipt evaluation then opens a fresh alert at 1k.
+    DB::commit();
+    DB::disconnect();
+    $dir = sys_get_temp_dir().'/dinevara-close-clock-'.getmypid().'-'.uniqid();
+    mkdir($dir, 0777, true);
+    $holder = stockRaceChild($dir, 'holder', function () use ($dir, $alertId) {
+        DB::beginTransaction();
+        DB::table('stock_alerts')->where('id', $alertId)->lockForUpdate()->first();
+        file_put_contents("{$dir}/locked", '1');
+        stockRaceWaitFile("{$dir}/release");
+        DB::commit();
+    });
+    $receipt = stockRaceChild($dir, 'receipt', function () use ($managerId, $branchId, $riceId) {
+        app(StockActions::class)->receiveBatch(
+            TenantMembership::withoutTenantScope()->findOrFail($managerId),
+            Branch::withoutTenantScope()->findOrFail($branchId),
+            Ingredient::withoutTenantScope()->findOrFail($riceId),
+            ['quantity_milli' => 1_000, 'batch_value_paisa' => 1,
+                'source_type' => 'opening', 'idempotency_key' => 'close-clock-receipt'],
+        );
+    });
+    DB::reconnect();
+    touch("{$dir}/holder.go");
+    stockRaceWaitFile("{$dir}/locked");
+    touch("{$dir}/receipt.go");
+    $blocked = stockRaceWaitBlocked($dir, 'receipt');
+    $wait = $expiry->timestamp - time() + 1;
+    if ($wait > 0) {
+        sleep($wait);
+    }
+    touch("{$dir}/release");
+    pcntl_waitpid($holder, $status);
+    pcntl_waitpid($receipt, $status);
+    $result = (string) @file_get_contents("{$dir}/receipt.txt");
+    DB::beginTransaction();
+
+    $first = DB::table('stock_alerts')->where('id', $alertId)->first();
+    expect($blocked)->toBeTrue()
+        ->and($result)->toBe('done')
+        ->and($first->status)->toBe('closed')
+        ->and((int) $first->closed_available_milli)->toBe(600_000)
+        ->and(DB::table('stock_alerts')->where('status', 'open')->count())->toBe(1)
+        ->and((int) DB::table('stock_alerts')->where('status', 'open')->value('opened_available_milli'))->toBe(1_000);
 });

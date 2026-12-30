@@ -124,3 +124,39 @@ test('reorder points are branch-scoped and cross-tenant or unassigned actors are
         ->toThrow(AuthorizationException::class);
     expect(BranchIngredientReorderPoint::query()->sole()->reorder_point_milli)->toBe(500_000);
 });
+
+test('expiry crossing before a restoring receipt still opens then closes the alert', function () {
+    [, $branch, , $manager] = stockWorld();
+    $rice = lowStockIngredient($manager);
+    $egg = lowStockIngredient($manager, 'Egg');
+    foreach ([$rice, $egg] as $ingredient) {
+        stockReceive($manager, $branch, $ingredient, 600_000, 6_000, [
+            'expires_at' => now()->addHour()->toIso8601String(),
+        ]);
+        app(StockActions::class)->setReorderPoint($manager, $branch, $ingredient, 500_000);
+    }
+    expect(StockAlert::query()->count())->toBe(0);
+
+    // Both batches expire with no sweep/movement: available
+    // crosses 600k -> 0 by the clock alone. The restoring
+    // receipt must record that crossing (open at 0) before its
+    // own quantity closes it again; landing exactly on the
+    // point leaves the opened alert open.
+    Carbon::setTestNow(now()->addHours(2));
+    try {
+        stockReceive($manager, $branch, $rice, 600_000, 6_000);
+        stockReceive($manager, $branch, $egg, 500_000, 5_000);
+    } finally {
+        Carbon::setTestNow();
+    }
+
+    $riceAlert = StockAlert::query()->where('ingredient_id', $rice->id)->sole();
+    expect($riceAlert->status)->toBe('closed')
+        ->and($riceAlert->opened_available_milli)->toBe(0)
+        ->and($riceAlert->closed_available_milli)->toBe(600_000);
+    $eggAlert = StockAlert::query()->where('ingredient_id', $egg->id)->sole();
+    expect($eggAlert->status)->toBe('open')
+        ->and($eggAlert->opened_available_milli)->toBe(0);
+    expect(DomainEventOutbox::query()->where('event_type', 'inventory.low_stock.opened')->count())->toBe(2)
+        ->and(DomainEventOutbox::query()->where('event_type', 'inventory.low_stock.closed')->count())->toBe(1);
+});
