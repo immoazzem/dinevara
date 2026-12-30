@@ -5,10 +5,12 @@ namespace App\Modules\Inventory\Actions;
 use App\Modules\Floor\Models\Branch;
 use App\Modules\Identity\Models\TenantMembership;
 use App\Modules\Identity\RolePermissions;
+use App\Modules\Inventory\Models\BranchIngredientReorderPoint;
 use App\Modules\Inventory\Models\Ingredient;
 use App\Modules\Inventory\Models\ModifierRecipeEffect;
 use App\Modules\Inventory\Models\RecipeVersion;
 use App\Modules\Inventory\Models\RecipeVersionLine;
+use App\Modules\Inventory\Models\StockAlert;
 use App\Modules\Inventory\Models\StockAllocation;
 use App\Modules\Inventory\Models\StockBatch;
 use App\Modules\Inventory\Models\StockDeduction;
@@ -21,6 +23,7 @@ use App\Modules\Platform\Models\Tenant;
 use App\Modules\Tenancy\Models\TenantSetting;
 use App\Modules\Tenancy\TenantContext;
 use App\Support\BusinessDate;
+use App\Support\OutboxRecorder;
 use Carbon\CarbonImmutable;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Database\QueryException;
@@ -35,8 +38,10 @@ use Illuminate\Validation\ValidationException;
  * exactly-once FEFO deduction posted atomically with the
  * served transition. P3-02b adds waste/spoilage recording,
  * expiry write-off/sweep and shortage resolution (plan
- * 4.1-4.3). No UI, counts, transfers or low-stock alerts yet —
- * later P3-02 slices.
+ * 4.1-4.3). P3-02c adds stateful low-stock alerts (plan 4.3),
+ * evaluated inside every availability-changing transaction
+ * and delivered via the outbox. No UI, counts or transfers
+ * yet — later P3-02 slices.
  *
  * Permission choice for receipt: creating valued stock is a
  * purchasing receipt, so it requires
@@ -49,6 +54,8 @@ use Illuminate\Validation\ValidationException;
  */
 class StockActions
 {
+    public function __construct(private readonly OutboxRecorder $outbox) {}
+
     /**
      * Record a manual/opening batch and its receipt movement.
      * Idempotent per tenant-scoped key: same key + same payload
@@ -185,6 +192,7 @@ class StockActions
                     'reason' => $reason,
                     'created_at' => now(),
                 ]);
+                $this->evaluateLowStockAlert($branch, $ingredient->id);
 
                 return $batch;
             });
@@ -317,7 +325,10 @@ class StockActions
                 }
                 $this->assertWriteoffAuthority($actor, $branch, $plan['total_cost_paisa']);
 
-                return $this->postConsumption($base, $plan, $attrs['idempotency_key'], $payloadHash);
+                $movements = $this->postConsumption($base, $plan, $attrs['idempotency_key'], $payloadHash);
+                $this->evaluateLowStockAlert($branch, $ingredient->id);
+
+                return $movements;
             });
         } catch (QueryException $e) {
             $this->assertIdempotencyKeyMatches($branch->tenant_id, $attrs['idempotency_key'], 'movement', $payloadHash);
@@ -394,6 +405,7 @@ class StockActions
                     'status' => 'written_off',
                     'version' => $locked->version + 1,
                 ])->save();
+                $this->evaluateLowStockAlert($branch, $locked->ingredient_id);
 
                 return $movement;
             });
@@ -474,6 +486,11 @@ class StockActions
                     ->filter(fn (StockBatch $batch) => $this->isExpired($batch, $tz));
                 foreach ($batches as $batch) {
                     $batch->forceFill(['status' => 'expired', 'version' => $batch->version + 1])->save();
+                }
+                // Expiry drops availability without a movement;
+                // the sweep is where that crossing is evaluated.
+                foreach ($batches->pluck('ingredient_id')->unique() as $ingredientId) {
+                    $this->evaluateLowStockAlert($candidate, (int) $ingredientId);
                 }
 
                 return $batches->count();
@@ -603,9 +620,169 @@ class StockActions
                 'status' => $stillOpen ? 'shortage' : 'posted',
                 'total_cost_paisa' => self::toInt(bcadd((string) $deduction->total_cost_paisa, (string) $addedCost)),
             ])->save();
+            if ($mode === 'allocate') {
+                $this->evaluateLowStockAlert($branch, $locked->ingredient_id);
+            }
 
             return $locked;
         });
+    }
+
+    /**
+     * Set, change or remove (null) the reorder point for one
+     * ingredient at one branch (plan 4.3). Owner/manager only
+     * (`inventory.alerts.manage`). Evaluates immediately inside
+     * the same transaction: setting/raising above current
+     * availability opens an alert, lowering below it (or
+     * removing the point) closes any open alert.
+     */
+    public function setReorderPoint(TenantMembership $actor, Branch $branch, Ingredient $ingredient, ?int $reorderPointMilli): ?BranchIngredientReorderPoint
+    {
+        $this->assertBranchActor($actor, $branch, 'inventory.alerts.manage');
+        if ($ingredient->tenant_id !== $branch->tenant_id) {
+            throw ValidationException::withMessages(['ingredient' => 'Ingredient belongs to another restaurant.']);
+        }
+        if ($reorderPointMilli !== null && $reorderPointMilli < 0) {
+            throw ValidationException::withMessages(['reorder_point_milli' => 'Reorder point cannot be negative.']);
+        }
+
+        return DB::transaction(function () use ($branch, $ingredient, $reorderPointMilli) {
+            $this->lockIngredientGates($branch->tenant_id, $branch->id, [$ingredient->id]);
+            $config = BranchIngredientReorderPoint::withoutTenantScope()
+                ->where('branch_id', $branch->id)
+                ->where('ingredient_id', $ingredient->id)
+                ->lockForUpdate()
+                ->first();
+
+            if ($reorderPointMilli === null) {
+                $config?->delete();
+                $this->closeOpenLowStockAlert($branch, $ingredient->id, null);
+
+                return null;
+            }
+
+            if ($config === null) {
+                $config = BranchIngredientReorderPoint::create([
+                    'tenant_id' => $branch->tenant_id,
+                    'branch_id' => $branch->id,
+                    'ingredient_id' => $ingredient->id,
+                    'reorder_point_milli' => $reorderPointMilli,
+                ]);
+            } else {
+                $config->forceFill(['reorder_point_milli' => $reorderPointMilli])->save();
+            }
+            $this->evaluateLowStockAlert($branch, $ingredient->id);
+
+            return $config->fresh();
+        });
+    }
+
+    /**
+     * Stateful single-crossing evaluation (plan 4.3). Caller
+     * must hold the ingredient gate inside a transaction, so
+     * concurrent writers serialise and exactly one alert opens
+     * per crossing (the partial unique index is the backstop).
+     * Available = remaining on active, unexpired batches —
+     * expired stock never counts. Opens strictly below the
+     * point, closes strictly above it; exactly at the point
+     * changes nothing. Open/close go to the outbox in the same
+     * transaction, so a rolled-back movement alerts nobody.
+     */
+    private function evaluateLowStockAlert(Branch $branch, int $ingredientId): void
+    {
+        $config = BranchIngredientReorderPoint::withoutTenantScope()
+            ->where('branch_id', $branch->id)
+            ->where('ingredient_id', $ingredientId)
+            ->lockForUpdate()
+            ->first();
+        if ($config === null) {
+            return;
+        }
+
+        $available = $this->availableMilli($branch, $ingredientId);
+        $point = (string) $config->reorder_point_milli;
+
+        if (bccomp($available, $point) < 0) {
+            $open = StockAlert::withoutTenantScope()
+                ->where('branch_id', $branch->id)
+                ->where('ingredient_id', $ingredientId)
+                ->where('status', 'open')
+                ->lockForUpdate()
+                ->exists();
+            if (! $open) {
+                $alert = StockAlert::create([
+                    'tenant_id' => $branch->tenant_id,
+                    'branch_id' => $branch->id,
+                    'ingredient_id' => $ingredientId,
+                    'status' => 'open',
+                    'reorder_point_milli' => $config->reorder_point_milli,
+                    'opened_available_milli' => self::toInt($available),
+                    'opened_at' => now(),
+                ]);
+                $this->outbox->record('inventory.low_stock.opened', 'stock_alert', $alert->id, [
+                    'branch_id' => $branch->id,
+                    'ingredient_id' => $ingredientId,
+                    'reorder_point_milli' => $config->reorder_point_milli,
+                    'available_milli' => self::toInt($available),
+                ], $branch->tenant_id);
+            }
+        } elseif (bccomp($available, $point) > 0) {
+            $this->closeOpenLowStockAlert($branch, $ingredientId, $config->reorder_point_milli);
+        }
+    }
+
+    /** Close the open alert, if any, with its outbox event. Gate held by caller. */
+    private function closeOpenLowStockAlert(Branch $branch, int $ingredientId, ?int $reorderPointMilli): void
+    {
+        $open = StockAlert::withoutTenantScope()
+            ->where('branch_id', $branch->id)
+            ->where('ingredient_id', $ingredientId)
+            ->where('status', 'open')
+            ->lockForUpdate()
+            ->first();
+        if ($open === null) {
+            return;
+        }
+        $available = $this->availableMilli($branch, $ingredientId);
+        // Cap only the stored snapshot: availability beyond
+        // int64 is still correctly "above the point" by bcmath.
+        $snapshot = bccomp($available, (string) PHP_INT_MAX) > 0 ? PHP_INT_MAX : self::toInt($available);
+        $open->forceFill([
+            'status' => 'closed',
+            'closed_available_milli' => $snapshot,
+            'closed_at' => now(),
+        ])->save();
+        $this->outbox->record('inventory.low_stock.closed', 'stock_alert', $open->id, [
+            'branch_id' => $branch->id,
+            'ingredient_id' => $ingredientId,
+            'reorder_point_milli' => $reorderPointMilli,
+            'available_milli' => $snapshot,
+        ], $branch->tenant_id);
+    }
+
+    /** Available milli-units as a bcmath string: active, unexpired batches only. */
+    private function availableMilli(Branch $branch, int $ingredientId): string
+    {
+        $tz = $this->branchTimezone($branch);
+        $branchToday = CarbonImmutable::now($tz)->toDateString();
+        $now = CarbonImmutable::now('UTC');
+        $available = '0';
+        $batches = StockBatch::withoutTenantScope()
+            ->where('tenant_id', $branch->tenant_id)
+            ->where('branch_id', $branch->id)
+            ->where('ingredient_id', $ingredientId)
+            ->where('status', 'active')
+            ->where('remaining_milli', '>', 0)
+            ->where(fn ($q) => $q->whereNull('expiry_date')->orWhere('expiry_date', '>=', $branchToday))
+            ->where(fn ($q) => $q->whereNull('expires_at')->orWhere('expires_at', '>', $now))
+            ->get(['remaining_milli', 'expiry_date', 'expires_at', 'status']);
+        foreach ($batches as $batch) {
+            if (! $this->isExpired($batch, $tz)) {
+                $available = bcadd($available, (string) $batch->remaining_milli);
+            }
+        }
+
+        return $available;
     }
 
     private function assertBranchActor(TenantMembership $actor, Branch $branch, string $ability): void
@@ -1121,6 +1298,9 @@ class StockActions
             // whole serve transaction rolls back unchanged.
             'total_cost_paisa' => self::toInt($totalCost),
         ])->save();
+        foreach (array_keys($required) as $ingredientId) {
+            $this->evaluateLowStockAlert($branch, $ingredientId);
+        }
 
         return $deduction;
     }
