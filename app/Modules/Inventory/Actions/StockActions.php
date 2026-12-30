@@ -2925,14 +2925,27 @@ class StockActions
      * the outstanding balance below zero while part of the
      * credit is already applied. A reversal cannot itself be
      * reversed — post a fresh application/grant instead.
-     * Idempotent per tenant key.
+     * Branch-assigned actors act only on entries sourced from
+     * their branch (damaged grant: its receipt, return grant:
+     * its return, application: its payable order), exactly
+     * like applying credit; the check runs before the replay
+     * lookup so another branch cannot replay a reversal key
+     * to read the entry back. Idempotent per tenant key.
      *
      * @param  array{amount_paisa?: int|null, reason: string, idempotency_key: string}  $attrs
      */
     public function reverseSupplierCredit(TenantMembership $actor, SupplierCreditLedgerEntry $entry, array $attrs): SupplierCreditLedgerEntry
     {
-        if ($actor->tenant_id !== $entry->tenant_id
+        $branch = $this->supplierCreditEntryBranch($entry);
+        if ($branch !== null) {
+            $this->assertPurchasingActor($actor, $branch, 'purchasing.orders.manage');
+        } elseif ($actor->tenant_id !== $entry->tenant_id
+            || $actor->branch_id !== null
             || ! RolePermissions::allows($actor, 'purchasing.orders.manage')) {
+            // No resolvable source branch (unknown or missing
+            // source evidence): branch-assigned actors fail
+            // closed; tenant-wide purchasing staff keep the
+            // tenant-level authority the balance itself has.
             throw new AuthorizationException('You cannot reverse supplier credit.');
         }
         $requestedAmount = isset($attrs['amount_paisa']) ? (int) $attrs['amount_paisa'] : null;
@@ -3003,6 +3016,59 @@ class StockActions
                 'payload_hash' => $payloadHash,
             ]);
         });
+    }
+
+    /**
+     * Source branch of a credit ledger entry, for branch
+     * authorisation of reversals: an application belongs to
+     * its payable order's branch, a return grant to its
+     * return's branch, a damaged grant to its receipt's
+     * branch, and a reversal to the entry it reverses.
+     * Null when the source evidence is unknown, missing or
+     * belongs to another tenant — callers fail closed for
+     * branch-assigned actors.
+     */
+    private function supplierCreditEntryBranch(SupplierCreditLedgerEntry $entry): ?Branch
+    {
+        $seen = [];
+        $current = $entry;
+        while ($current->entry_type === 'credit_reversed'
+            && $current->reversal_of_id !== null
+            && ! isset($seen[$current->id])) {
+            $seen[$current->id] = true;
+            $original = SupplierCreditLedgerEntry::withoutTenantScope()
+                ->where('tenant_id', $entry->tenant_id)
+                ->find($current->reversal_of_id);
+            if ($original === null) {
+                return null;
+            }
+            $current = $original;
+        }
+        if ($current->source_id === null) {
+            return null;
+        }
+        $branchId = match ($current->source_type) {
+            'purchase_order' => PurchaseOrder::withoutTenantScope()
+                ->where('tenant_id', $entry->tenant_id)
+                ->whereKey($current->source_id)->value('branch_id'),
+            'supplier_return' => SupplierReturn::withoutTenantScope()
+                ->where('tenant_id', $entry->tenant_id)
+                ->whereKey($current->source_id)->value('branch_id'),
+            'goods_receipt_line' => GoodsReceipt::withoutTenantScope()
+                ->where('tenant_id', $entry->tenant_id)
+                ->whereKey(GoodsReceiptLine::withoutTenantScope()
+                    ->where('tenant_id', $entry->tenant_id)
+                    ->whereKey($current->source_id)->value('goods_receipt_id'))
+                ->value('branch_id'),
+            default => null,
+        };
+        if ($branchId === null) {
+            return null;
+        }
+
+        return Branch::withoutTenantScope()
+            ->where('tenant_id', $entry->tenant_id)
+            ->find($branchId);
     }
 
     /** Supplier credit balance derivable from the ledger (plan 5.2). */
