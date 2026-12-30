@@ -1658,7 +1658,12 @@ class StockActions
 
             // A clock-only expiry crossing at the destination
             // since the last evaluation opens its alert before
-            // the arriving stock can mask it.
+            // the arriving stock can mask it. This pre-check
+            // alone is not enough — destination stock can also
+            // expire after it, while a destination batch insert
+            // waits — so the paired excluding/including
+            // evaluations after the inserts re-check at one
+            // instant, like a receipt.
             foreach ($ingredientIds as $ingredientId) {
                 $this->evaluateLowStockAlert($to, $ingredientId);
             }
@@ -1669,6 +1674,7 @@ class StockActions
                 ->lockForUpdate()
                 ->get();
             $tz = $this->branchTimezone($to);
+            $createdBatchIds = [];
             foreach ($lines as $line) {
                 $allocations = StockTransferAllocation::withoutTenantScope()
                     ->where('stock_transfer_line_id', $line->id)
@@ -1727,7 +1733,22 @@ class StockActions
                         'created_at' => now(),
                     ]);
                     $allocation->forceFill(['destination_batch_id' => $batch->id])->save();
+                    $createdBatchIds[$line->ingredient_id][] = $batch->id;
                 }
+            }
+
+            // Excluding then including the batches this receipt
+            // created, both at one instant: an expiry crossing
+            // at the destination during the inserts opens its
+            // alert on the excluding evaluation before the
+            // including evaluation closes it again — or leaves
+            // it open when the arriving stock lands exactly on
+            // the point. All created batches are excluded, not
+            // just one allocation's.
+            foreach ($ingredientIds as $ingredientId) {
+                $instant = CarbonImmutable::now('UTC');
+                $this->evaluateLowStockAlert($to, $ingredientId, $createdBatchIds[$ingredientId] ?? [], $instant);
+                $this->evaluateLowStockAlert($to, $ingredientId, null, $instant);
             }
 
             $locked->forceFill([
@@ -1746,11 +1767,19 @@ class StockActions
 
     /**
      * Cancel a transfer before receipt. Requested: nothing
-     * moved. Approved/in-transit: allocations reverse exactly
-     * back onto their source batches (remaining/allocated
-     * figures restored, transfer_in reversal movements at the
-     * source), so tenant value is preserved. A received
-     * transfer cannot cancel — send a return transfer instead.
+     * moved. Approved/in-transit: allocations reverse back
+     * onto their source batches (remaining restored,
+     * transfer_in reversal movements at the source), so tenant
+     * value is preserved. The batch returns to its cumulative
+     * valuation position: allocated value is recomputed for
+     * the reduced allocated quantity and the reversal movement
+     * carries the value actually returned, which can differ
+     * from the originally allocated paisa by the rounding an
+     * intervening consumption absorbed — subtracting the
+     * original figure would strand that paisa in (or out of)
+     * allocated value and misvalue the restored stock. A
+     * received transfer cannot cancel — send a return
+     * transfer instead.
      *
      * @param  array{idempotency_key: string, reason?: string}  $attrs
      */
@@ -1787,6 +1816,11 @@ class StockActions
             if (in_array($locked->status, ['approved', 'in_transit'], true)) {
                 // Record any clock-only expiry crossing at the
                 // source before the restored stock masks it.
+                // Like receipt, the pre-check alone is not
+                // enough — source stock can expire after it,
+                // while the reversal waits — so paired
+                // excluding/including evaluations follow the
+                // restore at one instant.
                 foreach ($ingredientIds as $ingredientId) {
                     $this->evaluateLowStockAlert($from, $ingredientId);
                 }
@@ -1796,6 +1830,7 @@ class StockActions
                     ->lockForUpdate()
                     ->get();
                 $tz = $this->branchTimezone($from);
+                $restored = [];
                 foreach ($lines as $line) {
                     $allocations = StockTransferAllocation::withoutTenantScope()
                         ->where('stock_transfer_line_id', $line->id)
@@ -1807,6 +1842,31 @@ class StockActions
                             ->whereKey($allocation->source_batch_id)
                             ->lockForUpdate()
                             ->firstOrFail();
+                        $allocatedAfter = bcsub((string) $batch->allocated_milli, (string) $allocation->quantity_milli);
+                        if ($allocation->allocated_value_paisa === null) {
+                            // Unknown cost stays unknown: no
+                            // value returns, allocated value
+                            // (zero on an unknown-cost batch)
+                            // is untouched.
+                            $reversalValue = null;
+                            $allocatedValueAfter = $batch->allocated_value_paisa;
+                        } else {
+                            // Restore the cumulative position
+                            // (allocated value = round_half_up(
+                            // allocated x batch value / batch
+                            // quantity)) instead of subtracting
+                            // the originally allocated paisa:
+                            // intervening consumption may have
+                            // absorbed the rounding this
+                            // allocation skipped (or the
+                            // reverse), and subtracting the
+                            // original figure strands that
+                            // paisa. The reversal movement
+                            // carries the value actually
+                            // returned at this position.
+                            $allocatedValueAfter = self::cumulativeValuePaisa($batch, $allocatedAfter);
+                            $reversalValue = $batch->allocated_value_paisa - $allocatedValueAfter;
+                        }
                         StockMovement::create([
                             'tenant_id' => $from->tenant_id,
                             'branch_id' => $from->id,
@@ -1814,7 +1874,7 @@ class StockActions
                             'batch_id' => $batch->id,
                             'type' => 'transfer_in',
                             'quantity_milli' => $allocation->quantity_milli,
-                            'cost_paisa' => $allocation->allocated_value_paisa,
+                            'cost_paisa' => $reversalValue,
                             'reference_type' => 'stock_transfer',
                             'reference_id' => $locked->id,
                             'actor_membership_id' => $actor->id,
@@ -1825,12 +1885,35 @@ class StockActions
                         $remaining = self::toInt(bcadd((string) $batch->remaining_milli, (string) $allocation->quantity_milli));
                         $batch->forceFill([
                             'remaining_milli' => $remaining,
-                            'allocated_milli' => self::toInt(bcsub((string) $batch->allocated_milli, (string) $allocation->quantity_milli)),
-                            'allocated_value_paisa' => self::toInt(bcsub((string) $batch->allocated_value_paisa, (string) ($allocation->allocated_value_paisa ?? 0))),
+                            'allocated_milli' => self::toInt($allocatedAfter),
+                            'allocated_value_paisa' => $allocatedValueAfter,
                             'status' => $this->isExpired($batch, $tz) ? 'expired' : 'active',
                             'version' => $batch->version + 1,
                         ])->save();
+                        $restored[$line->ingredient_id][] = [$batch, $allocation->quantity_milli];
                     }
+                }
+
+                // Excluding then including the restored
+                // quantity, both at one instant: an expiry
+                // crossing at the source during the reversal
+                // opens its alert on the excluding evaluation
+                // before the including evaluation closes it
+                // again — or leaves it open exactly on the
+                // point. Only restored quantity that is
+                // actually available at the instant is
+                // excluded; restored expired stock never
+                // counted toward availability.
+                foreach ($ingredientIds as $ingredientId) {
+                    $instant = CarbonImmutable::now('UTC');
+                    $excludeMilli = '0';
+                    foreach ($restored[$ingredientId] ?? [] as [$batch, $quantityMilli]) {
+                        if ($batch->status === 'active' && ! $this->isExpired($batch, $tz, $instant)) {
+                            $excludeMilli = bcadd($excludeMilli, (string) $quantityMilli);
+                        }
+                    }
+                    $this->evaluateLowStockAlert($from, $ingredientId, null, $instant, $excludeMilli);
+                    $this->evaluateLowStockAlert($from, $ingredientId, null, $instant);
                 }
             }
 
@@ -2085,7 +2168,15 @@ class StockActions
      * changes nothing. Open/close go to the outbox in the same
      * transaction, so a rolled-back movement alerts nobody.
      */
-    private function evaluateLowStockAlert(Branch $branch, int $ingredientId, ?int $excludeBatchId = null, ?CarbonImmutable $at = null): void
+    /**
+     * @param  int|list<int>|null  $excludeBatchIds  batches to
+     *                                               leave out of availability (the just-arrived batches of
+     *                                               a paired excluding/including evaluation)
+     * @param  string|null  $subtractMilli  bcmath quantity to
+     *                                      leave out of availability (restored quantity on an
+     *                                      existing batch, which cannot be excluded by id)
+     */
+    private function evaluateLowStockAlert(Branch $branch, int $ingredientId, int|array|null $excludeBatchIds = null, ?CarbonImmutable $at = null, ?string $subtractMilli = null): void
     {
         $config = BranchIngredientReorderPoint::withoutTenantScope()
             ->where('branch_id', $branch->id)
@@ -2096,7 +2187,13 @@ class StockActions
             return;
         }
 
-        $available = $this->availableMilli($branch, $ingredientId, $excludeBatchId, $at);
+        $available = $this->availableMilli($branch, $ingredientId, $excludeBatchIds, $at);
+        if ($subtractMilli !== null) {
+            $available = bcsub($available, $subtractMilli);
+            if (bccomp($available, '0') < 0) {
+                $available = '0';
+            }
+        }
         $point = (string) $config->reorder_point_milli;
 
         if (bccomp($available, $point) < 0) {
@@ -2163,12 +2260,14 @@ class StockActions
 
     /**
      * Available milli-units as a bcmath string: active,
-     * unexpired batches only, optionally excluding one batch
-     * (the just-received batch, for the receipt crossing check)
+     * unexpired batches only, optionally excluding batches
+     * (the just-received batches, for paired crossing checks)
      * and evaluated at a caller-supplied instant so paired
      * excluding/including evaluations share one clock reading.
+     *
+     * @param  int|list<int>|null  $excludeBatchIds
      */
-    private function availableMilli(Branch $branch, int $ingredientId, ?int $excludeBatchId = null, ?CarbonImmutable $at = null): string
+    private function availableMilli(Branch $branch, int $ingredientId, int|array|null $excludeBatchIds = null, ?CarbonImmutable $at = null): string
     {
         $tz = $this->branchTimezone($branch);
         // One instant for the query cutoff and every batch
@@ -2184,7 +2283,7 @@ class StockActions
             ->where('ingredient_id', $ingredientId)
             ->where('status', 'active')
             ->where('remaining_milli', '>', 0)
-            ->when($excludeBatchId !== null, fn ($q) => $q->where('id', '!=', $excludeBatchId))
+            ->when($excludeBatchIds !== null && $excludeBatchIds !== [], fn ($q) => $q->whereNotIn('id', (array) $excludeBatchIds))
             ->where(fn ($q) => $q->whereNull('expiry_date')->orWhere('expiry_date', '>=', $branchToday))
             ->where(fn ($q) => $q->whereNull('expires_at')->orWhere('expires_at', '>', $now))
             ->get(['remaining_milli', 'expiry_date', 'expires_at', 'status']);
@@ -2884,10 +2983,7 @@ class StockActions
             throw ValidationException::withMessages(['quantity' => 'Inventory batch figures are invalid.']);
         }
         $cumulativeMilli = bcadd((string) $batch->allocated_milli, (string) $takeMilli);
-        $cumulativeValue = self::roundHalfUpDiv(
-            bcmul($cumulativeMilli, (string) $batch->batch_value_paisa),
-            (string) $batch->quantity_milli,
-        );
+        $cumulativeValue = (string) self::cumulativeValuePaisa($batch, $cumulativeMilli);
 
         $cost = bcsub($cumulativeValue, (string) $batch->allocated_value_paisa);
         if (bccomp($cost, '0') < 0) {
@@ -2897,6 +2993,26 @@ class StockActions
         }
 
         return self::toInt($cost);
+    }
+
+    /**
+     * Cumulative allocated value at a given allocated quantity:
+     * round_half_up(allocated x batch_value / batch_quantity).
+     * The valuation invariant every allocation maintains —
+     * and a transfer cancellation restores — is
+     * allocated_value_paisa = this figure at allocated_milli.
+     */
+    private static function cumulativeValuePaisa(StockBatch $batch, string $allocatedMilli): int
+    {
+        if ($batch->quantity_milli <= 0 || $batch->batch_value_paisa < 0
+            || bccomp($allocatedMilli, '0') < 0) {
+            throw ValidationException::withMessages(['quantity' => 'Inventory batch figures are invalid.']);
+        }
+
+        return self::toInt(self::roundHalfUpDiv(
+            bcmul($allocatedMilli, (string) $batch->batch_value_paisa),
+            (string) $batch->quantity_milli,
+        ));
     }
 
     /**
