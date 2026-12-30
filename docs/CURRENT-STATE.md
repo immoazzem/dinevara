@@ -1,5 +1,29 @@
 # Current State
 
+Updated: 2026-12-30 (P3-02d stock counts, plan 4.4, after
+P3-02c merged dbb5a38: migration 000032 adds stock_counts +
+stock_count_lines. Opening snapshots physical expected
+quantities (expired included) and the movement watermark
+under the ingredient gates; at most one in-flight
+(open/submitted) count per branch+ingredient via the lines'
+active_key unique index. Submission reconciles post-snapshot
+physical movements (shortage demand excluded) and stores
+variance + weighted-average value snapshots. Approval
+recomputes expected at approval, carries the counted
+quantity forward by post-submission movements (target never
+below zero), and posts count_variance movements only —
+negative FEFO across physical batches (expired first, partly
+consumed expired batches stay expired), positive as a new
+batch at weighted-average cost (unknown cost basis forces
+the review trigger instead of valuing at zero). Separation:
+counter cannot approve own count over BDT 1,000 or 2% of
+counted value; approval figures newly crossing the trigger
+return the count for re-review once with pinned figures.
+Reject frees the guard. inventory.counts.record
+(owner/manager/cashier/kitchen), inventory.counts.approve
+(owner/manager). No UI/transfers yet. Parent branch/PR/Nila;
+no merge)
+
 Updated: 2026-12-30 (PR #47 P2 residuals, no merge: expiry
 during a receipt — after the pre-receipt evaluation, while the
 batch insert waits — no longer masks the low-stock crossing.

@@ -1,5 +1,37 @@
 # Changelog
 
+## 2026-12-30 — P3-02d stock counts (plan 4.4)
+
+- Count sessions per branch + ingredient set
+  (`stock_counts`/`stock_count_lines`, migration 000032):
+  opening snapshots physical expected quantities (expired
+  stock included) and the movement-ledger watermark under
+  the ingredient gates; at most one in-flight count per
+  branch+ingredient (`active_key` unique index). Trading
+  never blocks: post-snapshot physical movements reconcile
+  at submission (`expected_at_submit = snapshot +
+  post-snapshot movements`, shortage demand excluded) and
+  again at approval, where the counted quantity is carried
+  forward by post-submission movements so intervening
+  trading is never double-counted and the target never goes
+  below zero.
+- Approval posts `count_variance` movements only — batch
+  quantities are never edited directly, so the ledger
+  reconciles to the milli-unit. Negative variance allocates
+  FEFO across physical batches (expired first; a partly
+  consumed expired batch stays expired); positive variance
+  creates a batch at weighted-average cost, with an unknown
+  cost basis forcing the review trigger rather than valuing
+  at zero.
+- Separation (plan 4.4): the counter cannot approve their
+  own count when absolute variance value exceeds BDT 1,000
+  or 2% of counted value; if approval-time figures newly
+  cross the trigger, the count returns for re-review once
+  with the recomputed figures pinned. New abilities
+  `inventory.counts.record` (owner/manager/cashier/kitchen)
+  and `inventory.counts.approve` (owner/manager). Every step
+  is tenant-idempotent through the cross-action registry.
+
 ## 2026-12-30 — PR #47 P2 residuals (Nila review)
 
 - Expiry during a receipt: stock expiring after the
