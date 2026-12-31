@@ -1,5 +1,163 @@
 # Changelog
 
+## 2026-12-31 — PR #52 corrective: serializable close capture, cumulative refund allocation (no merge)
+
+- Period close captures in one serializable PostgreSQL
+  transaction with bounded retry on serialization failure
+  (a concurrent close that won returns its snapshot set).
+  The coverage report, movement rows, ingredient set and
+  reference costs read one snapshot, so a late correction
+  committing mid-close cannot tear the capture across the
+  period-close marker and the cost snapshots. Proven by a
+  genuine PG race that pauses the close inside its marker
+  insert while a price-history correction effective in the
+  closing period commits.
+- Refunded-item allocated cost is cumulative per item as
+  exact bcmath fractions over every earlier refund; a
+  period reports rounded cumulative at period end minus
+  rounded cumulative before the period. Split shares
+  refunded in different periods and partial refunds of one
+  invoice now sum to the deduction exactly (501 paisa
+  allocates 251 + 250, never 251 + 251), with no sub-paisa
+  truncation. Unknown-cost items still allocate null,
+  never zero, while known items on the same refund keep
+  accumulating toward later periods.
+
+## 2026-12-31 — PR #52 corrective: split refunds, close marker, actual % (no merge)
+
+- Refunded-item allocated cost no longer double-counts
+  across even-split shares: each item's deduction cost is
+  allocated across every live invoice covering the item by
+  ex-VAT line food revenue, then the refund takes its
+  food-share proportion of that invoice's part. Refunding
+  one of two shares allocates half the deduction, both
+  shares exactly the whole. A refunded item with no
+  deduction, no recipe or unknown cost allocates null,
+  never zero.
+- Period close captures an append-only
+  `food_cost_period_closes` marker in the same transaction
+  as the cost-snapshot set (migration 000037, model and
+  database triggers). The marker is what makes a period
+  closed: a period with no ingredients closes with an
+  empty snapshot set and cannot be recaptured later, while
+  snapshot rows without a marker are a partial capture —
+  the report flags `incomplete_period_close`, does not use
+  the snapshots, and close refuses. Rollback refuses while
+  marker or snapshot evidence exists.
+- A served item without a deduction suppresses the actual
+  food-cost percentage (as no-recipe already did): ledger
+  actual cost understates consumption, so presenting the
+  percentage would report missing cost as a real rate.
+
+
+## 2026-12-31 — PR #52 corrective: VAT denominator, refund boundary, period close (no merge)
+
+- Net food sales now follow each invoice's VAT policy
+  snapshot. Exclusive VAT was never in the food subtotal;
+  inclusive VAT is allocated between discounted food and
+  service charge (largest remainder) and the food share is
+  excluded as `inclusive_vat_excluded_paisa`, so
+  mixed-policy invoices and every split share reconcile to
+  their own issued total. Refunded food share and
+  no-recipe revenue use the same ex-VAT food net.
+- Refund attribution uses the exact half-open period
+  instants at the branch cutoff: paid 03:59:59 belongs to
+  the prior business date, 04:00:00 to the next.
+  Cumulative per-invoice allocation is capped at the
+  invoice total; deduction, served-without-deduction,
+  unresolved-shortage and price-history boundaries use the
+  same instants, and `BusinessDate` honours cutoff seconds.
+- Period close refuses an unended business date and
+  incomplete cost coverage (no-recipe,
+  served-without-deduction, missing reference, unknown-cost
+  movements, incomplete closing cost, reconciliation
+  mismatch) instead of freezing a null or soon-stale
+  reference cost; supplying the missing as-of cost basis
+  makes the period closable.
+
+## 2026-12-31 — OpenSpout exception applied (PR #52, no merge)
+
+- MH approved the exact, time-limited exception for
+  PKSA-ksz1-8djv-qfc9 / GHSA-2fvc-2hc6-3v92.
+  `composer.json` `config.audit.ignore` lists exactly that
+  one advisory; locked openspout/openspout stays 4.33.2,
+  composer.lock unchanged.
+- `scripts/security-audit.sh` enforces the exception
+  fail-closed in CI: it expires after 2027-01-14 (14 days),
+  the ignore list must be exactly that advisory, the locked
+  openspout version must be exactly 4.33.2, and any other
+  advisory (ignored or not) fails the job. All three
+  negative paths verified locally; `composer audit
+  --locked` exits 0 reporting only the one ignored advisory.
+- Before expiry: update as soon as a fixed 4.33.x backport
+  or a Filament release allowing a fixed 5.x lands and
+  remove the ignore, or renew only with fresh explicit MH
+  approval. Adding any untrusted ODS/XLSX import voids the
+  exception until re-reviewed.
+
+## 2026-12-31 — OpenSpout advisory blocker (PR #52, no merge)
+
+- New advisory PKSA-ksz1-8djv-qfc9 / GHSA-2fvc-2hc6-3v92
+  (medium, no CVE, reported 2026-12-31): XLSX reader
+  quadratic time on number formats with unclosed brackets;
+  affected `>=3.4.0,<=4.33.2` and `>=5.0.0,<=5.20.2`.
+- Locked openspout/openspout 4.33.2 is already the latest
+  4.x release (transitive via filament/actions `^4.23`);
+  `composer update openspout/openspout` cannot resolve —
+  no fixed stable release exists yet on either line. The
+  upstream fix branch `dev-xlsx-number-format-brackets`
+  is 5.x-based and was not aliased as 4.33.x.
+- `composer audit --locked` fails with exactly this one
+  advisory, zero ignored. No exception applied: an exact
+  time-limited ignore requires MH approval (precedent
+  2026-12-25). Exposure: no OpenSpout/import usage in app
+  code; Filament uses OpenSpout writer-only, so the
+  reader path is not reachable as inspected. Update and
+  re-audit as soon as a fixed compatible release lands.
+
+## 2026-12-31 — Food-cost milestone gate (plan 6, no merge)
+
+- `FoodCostReportService` (Reports module): branch +
+  business-date-range food-cost report from issued
+  invoices and the append-only stock ledger. Net food
+  sales exclude VAT/service/delivery; paid refunds reduce
+  sales on their refund business date by their proportional
+  food share (cumulative per invoice, so a full refund
+  returns exactly the food net). Theoretical cost sums
+  exact recipe quantities (wastage basis points and
+  versioned modifier effects) before one final rounding;
+  actual cost is deduction + shortage-resolution + waste +
+  spoilage (expiry write-offs itemised once) + valuation
+  adjustments. Price/usage variance split reconciles to
+  the paisa; unresolved shortages are a separate
+  management estimate at reference cost.
+- Reconciliation identity per ingredient and in total:
+  opening + purchases + other receipts − supplier returns
+  − actual cost − transfers out + transfers in ± approved
+  count adjustments = closing, with in-transit stock
+  itemised. Consumed supplier returns carry the full
+  credit on the return line and a negative valuation
+  expense; transfer-cancel rounding is consumption
+  expense, never transfer income/loss; count adjustments
+  never enter consumption cost.
+- Coverage honesty: no-recipe items, missing reference
+  costs and unknown-cost movements flag the report
+  incomplete with null totals (never known zero), and
+  percentages are not presented against zero or negative
+  net food sales. Complimentary and allocated
+  refunded-item costs are itemised.
+- Migration 000037 `cost_snapshots`: period close
+  (owner/manager; `reports.foodcost.view` also grants
+  accountant read-only) snapshots every ingredient's
+  weighted-average closing reference cost (price-history
+  as-of fallback at zero closing stock) append-only at
+  model and database level; concurrent closes produce
+  exactly one set, closed periods read the snapshot, and
+  populated rollback refuses.
+- Fixture C acceptance test reproduces the plan figures
+  exactly, including the rice identity. No UI or seeded
+  demo screen in this slice.
+
 ## 2026-12-31 — PR #51 residual P1 (branch authorisation on reversals, no merge)
 
 - `reverseSupplierCredit` now authorises against the

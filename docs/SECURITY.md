@@ -212,3 +212,52 @@ openspout/openspout reader-DoS advisories reported
 2026-12-29 (PKSA-9jxj-4k5r-h64d, PKSA-q68c-y5mx-rvtm,
 affected <=4.33.1) fixed in-constraint 4.33.1 -> 4.33.2;
 `composer audit --locked` clean, zero ignored.
+
+New openspout advisory, no fixed release yet (2026-12-31,
+PR #52): PKSA-ksz1-8djv-qfc9 / GHSA-2fvc-2hc6-3v92
+(medium, no CVE, reported 2026-12-31T06:58:43Z) — XLSX
+reader quadratic time on number formats with unclosed
+brackets, affected >=3.4.0,<=4.33.2 and >=5.0.0,<=5.20.2.
+Locked 4.33.2 is the latest 4.x release; filament/actions
+v5.12.6 (and 5.12.7) requires openspout ^4.23, and
+`composer update openspout/openspout` cannot resolve —
+every version in that constraint is advisory-blocked.
+Upstream fix exists only on dev-xlsx-number-format-brackets,
+which is 5.x-based (readonly Style API, PHP ~8.4+); it was
+tested locally, made audit exit 0 when aliased as 4.33.3,
+and deliberately reverted — aliasing a 5.x codebase as
+4.33.x against Filament's ^4.23 writer constraint would
+misstate the version and risk untested export breakage.
+`composer audit --locked` exits 1 with exactly this one
+advisory, zero ignored, composer.json/lock unchanged.
+Exposure as before: no OpenSpout, ImportAction/ExportAction
+or ODS/XLSX usage in app/, routes/, config/ (grep clean);
+Filament uses OpenSpout only as an XLSX writer, so the
+vulnerable reader path is not reachable as inspected.
+Disposition: WAIT for a fixed 4.33.x backport (the pattern
+of 4.33.1/4.33.2) or a Filament release allowing a fixed
+5.x, then update immediately; alternatively MH may approve
+an exact, time-limited ignore of PKSA-ksz1-8djv-qfc9 only
+(locked 4.33.2 only, CI-enforced expiry, as 2026-12-25).
+No exception applied without that approval; Security audit
+stays red and blocks merge meanwhile.
+
+Exception applied (2026-12-31, MH approved): MH approved
+the exact, time-limited exception the same day.
+`composer.json` `config.audit.ignore` now lists exactly one
+advisory, PKSA-ksz1-8djv-qfc9 (GHSA-2fvc-2hc6-3v92), and
+exactly the locked openspout/openspout 4.33.2 (transitive via
+Filament, writer-only exposure, no ODS/XLSX reader path in
+the app — grep of app/, routes/, config/ clean). It expires
+after 14 days, on 2027-01-14. CI enforces this in
+scripts/security-audit.sh: the job fails closed if the date
+has passed, if config.audit.ignore is anything other than
+exactly that one advisory, if the locked openspout version
+differs, or if composer audit reports any other advisory
+(ignored or not). `composer audit --locked` exits 0 reporting
+only the one ignored advisory; composer.lock unchanged.
+Before expiry: update as soon as a fixed 4.33.x backport or
+a Filament release allowing a fixed 5.x lands and remove the
+ignore, or renew only with fresh explicit MH approval.
+Adding any untrusted ODS/XLSX import voids this exception
+until re-reviewed.

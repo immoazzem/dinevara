@@ -19,7 +19,11 @@ use App\Modules\Purchasing\Models\GoodsReceiptLine;
 use App\Modules\Purchasing\Models\PurchaseOrder;
 use App\Modules\Purchasing\Models\Supplier;
 use App\Modules\Purchasing\Models\SupplierCreditLedgerEntry;
+use App\Modules\Reports\FoodCostReportService;
 use App\Modules\Tenancy\TenantContext;
+use App\Support\BusinessDate;
+use Carbon\Carbon;
+use Carbon\CarbonImmutable;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
@@ -52,7 +56,7 @@ afterEach(function () {
     // cleanup must bypass its guard trigger.
     DB::statement("SET session_replication_role = 'replica'");
     foreach ([
-        'domain_event_outbox', 'supplier_returns', 'purchase_price_history', 'supplier_credit_ledger', 'goods_receipt_lines', 'goods_receipts', 'purchase_order_lines', 'purchase_orders', 'suppliers', 'stock_transfer_allocations', 'stock_transfer_lines', 'stock_transfers', 'stock_alerts', 'branch_ingredient_reorder_points', 'stock_count_lines', 'stock_counts', 'stock_idempotency_keys', 'stock_shortages', 'stock_movements', 'stock_allocations', 'stock_deductions', 'stock_batches',
+        'domain_event_outbox', 'food_cost_period_closes', 'cost_snapshots', 'supplier_returns', 'purchase_price_history', 'supplier_credit_ledger', 'goods_receipt_lines', 'goods_receipts', 'purchase_order_lines', 'purchase_orders', 'suppliers', 'stock_transfer_allocations', 'stock_transfer_lines', 'stock_transfers', 'stock_alerts', 'branch_ingredient_reorder_points', 'stock_count_lines', 'stock_counts', 'stock_idempotency_keys', 'stock_shortages', 'stock_movements', 'stock_allocations', 'stock_deductions', 'stock_batches',
         'kitchen_ticket_items', 'kitchen_tickets', 'order_item_modifiers', 'order_items', 'order_events', 'orders',
         'modifier_recipe_effects', 'recipe_version_lines', 'recipe_versions', 'recipes', 'ingredients',
         'branch_products', 'products', 'categories', 'branches', 'tenant_memberships', 'tenant_settings',
@@ -2047,4 +2051,158 @@ test('supplier return and waste competing for the last batch never over-consume'
         ->and((int) $return->physical_milli + (int) $return->consumed_milli)->toBe(600_000)
         ->and((int) DB::table('stock_batches')->where('id', $batchId)->value('remaining_milli'))
         ->toBe($results[1] === 'done' ? 0 : 400_000);
+});
+
+test('concurrent period closes produce exactly one cost snapshot set', function () {
+    [, $branch, , $manager, $rice] = stockRaceWorld();
+    // Close yesterday: an unended business date cannot close.
+    $period = CarbonImmutable::parse(BusinessDate::forBranch($branch))->subDay()->toDateString();
+    Carbon::setTestNow(Carbon::parse($period.' 12:00:00', 'Asia/Dhaka'));
+    try {
+        app(StockActions::class)->receiveBatch($manager, $branch, $rice, [
+            'quantity_milli' => 1_000_000,
+            'batch_value_paisa' => 5_000,
+            'source_type' => 'opening',
+            'idempotency_key' => 'fc-close-race-batch',
+        ]);
+    } finally {
+        Carbon::setTestNow();
+    }
+    [$managerId, $branchId] = [$manager->id, $branch->id];
+    $close = fn () => function () use ($managerId, $branchId, $period) {
+        app(FoodCostReportService::class)->closePeriod(
+            TenantMembership::query()->findOrFail($managerId),
+            Branch::withoutTenantScope()->findOrFail($branchId),
+            $period,
+            $period,
+        );
+    };
+    // Holder locks the branch row; both closes must prove
+    // lock contention, then exactly one snapshot set exists
+    // and the loser returns the winner's set.
+    [$results, $blocked] = stockRaceTwoWriters($branchId, $close(), $close(), 'branches');
+
+    expect($blocked)->toBe([true, true])
+        ->and($results)->toBe(['done', 'done'])
+        ->and(DB::table('cost_snapshots')->count())->toBe(1)
+        ->and(DB::table('food_cost_period_closes')->count())->toBe(1)
+        ->and((int) DB::table('cost_snapshots')->value('reference_cost_micro'))->toBe(5_000_000);
+});
+
+test('period close capture does not tear when a late price correction commits mid-close', function () {
+    [, $branch, $product, $manager, $rice] = stockRaceWorld();
+    $period = CarbonImmutable::parse(BusinessDate::forBranch($branch))->subDay()->toDateString();
+    Carbon::setTestNow(Carbon::parse($period.' 12:00:00', 'Asia/Dhaka'));
+    try {
+        app(StockActions::class)->receiveBatch($manager, $branch, $rice, [
+            'quantity_milli' => 600_000,
+            'batch_value_paisa' => 3_000,
+            'source_type' => 'opening',
+            'idempotency_key' => 'fc-close-tear-batch',
+        ]);
+        $itemId = stockRaceReadyItem($branch, $product);
+        app(KitchenActions::class)->serveItem(
+            KitchenTicketItem::withoutTenantScope()->findOrFail($itemId),
+        );
+        $supplier = app(StockActions::class)->createSupplier($manager, [
+            'name' => 'Tear Supplier', 'idempotency_key' => 'fc-close-tear-supplier',
+        ]);
+        $historyId = DB::table('purchase_price_history')->insertGetId([
+            'tenant_id' => $manager->tenant_id,
+            'ingredient_id' => $rice->id,
+            'supplier_id' => $supplier->id,
+            'unit_cost_micro' => 5_000_000,
+            'effective_at' => Carbon::parse($period.' 10:00:00', 'Asia/Dhaka')->utc(),
+            'created_at' => now(),
+            'updated_at' => now(),
+        ]);
+    } finally {
+        Carbon::setTestNow();
+    }
+    [$managerId, $branchId, $riceId, $supplierId, $tenantId] = [
+        $manager->id, $branch->id, $rice->id, $supplier->id, $manager->tenant_id,
+    ];
+
+    // Pause the close inside its marker insert (after the
+    // coverage report and movement capture, before the
+    // snapshot reference is read) on an advisory lock the
+    // parent holds, then commit a late price correction
+    // effective in the closing period while it is paused.
+    DB::statement(<<<'SQL'
+        CREATE OR REPLACE FUNCTION fc_close_tear_pause() RETURNS trigger AS $$
+        BEGIN
+            PERFORM pg_advisory_xact_lock(520037);
+            RETURN NEW;
+        END;
+        $$ LANGUAGE plpgsql
+        SQL);
+    DB::statement('CREATE TRIGGER fc_close_tear_pause BEFORE INSERT ON food_cost_period_closes '
+        .'FOR EACH ROW EXECUTE FUNCTION fc_close_tear_pause()');
+
+    DB::commit();
+    DB::disconnect();
+    $dir = sys_get_temp_dir().'/dinevara-fc-close-tear-'.getmypid().'-'.uniqid();
+    mkdir($dir, 0777, true);
+    $close = stockRaceChild($dir, 'close', function () use ($managerId, $branchId, $period) {
+        app(FoodCostReportService::class)->closePeriod(
+            TenantMembership::query()->findOrFail($managerId),
+            Branch::withoutTenantScope()->findOrFail($branchId),
+            $period,
+            $period,
+        );
+    });
+    DB::reconnect();
+    DB::beginTransaction();
+    DB::selectOne('SELECT pg_advisory_xact_lock(520037)');
+    touch("{$dir}/close.go");
+    $blocked = stockRaceWaitBlocked($dir, 'close');
+    // Separate the marker's computed_at second from the
+    // correction's created_at second.
+    sleep(2);
+    DB::table('purchase_price_history')->insert([
+        'tenant_id' => $tenantId,
+        'ingredient_id' => $riceId,
+        'supplier_id' => $supplierId,
+        'unit_cost_micro' => 9_000_000,
+        'effective_at' => Carbon::parse($period.' 11:00:00', 'Asia/Dhaka')->utc(),
+        'correction_of_id' => $historyId,
+        'created_at' => now(),
+        'updated_at' => now(),
+    ]);
+    DB::commit();
+    pcntl_waitpid($close, $status);
+    $result = (string) @file_get_contents("{$dir}/close.txt");
+    DB::beginTransaction();
+    DB::statement('DROP TRIGGER IF EXISTS fc_close_tear_pause ON food_cost_period_closes');
+    DB::statement('DROP FUNCTION IF EXISTS fc_close_tear_pause()');
+
+    $marker = DB::table('food_cost_period_closes')->sole();
+    $snapshot = DB::table('cost_snapshots')->sole();
+    $correction = DB::table('purchase_price_history')->where('correction_of_id', $historyId)->sole();
+    $report = app(FoodCostReportService::class)->report(
+        TenantMembership::query()->findOrFail($managerId),
+        Branch::withoutTenantScope()->findOrFail($branchId),
+        $period,
+        $period,
+    );
+
+    // One capture instant: either the close captured the
+    // pre-correction state (old reference, computed before
+    // the correction landed) or it recaptured after the
+    // correction (new reference, computed after it). A
+    // marker computed before the correction carrying the
+    // corrected reference is a torn capture.
+    expect($blocked)->toBeTrue()
+        ->and($result)->toBe('done')
+        ->and((int) $snapshot->reference_cost_micro)->toBeIn([5_000_000, 9_000_000])
+        ->and(
+            ((int) $snapshot->reference_cost_micro === 5_000_000
+                && $marker->computed_at < $correction->created_at)
+            || ((int) $snapshot->reference_cost_micro === 9_000_000
+                && $marker->computed_at >= $correction->created_at)
+        )->toBeTrue()
+        ->and($report['ingredients'][$riceId]['reference_cost_micro'])
+        ->toBe((int) $snapshot->reference_cost_micro)
+        ->and($report['costs']['theoretical_cost_paisa'])
+        ->toBe((int) $snapshot->reference_cost_micro === 5_000_000 ? 3_000 : 5_400);
 });

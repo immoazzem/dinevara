@@ -1,5 +1,124 @@
 # Current State
 
+Updated: 2026-12-31 (PR #52 corrective, close capture /
+refund allocation, no merge: period close now captures in
+one serializable PostgreSQL transaction (bounded retry on
+serialization failure, concurrent-close winner returned),
+so the coverage report, movement rows, ingredient set and
+reference costs read one snapshot — a late price-history
+correction committing mid-close is wholly inside or wholly
+after the capture, never torn across the marker's
+computed_at and the snapshot reference (genuine PG race:
+close paused inside its marker insert on an advisory lock,
+correction commits, capture stays consistent). Refunded
+item cost allocation is cumulative per item as exact
+bcmath fractions over every earlier refund: the period
+figure is rounded cumulative at period end minus rounded
+cumulative before the period, so split shares refunded in
+different periods and partial refunds of one invoice sum
+to the deduction exactly — a 501-paisa deduction allocates
+251 + 250 across periods, never 251 + 251; unknown-cost
+items still allocate null while known items on the same
+refund keep accumulating. Parent uploads PR #52 + Nila
+re-review; MH merge approval still required)
+
+Updated: 2026-12-31 (PR #52 corrective, Nila residuals, no
+merge: split-share refunds no longer double-count the
+refunded item's deduction cost — each item's deduction is
+allocated across every live invoice covering it by ex-VAT
+line food revenue before the refund's food-share proportion
+applies, so refunding every even-split share allocates the
+deduction exactly once (one share half, both shares whole);
+a refunded item with no deduction, no recipe or unknown
+cost allocates null, never zero. Period close now captures
+an append-only food_cost_period_closes marker atomically
+with the snapshot set (migration 000037): an empty
+ingredient set closes with no snapshots and stays closed,
+snapshot rows without a marker are a partial capture that
+flags incomplete_period_close and blocks close instead of
+posing as a closed period, and rollback refuses while
+marker or snapshot evidence exists. A served item without
+a deduction suppresses the actual food-cost percentage
+(like no-recipe), because ledger actual cost understates
+the consumption behind the sales denominator. Parent
+uploads PR #52 + Nila re-review; MH merge approval still
+required)
+
+Updated: 2026-12-31 (PR #52 corrective, Nila P1s, no merge:
+food-cost denominator now uses each invoice's VAT policy
+snapshot — inclusive VAT is allocated between discounted
+food and service charge by largest remainder and the food
+share is excluded (sales.inclusive_vat_excluded_paisa), so
+mixed-policy and split-share invoices each reconcile to
+their issued total; refunded food share and no-recipe
+revenue are ex-VAT on the same basis. Refund attribution
+uses the exact period-end instant (04:00 cutoff: 03:59:59
+belongs to the prior business date, 04:00:00 to the next),
+with cumulative per-invoice allocation capped at the
+invoice total; deduction/served/shortage/price-history
+boundaries use the same half-open period instants, and
+BusinessDate honours cutoff seconds. Period close refuses
+an unended business date and incomplete cost coverage
+(no-recipe, served-without-deduction, missing reference,
+unknown-cost movements, incomplete closing cost or a
+reconciliation mismatch) instead of freezing a null/stale
+reference; supplying the missing as-of cost basis makes
+the period closable. Parent uploads PR #52 + Nila
+re-review; MH merge approval still required)
+
+Updated: 2026-12-31 (PR #52 OpenSpout exception applied,
+no merge: MH approved the exact, time-limited exception
+for advisory PKSA-ksz1-8djv-qfc9 / GHSA-2fvc-2hc6-3v92
+(medium, no CVE — XLSX reader quadratic time on number
+formats with unclosed brackets, affected >=3.4.0,<=4.33.2
+and >=5.0.0,<=5.20.2; locked openspout 4.33.2 is the
+latest 4.x release, transitive via filament/actions ^4.23,
+and no fixed stable release exists yet on either line).
+composer.json config.audit.ignore lists exactly that one
+advisory; scripts/security-audit.sh enforces it fail-closed
+in CI — expiry after 2027-01-14 (14 days), ignore list
+exactly that advisory, locked openspout exactly 4.33.2,
+any other advisory (ignored or not) fails the job; all
+three negative paths verified locally. `composer audit
+--locked` exits 0 reporting only the one ignored advisory;
+composer.lock unchanged. Exposure unchanged: no
+OpenSpout/import usage in app code, Filament writer-only,
+reader path not reachable as inspected. Before expiry:
+update as soon as a fixed 4.33.x backport or a Filament
+release allowing a fixed 5.x lands and remove the ignore,
+or renew only with fresh explicit MH approval. Parent:
+upload to PR #52, rerun checks, Nila review; MH merge
+approval still required)
+
+Updated: 2026-12-31 (food-cost milestone gate, plan 6,
+after P3-03b merged: FoodCostReportService reports one
+branch/business-date range from issued invoices, paid
+refunds (food share proportional, refund-date attributed,
+VAT/service/delivery excluded) and the append-only stock
+ledger. Theoretical cost aggregates exact recipe quantities
+(wastage + modifier effects) before one final rounding at
+the weighted-average closing reference cost (price-history
+as-of fallback at zero closing stock); actual cost is
+deduction + shortage-resolution + waste + spoilage (expiry
+itemised once) + valuation adjustments, with consumed
+supplier-return variance reducing expense against the full
+return credit and transfer-cancel rounding classified as
+consumption expense. Count adjustments reconcile separately,
+transfers/in-transit itemise per branch, unresolved
+shortages are a separate management estimate, and no-recipe/
+missing-reference/unknown-cost coverage flags incomplete
+(null, never zero; no percentage on zero/negative net food
+sales). Fixture C reproduces exactly (net sales ৳28,200,
+theoretical ৳4,807.50, actual ৳4,998, 17.72%/17.05%,
+rice identity 920 + 2,258 − 1,265 − 23 = 1,890).
+Migration 000037 adds append-only cost_snapshots;
+closePeriod (owner/manager; accountant read-only via
+reports.foodcost.view) snapshots every ingredient's
+reference cost idempotently under the branch lock, closed
+periods read the snapshot, populated rollback refuses.
+No UI/seeded demo screen yet. Parent branch/PR/Nila;
+MH merge approval still required)
+
 Updated: 2026-12-31 (PR #51 residual P1, no merge: credit
 reversal is branch-authorised by the entry's source branch
 — damaged grant via its receipt, return grant via its
