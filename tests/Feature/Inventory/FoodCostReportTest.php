@@ -1,6 +1,8 @@
 <?php
 
 use App\Modules\Billing\Actions\BillingActions;
+use App\Modules\Floor\Actions\TableSessionActions;
+use App\Modules\Floor\Models\DiningTable;
 use App\Modules\Identity\Models\TenantMembership;
 use App\Modules\Identity\RolePermissions;
 use App\Modules\Inventory\Actions\RecipeActions;
@@ -17,11 +19,13 @@ use App\Modules\Purchasing\Models\GoodsReceiptLine;
 use App\Modules\Purchasing\Models\PurchasePriceHistory;
 use App\Modules\Reports\FoodCostReportService;
 use App\Modules\Tenancy\TenantContext;
+use App\Modules\Tenancy\TenantSettings;
 use Carbon\Carbon;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
 use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
 
 function foodCostWorld(): array
 {
@@ -355,6 +359,8 @@ test('period close snapshots reference costs immutably and reproducibly', functi
             'effective_at' => Carbon::parse('2026-12-31 10:00:00', 'Asia/Dhaka')->utc(),
         ]);
 
+        // Close only once the business date has ended.
+        Carbon::setTestNow(Carbon::parse('2027-01-01 05:00:00', 'Asia/Dhaka'));
         $service = app(FoodCostReportService::class);
         $snapshots = $service->closePeriod($manager, $branch, '2026-12-31', '2026-12-31');
         expect($snapshots)->toHaveCount(1)
@@ -466,6 +472,200 @@ test('unknown-cost consumption and expiry spoilage are flagged and itemised once
             ->and($report['coverage']['incomplete_reasons'])->toContain('unknown_cost_movements')
             ->and($report['reconciliation']['identity_holds'])->toBeNull()
             ->and($report['reconciliation']['closing_value_paisa'])->toBeNull();
+    } finally {
+        Carbon::setTestNow();
+    }
+});
+
+test('inclusive VAT denominator uses each invoice policy snapshot and refund cutoff boundary', function () {
+    [, $branch, $product, $manager] = foodCostWorld();
+    $recipes = app(RecipeActions::class);
+    $rice = $recipes->createIngredient($manager, ['name_en' => 'Rice', 'canonical_unit' => 'g']);
+    foodCostRecipe($manager, $product, [['ingredient_id' => $rice->id, 'quantity_milli' => 100_000]]);
+    foodCostReceive($manager, $branch, $rice, 2_000_000, 10_000);
+    $settings = app(TenantSettings::class);
+    $settings->set('billing.vat_rate_bp', 500);
+    $settings->set('billing.service_charge_bp', 1000);
+    $settings->set('billing.vat_mode', 'inclusive');
+    $billing = app(BillingActions::class);
+
+    Carbon::setTestNow(Carbon::parse('2026-12-31 12:00:00', 'Asia/Dhaka'));
+    try {
+        // Inclusive: food 28,000 + service 2,800 = 30,800,
+        // recorded VAT 1,467. Allocating that VAT between
+        // food and service leaves food sales ex-VAT 26,666;
+        // food + service ex-VAT + VAT reconciles to total.
+        $inclusiveOrder = foodCostServe($branch, $product, 1);
+        $inclusive = $billing->issueForOrder($inclusiveOrder);
+        expect($inclusive->vat_mode_snapshot)->toBe('inclusive')
+            ->and($inclusive->service_charge_minor)->toBe(2_800)
+            ->and($inclusive->vat_minor)->toBe(1_467)
+            ->and($inclusive->total_minor)->toBe(30_800);
+        $inclusivePayment = $billing->recordPayment(
+            $branch, 'bkash', $inclusive->total_minor,
+            [$inclusive->id => $inclusive->total_minor], (string) Str::uuid(), null, $inclusive->total_minor,
+        );
+
+        // Policy changes after issue: the next invoice is
+        // exclusive, but the first keeps its snapshot.
+        $settings->set('billing.vat_mode', 'exclusive');
+        $exclusiveOrder = foodCostServe($branch, $product, 1);
+        $exclusive = $billing->issueForOrder($exclusiveOrder);
+        expect($exclusive->vat_mode_snapshot)->toBe('exclusive')
+            ->and($exclusive->vat_minor)->toBe(1_540)
+            ->and($exclusive->total_minor)->toBe(32_340);
+        $exclusivePayment = $billing->recordPayment(
+            $branch, 'bkash', $exclusive->total_minor,
+            [$exclusive->id => $exclusive->total_minor], (string) Str::uuid(), null, $exclusive->total_minor,
+        );
+
+        $service = app(FoodCostReportService::class);
+        $report = $service->report($manager, $branch, '2026-12-31', '2026-12-31');
+        expect($report['sales']['gross_food_subtotal_paisa'])->toBe(56_000)
+            ->and($report['sales']['inclusive_vat_excluded_paisa'])->toBe(1_334)
+            ->and($report['sales']['net_food_sales_paisa'])->toBe(54_666)
+            ->and($report['costs']['actual_cost_paisa'])->toBe(1_000)
+            ->and($report['percentages']['actual'])->toBe('1.83');
+
+        // Full refund paid before the 04:00 cutoff on the next
+        // calendar day still belongs to 2026-12-31 and returns
+        // exactly the ex-VAT food share.
+        $inclusiveRefund = $billing->requestRefund(
+            $inclusivePayment, $inclusive, $inclusive->total_minor, 'quality', (string) Str::uuid(),
+        );
+        $inclusiveRefund = $billing->approveRefund($inclusiveRefund, $manager);
+        Carbon::setTestNow(Carbon::parse('2027-01-01 03:59:59', 'Asia/Dhaka'));
+        $billing->payRefund($inclusiveRefund);
+        $report = $service->report($manager, $branch, '2026-12-31', '2026-12-31');
+        expect($report['sales']['refunded_food_share_paisa'])->toBe(26_666)
+            ->and($report['sales']['net_food_sales_paisa'])->toBe(28_000);
+        expect($service->report($manager, $branch, '2027-01-01', '2027-01-01')['sales']['refunded_food_share_paisa'])
+            ->toBe(0);
+
+        // At the cutoff instant the next refund belongs to
+        // 2027-01-01, not the prior business date. Half of the
+        // exclusive invoice total carries half its food net.
+        $exclusiveRefund = $billing->requestRefund(
+            $exclusivePayment, $exclusive, 16_170, 'quality', (string) Str::uuid(),
+        );
+        $exclusiveRefund = $billing->approveRefund($exclusiveRefund, $manager);
+        Carbon::setTestNow(Carbon::parse('2027-01-01 04:00:00', 'Asia/Dhaka'));
+        $billing->payRefund($exclusiveRefund);
+        expect($service->report($manager, $branch, '2026-12-31', '2026-12-31')['sales']['refunded_food_share_paisa'])
+            ->toBe(26_666)
+            ->and($service->report($manager, $branch, '2027-01-01', '2027-01-01')['sales']['refunded_food_share_paisa'])
+            ->toBe(14_000);
+    } finally {
+        Carbon::setTestNow();
+    }
+});
+
+test('split inclusive VAT shares each exclude VAT by their own snapshot', function () {
+    [$tenant, $branch, $product, $manager] = foodCostWorld();
+    $recipes = app(RecipeActions::class);
+    $rice = $recipes->createIngredient($manager, ['name_en' => 'Rice', 'canonical_unit' => 'g']);
+    foodCostRecipe($manager, $product, [['ingredient_id' => $rice->id, 'quantity_milli' => 100_000]]);
+    foodCostReceive($manager, $branch, $rice, 2_000_000, 10_000);
+    $settings = app(TenantSettings::class);
+    $settings->set('billing.vat_rate_bp', 500);
+    $settings->set('billing.service_charge_bp', 1000);
+    $settings->set('billing.vat_mode', 'inclusive');
+
+    Carbon::setTestNow(Carbon::parse('2026-12-31 12:00:00', 'Asia/Dhaka'));
+    try {
+        $table = DiningTable::create(['tenant_id' => $tenant->id, 'branch_id' => $branch->id, 'name' => 'FC1']);
+        $session = app(TableSessionActions::class)->open($table, 3, $manager);
+        $order = app(PlaceOrder::class)->execute($branch, [
+            ['product_id' => $product->id, 'qty' => 1],
+        ], (string) Str::uuid(), $session);
+        $ticketItem = $order->kitchenTickets->first()->items->first();
+        app(KitchenActions::class)->readyItem($ticketItem);
+        app(KitchenActions::class)->serveItem($ticketItem->fresh());
+
+        $shares = app(BillingActions::class)->splitEvenly($session, 3);
+        expect(collect($shares)->sum('subtotal_minor'))->toBe(28_000)
+            ->and(collect($shares)->sum('service_charge_minor'))->toBe(2_800)
+            ->and(collect($shares)->sum('vat_minor'))->toBe(1_467)
+            ->and(collect($shares)->sum('total_minor'))->toBe(30_800)
+            ->and(collect($shares)->pluck('vat_mode_snapshot')->unique()->all())->toBe(['inclusive']);
+
+        // Per-share VAT allocation is the issued-invoice
+        // rounding unit: 445 + 445 + 445 food VAT excluded.
+        $report = app(FoodCostReportService::class)
+            ->report($manager, $branch, '2026-12-31', '2026-12-31');
+        expect($report['sales']['inclusive_vat_excluded_paisa'])->toBe(1_335)
+            ->and($report['sales']['net_food_sales_paisa'])->toBe(26_665);
+    } finally {
+        Carbon::setTestNow();
+    }
+});
+
+test('period close refuses an unended period and incomplete cost coverage', function () {
+    [, $branch, $product, $manager] = foodCostWorld();
+    $recipes = app(RecipeActions::class);
+    $saffron = $recipes->createIngredient($manager, ['name_en' => 'Saffron', 'canonical_unit' => 'g']);
+    foodCostRecipe($manager, $product, [['ingredient_id' => $saffron->id, 'quantity_milli' => 10_000]]);
+    $service = app(FoodCostReportService::class);
+
+    Carbon::setTestNow(Carbon::parse('2026-12-30 12:00:00', 'Asia/Dhaka'));
+    try {
+        foodCostServe($branch, $product, 1);
+
+        // The business date has not ended: later sales,
+        // refunds and movements would change the period after
+        // its reference costs were frozen.
+        expect(fn () => $service->closePeriod($manager, $branch, '2026-12-30', '2026-12-30'))
+            ->toThrow(ValidationException::class);
+        expect(CostSnapshot::query()->count())->toBe(0);
+
+        // After the period ends, missing reference cost still
+        // blocks close instead of locking a null snapshot.
+        Carbon::setTestNow(Carbon::parse('2026-12-31 12:00:00', 'Asia/Dhaka'));
+        expect($service->report($manager, $branch, '2026-12-30', '2026-12-30')['coverage']['complete'])
+            ->toBeFalse();
+        expect(fn () => $service->closePeriod($manager, $branch, '2026-12-30', '2026-12-30'))
+            ->toThrow(ValidationException::class);
+        expect(CostSnapshot::query()->count())->toBe(0);
+
+        // Supplying the missing as-of cost basis makes the
+        // same period closable; the unresolved shortage stays
+        // a separately estimated management figure.
+        $supplier = app(StockActions::class)->createSupplier($manager, [
+            'name' => 'Saffron Supplier', 'idempotency_key' => 'fc-close-supplier',
+        ]);
+        PurchasePriceHistory::create([
+            'tenant_id' => $manager->tenant_id, 'ingredient_id' => $saffron->id,
+            'supplier_id' => $supplier->id, 'unit_cost_micro' => 50_000_000,
+            'effective_at' => Carbon::parse('2026-12-30 10:00:00', 'Asia/Dhaka')->utc(),
+        ]);
+        $snapshots = $service->closePeriod($manager, $branch, '2026-12-30', '2026-12-30');
+        expect($snapshots->sole()->reference_cost_micro)->toBe(50_000_000);
+    } finally {
+        Carbon::setTestNow();
+    }
+});
+
+test('no-recipe revenue and unknown-cost close use the same ex-VAT and completeness rules', function () {
+    [, $branch, $product, $manager] = foodCostWorld();
+    $settings = app(TenantSettings::class);
+    $settings->set('billing.vat_rate_bp', 500);
+    $settings->set('billing.service_charge_bp', 1000);
+    $settings->set('billing.vat_mode', 'inclusive');
+
+    Carbon::setTestNow(Carbon::parse('2026-12-31 12:00:00', 'Asia/Dhaka'));
+    try {
+        $order = foodCostServe($branch, $product, 1);
+        app(BillingActions::class)->issueForOrder($order);
+        $service = app(FoodCostReportService::class);
+        $report = $service->report($manager, $branch, '2026-12-31', '2026-12-31');
+        expect($report['sales']['net_food_sales_paisa'])->toBe(26_666)
+            ->and($report['sales']['no_recipe_revenue_paisa'])->toBe(26_666)
+            ->and($report['coverage']['complete'])->toBeFalse();
+
+        Carbon::setTestNow(Carbon::parse('2027-01-01 05:00:00', 'Asia/Dhaka'));
+        expect(fn () => $service->closePeriod($manager, $branch, '2026-12-31', '2026-12-31'))
+            ->toThrow(ValidationException::class);
+        expect(CostSnapshot::query()->count())->toBe(0);
     } finally {
         Carbon::setTestNow();
     }

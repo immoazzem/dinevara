@@ -22,6 +22,8 @@ use App\Modules\Purchasing\Models\SupplierCreditLedgerEntry;
 use App\Modules\Reports\FoodCostReportService;
 use App\Modules\Tenancy\TenantContext;
 use App\Support\BusinessDate;
+use Carbon\Carbon;
+use Carbon\CarbonImmutable;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
@@ -2053,20 +2055,26 @@ test('supplier return and waste competing for the last batch never over-consume'
 
 test('concurrent period closes produce exactly one cost snapshot set', function () {
     [, $branch, , $manager, $rice] = stockRaceWorld();
-    app(StockActions::class)->receiveBatch($manager, $branch, $rice, [
-        'quantity_milli' => 1_000_000,
-        'batch_value_paisa' => 5_000,
-        'source_type' => 'opening',
-        'idempotency_key' => 'fc-close-race-batch',
-    ]);
-    $today = BusinessDate::forBranch($branch);
+    // Close yesterday: an unended business date cannot close.
+    $period = CarbonImmutable::parse(BusinessDate::forBranch($branch))->subDay()->toDateString();
+    Carbon::setTestNow(Carbon::parse($period.' 12:00:00', 'Asia/Dhaka'));
+    try {
+        app(StockActions::class)->receiveBatch($manager, $branch, $rice, [
+            'quantity_milli' => 1_000_000,
+            'batch_value_paisa' => 5_000,
+            'source_type' => 'opening',
+            'idempotency_key' => 'fc-close-race-batch',
+        ]);
+    } finally {
+        Carbon::setTestNow();
+    }
     [$managerId, $branchId] = [$manager->id, $branch->id];
-    $close = fn () => function () use ($managerId, $branchId, $today) {
+    $close = fn () => function () use ($managerId, $branchId, $period) {
         app(FoodCostReportService::class)->closePeriod(
             TenantMembership::query()->findOrFail($managerId),
             Branch::withoutTenantScope()->findOrFail($branchId),
-            $today,
-            $today,
+            $period,
+            $period,
         );
     };
     // Holder locks the branch row; both closes must prove
