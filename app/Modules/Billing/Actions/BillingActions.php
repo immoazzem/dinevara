@@ -19,6 +19,7 @@ use App\Modules\Ordering\Models\Order;
 use App\Modules\Ordering\Models\OrderItem;
 use App\Modules\Platform\Models\Tenant;
 use App\Modules\Tenancy\Models\TenantSetting;
+use App\Modules\Tenancy\TenantContext;
 use App\Support\BusinessDate;
 use App\Support\Money;
 use App\Support\OutboxRecorder;
@@ -666,7 +667,7 @@ class BillingActions
                     'original_payment_amount_snapshot' => $lockedPayment->amount_minor,
                     'original_invoice_total_snapshot' => $lockedInvoice->total_minor,
                 ]);
-                $this->outbox->record('refund.requested', 'refund', (string) $refund->id, ['amount_minor' => $amountMinor]);
+                $this->outbox->record('refund.requested', 'refund', (string) $refund->id, ['amount_minor' => $amountMinor], (int) $refund->tenant_id);
 
                 return $refund;
             });
@@ -727,7 +728,7 @@ class BillingActions
                 'approved_by_membership_id' => $freshApprover->id,
                 'approved_at' => now(),
             ])->save();
-            $this->outbox->record('refund.approved', 'refund', (string) $locked->id, ['amount_minor' => $locked->amount_minor]);
+            $this->outbox->record('refund.approved', 'refund', (string) $locked->id, ['amount_minor' => $locked->amount_minor], (int) $locked->tenant_id);
 
             return $locked;
         });
@@ -757,68 +758,108 @@ class BillingActions
                 'rejected_at' => now(),
                 'rejection_reason' => $reason,
             ])->save();
-            $this->outbox->record('refund.rejected', 'refund', (string) $locked->id, ['amount_minor' => $locked->amount_minor]);
+            $this->outbox->record('refund.rejected', 'refund', (string) $locked->id, ['amount_minor' => $locked->amount_minor], (int) $locked->tenant_id);
 
             return $locked;
         });
     }
 
     /**
-     * Pay an approved refund. A cash refund attaches to the open cash
-     * session and is counted exactly once in reconciliation — as a paid
-     * cash refund by refund ID, never as a cash movement (spec 8.4/8.5).
-     * Both refund limits are revalidated before money moves, so
-     * a legacy/direct approved refund beyond either cap cannot
-     * be paid.
+     * Pay an approved refund. The explicit actor must hold
+     * billing.refunds.pay (owner/manager/cashier) on a fresh
+     * membership row for the refund's tenant and branch;
+     * approval alone never authorises an arbitrary caller to
+     * move money. A cash refund attaches to the open cash
+     * session and is counted exactly once in reconciliation —
+     * as a paid cash refund by refund ID, never as a cash
+     * movement (spec 8.4/8.5). Both refund limits are
+     * revalidated before money moves, so a legacy/direct
+     * approved refund beyond either cap cannot be paid.
+     *
+     * Canonical refund lock order (Nila P1): cash session
+     * (cash only) -> payment -> invoice -> refund -> orders.
+     * Request locks payment -> invoice, approve/reject lock
+     * payment -> invoice -> refund, and cash payments/close
+     * take the cash session first, so a duplicate approval
+     * racing payment serialises on the payment row instead of
+     * deadlocking refund-vs-payment.
      */
-    public function payRefund(Refund $refund): Refund
+    public function payRefund(TenantMembership $actor, Refund $refund): Refund
     {
-        return DB::transaction(function () use ($refund) {
-            // Cash-register hierarchy (QA round 4): a cash refund
-            // locks the open cash session BEFORE refund/invoice
-            // rows — the same first lock cash payments take and
-            // closeRegister holds while computing expected cash —
-            // so a refund can never land in a session whose
-            // close-out total was already computed.
-            $preRefund = Refund::withoutTenantScope()->findOrFail($refund->id);
-            $prePayment = Payment::withoutTenantScope()->findOrFail($preRefund->payment_id);
+        $preRefund = Refund::withoutTenantScope()->findOrFail($refund->id);
+        $this->assertRefundTenantContext((int) $preRefund->tenant_id);
+        $this->freshRefundActor($actor, (int) $preRefund->tenant_id, (int) $preRefund->branch_id, 'billing.refunds.pay');
+        $prePayment = Payment::withoutTenantScope()->findOrFail($preRefund->payment_id);
+        if ((int) $prePayment->tenant_id !== (int) $preRefund->tenant_id
+            || (int) $prePayment->branch_id !== (int) $preRefund->branch_id) {
+            throw ValidationException::withMessages(['refund' => 'Refund payment and invoice do not belong to the same branch.']);
+        }
+
+        return DB::transaction(function () use ($actor, $preRefund, $prePayment) {
             $cashSessionId = null;
             if ($prePayment->method === 'cash') {
-                $cashSessionId = $this->openCashSessionFor(Branch::withoutTenantScope()->findOrFail($prePayment->branch_id))->id;
+                $cashSessionId = $this->openCashSessionFor(
+                    Branch::withoutTenantScope()->findOrFail($prePayment->branch_id),
+                )->id;
             }
-            $locked = Refund::withoutTenantScope()->lockForUpdate()->findOrFail($refund->id);
+            $lockedPayment = Payment::withoutTenantScope()->lockForUpdate()->findOrFail($prePayment->id);
+            $invoice = Invoice::withoutTenantScope()->lockForUpdate()->findOrFail($preRefund->invoice_id);
+            $locked = Refund::withoutTenantScope()->lockForUpdate()->findOrFail($preRefund->id);
+            if ((int) $locked->payment_id !== (int) $lockedPayment->id
+                || (int) $locked->invoice_id !== (int) $invoice->id
+                || (int) $locked->tenant_id !== (int) $lockedPayment->tenant_id
+                || (int) $locked->tenant_id !== (int) $invoice->tenant_id
+                || (int) $locked->branch_id !== (int) $lockedPayment->branch_id
+                || (int) $locked->branch_id !== (int) $invoice->branch_id
+                || $lockedPayment->method !== $prePayment->method) {
+                throw ValidationException::withMessages(['refund' => 'Refund payment and invoice do not belong to the same branch.']);
+            }
+            // Re-read the actor under the locks: a role, branch
+            // or status change that committed while this payment
+            // waited must not be acted on stale.
+            $freshActor = $this->freshRefundActor($actor, (int) $locked->tenant_id, (int) $locked->branch_id, 'billing.refunds.pay');
             if ($locked->status !== 'approved') {
                 throw ValidationException::withMessages(['refund' => 'Only an approved refund can be paid.']);
             }
-
-            // Lock payment then invoice before mutating
-            // anything: the payment lock serialises the
-            // payment-level cap across invoices, the invoice
-            // lock serialises cache/loyalty sums (QA P1,
-            // 2026-12-23). Status was checked under the refund
-            // lock first, so a pay racing an approval of the
-            // same refund fails on status instead of deadlocking
-            // against the approval's payment -> invoice -> refund
-            // hierarchy.
-            $lockedPayment = Payment::withoutTenantScope()->lockForUpdate()->findOrFail($locked->payment_id);
-            $invoice = Invoice::withoutTenantScope()->lockForUpdate()->findOrFail($locked->invoice_id);
             $this->assertRefundCaps($lockedPayment, $invoice, (int) $locked->amount_minor, ['approved', 'paid'], (int) $locked->id);
 
             $orderIds = collect([$invoice->order_id])
                 ->merge($invoice->lines()->join('order_items', 'order_items.id', '=', 'invoice_lines.order_item_id')->pluck('order_items.order_id'))
                 ->filter()->unique()->sort()->values();
             foreach ($orderIds as $orderId) {
-                Order::query()->lockForUpdate()->find($orderId);
+                Order::withoutTenantScope()->lockForUpdate()->find($orderId);
             }
-            $locked->forceFill(['status' => 'paid', 'paid_at' => now(), 'cash_register_session_id' => $cashSessionId])->save();
+            $locked->forceFill([
+                'status' => 'paid',
+                'paid_at' => now(),
+                'paid_by_membership_id' => $freshActor->id,
+                'cash_register_session_id' => $cashSessionId,
+            ])->save();
             $invoice->refreshPaymentCache();
             // Refunds reverse loyalty: claw back earned points and
             // restore redeemed ones for the refunded share.
             app(LoyaltyService::class)->reverseForRefund($invoice->fresh(), $locked);
-            $this->outbox->record('refund.paid', 'refund', (string) $locked->id, ['amount_minor' => $locked->amount_minor]);
+            $this->outbox->record('refund.paid', 'refund', (string) $locked->id, [
+                'amount_minor' => $locked->amount_minor,
+                'paid_by_membership_id' => $freshActor->id,
+            ], (int) $locked->tenant_id);
 
             return $locked;
         });
+    }
+
+    /**
+     * Tenant-scoped cache/loyalty reads inside refund payment
+     * must never run under another tenant's ambient context.
+     * No context (jobs/tests calling with an explicit actor)
+     * is fine; a mismatched context fails closed.
+     */
+    private function assertRefundTenantContext(int $tenantId): void
+    {
+        $contextTenantId = app(TenantContext::class)->id();
+        if ($contextTenantId !== null && $contextTenantId !== $tenantId) {
+            throw new AuthorizationException('You cannot perform this refund action for this branch.');
+        }
     }
 
     /**
@@ -1786,7 +1827,8 @@ class BillingActions
         // cash payment/refund either lands before the close-out
         // total or sees the session closed and is rejected —
         // never in between.
-        $session = CashRegisterSession::query()
+        $session = CashRegisterSession::withoutTenantScope()
+            ->where('tenant_id', $branch->tenant_id)
             ->where('branch_id', $branch->id)
             ->where('status', 'open')
             ->latest('id')
