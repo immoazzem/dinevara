@@ -1,5 +1,27 @@
 # Current State
 
+Updated: 2026-12-31 (PR #52 corrective, close capture /
+refund allocation, no merge: period close now captures in
+one serializable PostgreSQL transaction (bounded retry on
+serialization failure, concurrent-close winner returned),
+so the coverage report, movement rows, ingredient set and
+reference costs read one snapshot — a late price-history
+correction committing mid-close is wholly inside or wholly
+after the capture, never torn across the marker's
+computed_at and the snapshot reference (genuine PG race:
+close paused inside its marker insert on an advisory lock,
+correction commits, capture stays consistent). Refunded
+item cost allocation is cumulative per item as exact
+bcmath fractions over every earlier refund: the period
+figure is rounded cumulative at period end minus rounded
+cumulative before the period, so split shares refunded in
+different periods and partial refunds of one invoice sum
+to the deduction exactly — a 501-paisa deduction allocates
+251 + 250 across periods, never 251 + 251; unknown-cost
+items still allocate null while known items on the same
+refund keep accumulating. Parent uploads PR #52 + Nila
+re-review; MH merge approval still required)
+
 Updated: 2026-12-31 (PR #52 corrective, Nila residuals, no
 merge: split-share refunds no longer double-count the
 refunded item's deduction cost — each item's deduction is

@@ -1,5 +1,28 @@
 # Changelog
 
+## 2026-12-31 — PR #52 corrective: serializable close capture, cumulative refund allocation (no merge)
+
+- Period close captures in one serializable PostgreSQL
+  transaction with bounded retry on serialization failure
+  (a concurrent close that won returns its snapshot set).
+  The coverage report, movement rows, ingredient set and
+  reference costs read one snapshot, so a late correction
+  committing mid-close cannot tear the capture across the
+  period-close marker and the cost snapshots. Proven by a
+  genuine PG race that pauses the close inside its marker
+  insert while a price-history correction effective in the
+  closing period commits.
+- Refunded-item allocated cost is cumulative per item as
+  exact bcmath fractions over every earlier refund; a
+  period reports rounded cumulative at period end minus
+  rounded cumulative before the period. Split shares
+  refunded in different periods and partial refunds of one
+  invoice now sum to the deduction exactly (501 paisa
+  allocates 251 + 250, never 251 + 251), with no sub-paisa
+  truncation. Unknown-cost items still allocate null,
+  never zero, while known items on the same refund keep
+  accumulating toward later periods.
+
 ## 2026-12-31 — PR #52 corrective: split refunds, close marker, actual % (no merge)
 
 - Refunded-item allocated cost no longer double-counts
