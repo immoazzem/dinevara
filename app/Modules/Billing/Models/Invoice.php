@@ -10,6 +10,8 @@ use App\Modules\Tenancy\BelongsToTenant;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 
 /**
  * @property string $status
@@ -111,6 +113,18 @@ class Invoice extends Model
         return $this->hasMany(PaymentAllocation::class);
     }
 
+    /** @return HasMany<CreditLedgerEntry, $this> */
+    public function creditEntries(): HasMany
+    {
+        return $this->hasMany(CreditLedgerEntry::class);
+    }
+
+    /** @return HasMany<OutstandingFollowup, $this> */
+    public function outstandingFollowups(): HasMany
+    {
+        return $this->hasMany(OutstandingFollowup::class);
+    }
+
     /** @return HasMany<Refund, $this> */
     public function refunds(): HasMany
     {
@@ -127,8 +141,33 @@ class Invoice extends Model
     {
         $allocated = (int) $this->allocations()->sum('amount_minor');
         $refunded = (int) $this->refunds()->where('status', 'paid')->sum('amount_minor');
-        $paid = max(0, $allocated - $refunded);
-        $balance = max(0, $this->total_minor - $allocated);
+        // P3-04b: net customer-credit applications settle like
+        // allocations (without minting a payment), and net
+        // owner write-offs leave the collectible balance
+        // without counting as paid. Both derive from their
+        // append-only ledgers; the Schema guards keep this
+        // working while migration 000039 is rolled back.
+        $creditApplied = 0;
+        if (Schema::hasTable('credit_ledger_entries')) {
+            $applied = (int) DB::table('credit_ledger_entries')
+                ->where('invoice_id', $this->id)->where('entry_type', 'credit_applied')->sum('amount_minor');
+            $reversed = (int) DB::table('credit_ledger_entries')
+                ->join('credit_ledger_entries as original', 'original.id', '=', 'credit_ledger_entries.reversal_of_id')
+                ->where('credit_ledger_entries.invoice_id', $this->id)
+                ->where('credit_ledger_entries.entry_type', 'credit_reversed')
+                ->where('original.entry_type', 'credit_applied')
+                ->sum('credit_ledger_entries.amount_minor');
+            $creditApplied = $applied - $reversed;
+        }
+        $writtenOff = 0;
+        if (Schema::hasTable('outstanding_followups')) {
+            $writtenOff = (int) DB::table('outstanding_followups')
+                ->where('invoice_id', $this->id)->where('entry_type', 'writeoff')->sum('amount_minor')
+                - (int) DB::table('outstanding_followups')
+                    ->where('invoice_id', $this->id)->where('entry_type', 'writeoff_reversal')->sum('amount_minor');
+        }
+        $paid = max(0, $allocated - $refunded + $creditApplied);
+        $balance = max(0, $this->total_minor - $allocated - $creditApplied - $writtenOff);
 
         $status = $this->status;
         if (! in_array($status, ['voided'], true)) {
@@ -139,6 +178,7 @@ class Invoice extends Model
                 // must stay visible/collectable (QA round 4 P1-1).
                 $refunded > 0 && $paid === 0 && $balance === 0 => 'refunded',
                 $refunded > 0 => 'partially_refunded',
+                $balance === 0 && $writtenOff > 0 => 'written_off',
                 $balance === 0 => 'paid',
                 $paid > 0 => 'partially_paid',
                 default => 'issued',
