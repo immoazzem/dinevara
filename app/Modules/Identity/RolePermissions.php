@@ -71,6 +71,12 @@ class RolePermissions
         // snapshots, so the service additionally refuses
         // accountant closes.
         'reports.foodcost.view' => ['owner', 'manager', 'accountant'],
+        // Plan 7/10.4 advanced billing: cashier and above may
+        // request a refund; approval is owner/manager only
+        // (manager to the cumulative BDT 2,000 related-refund
+        // ceiling, owner above it). Cashiers never approve.
+        'billing.refunds.request' => ['owner', 'manager', 'cashier'],
+        'billing.refunds.approve' => ['owner', 'manager'],
     ];
 
     public static function allows(?TenantMembership $membership, string $ability): bool
