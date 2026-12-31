@@ -67,7 +67,7 @@ class OrderActions
                 ->where('invoice_lines.order_item_id', $locked->id)
                 ->where('invoices.status', '!=', 'voided')
                 ->distinct()
-                ->get(['invoices.id', 'invoices.balance_minor_cache', 'invoices.paid_minor_cache']);
+                ->get(['invoices.id', 'invoices.status', 'invoices.balance_minor_cache', 'invoices.paid_minor_cache']);
             // Zero-net settled history does not block (QA round
             // 5 P2): a fully refunded invoice (balance zero, net
             // paid zero) has already made the guest whole, and
@@ -75,7 +75,11 @@ class OrderActions
             // payment/refund history is immutable. Any invoice
             // still holding money or a collectible balance does
             // block, with an accurate next step.
-            $blocking = $covering->first(fn ($invoice) => (int) $invoice->balance_minor_cache > 0 || (int) $invoice->paid_minor_cache > 0);
+            // Credit/write-off settlement leaves paid cache at
+            // zero with no balance; its status still blocks, so
+            // settled history is never voided as if refunded.
+            $blocking = $covering->first(fn ($invoice) => (int) $invoice->balance_minor_cache > 0 || (int) $invoice->paid_minor_cache > 0
+                || in_array($invoice->status, ['paid', 'partially_paid', 'partially_refunded', 'written_off'], true));
             if ($blocking !== null) {
                 throw ValidationException::withMessages(['item' => (int) $blocking->paid_minor_cache > 0
                     ? 'This item is on a paid invoice; refund it in full before voiding the item.'
@@ -154,7 +158,8 @@ class OrderActions
             if ((int) $invoice->balance_minor_cache > 0) {
                 throw ValidationException::withMessages(['order' => 'This order has an outstanding invoice balance; collect it or void the invoice before cancelling.']);
             }
-            if ((int) $invoice->paid_minor_cache > 0) {
+            if ((int) $invoice->paid_minor_cache > 0
+                || in_array($invoice->status, ['paid', 'partially_paid', 'partially_refunded', 'written_off'], true)) {
                 throw ValidationException::withMessages(['order' => 'This order is on a paid invoice; refund it in full before cancelling.']);
             }
             // Balance zero and net paid zero with a positive
