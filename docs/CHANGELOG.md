@@ -1,5 +1,32 @@
 # Changelog
 
+## 2026-12-31 — PR #52 corrective: split refunds, close marker, actual % (no merge)
+
+- Refunded-item allocated cost no longer double-counts
+  across even-split shares: each item's deduction cost is
+  allocated across every live invoice covering the item by
+  ex-VAT line food revenue, then the refund takes its
+  food-share proportion of that invoice's part. Refunding
+  one of two shares allocates half the deduction, both
+  shares exactly the whole. A refunded item with no
+  deduction, no recipe or unknown cost allocates null,
+  never zero.
+- Period close captures an append-only
+  `food_cost_period_closes` marker in the same transaction
+  as the cost-snapshot set (migration 000037, model and
+  database triggers). The marker is what makes a period
+  closed: a period with no ingredients closes with an
+  empty snapshot set and cannot be recaptured later, while
+  snapshot rows without a marker are a partial capture —
+  the report flags `incomplete_period_close`, does not use
+  the snapshots, and close refuses. Rollback refuses while
+  marker or snapshot evidence exists.
+- A served item without a deduction suppresses the actual
+  food-cost percentage (as no-recipe already did): ledger
+  actual cost understates consumption, so presenting the
+  percentage would report missing cost as a real rate.
+
+
 ## 2026-12-31 — PR #52 corrective: VAT denominator, refund boundary, period close (no merge)
 
 - Net food sales now follow each invoice's VAT policy

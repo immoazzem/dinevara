@@ -1,5 +1,27 @@
 # Current State
 
+Updated: 2026-12-31 (PR #52 corrective, Nila residuals, no
+merge: split-share refunds no longer double-count the
+refunded item's deduction cost — each item's deduction is
+allocated across every live invoice covering it by ex-VAT
+line food revenue before the refund's food-share proportion
+applies, so refunding every even-split share allocates the
+deduction exactly once (one share half, both shares whole);
+a refunded item with no deduction, no recipe or unknown
+cost allocates null, never zero. Period close now captures
+an append-only food_cost_period_closes marker atomically
+with the snapshot set (migration 000037): an empty
+ingredient set closes with no snapshots and stays closed,
+snapshot rows without a marker are a partial capture that
+flags incomplete_period_close and blocks close instead of
+posing as a closed period, and rollback refuses while
+marker or snapshot evidence exists. A served item without
+a deduction suppresses the actual food-cost percentage
+(like no-recipe), because ledger actual cost understates
+the consumption behind the sales denominator. Parent
+uploads PR #52 + Nila re-review; MH merge approval still
+required)
+
 Updated: 2026-12-31 (PR #52 corrective, Nila P1s, no merge:
 food-cost denominator now uses each invoice's VAT policy
 snapshot — inclusive VAT is allocated between discounted
