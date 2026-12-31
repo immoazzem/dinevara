@@ -1,5 +1,27 @@
 # Current State
 
+Updated: 2026-12-31 (PR #52 corrective, Nila P1s, no merge:
+food-cost denominator now uses each invoice's VAT policy
+snapshot — inclusive VAT is allocated between discounted
+food and service charge by largest remainder and the food
+share is excluded (sales.inclusive_vat_excluded_paisa), so
+mixed-policy and split-share invoices each reconcile to
+their issued total; refunded food share and no-recipe
+revenue are ex-VAT on the same basis. Refund attribution
+uses the exact period-end instant (04:00 cutoff: 03:59:59
+belongs to the prior business date, 04:00:00 to the next),
+with cumulative per-invoice allocation capped at the
+invoice total; deduction/served/shortage/price-history
+boundaries use the same half-open period instants, and
+BusinessDate honours cutoff seconds. Period close refuses
+an unended business date and incomplete cost coverage
+(no-recipe, served-without-deduction, missing reference,
+unknown-cost movements, incomplete closing cost or a
+reconciliation mismatch) instead of freezing a null/stale
+reference; supplying the missing as-of cost basis makes
+the period closable. Parent uploads PR #52 + Nila
+re-review; MH merge approval still required)
+
 Updated: 2026-12-31 (PR #52 OpenSpout exception applied,
 no merge: MH approved the exact, time-limited exception
 for advisory PKSA-ksz1-8djv-qfc9 / GHSA-2fvc-2hc6-3v92

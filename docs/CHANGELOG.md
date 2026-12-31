@@ -1,5 +1,30 @@
 # Changelog
 
+## 2026-12-31 — PR #52 corrective: VAT denominator, refund boundary, period close (no merge)
+
+- Net food sales now follow each invoice's VAT policy
+  snapshot. Exclusive VAT was never in the food subtotal;
+  inclusive VAT is allocated between discounted food and
+  service charge (largest remainder) and the food share is
+  excluded as `inclusive_vat_excluded_paisa`, so
+  mixed-policy invoices and every split share reconcile to
+  their own issued total. Refunded food share and
+  no-recipe revenue use the same ex-VAT food net.
+- Refund attribution uses the exact half-open period
+  instants at the branch cutoff: paid 03:59:59 belongs to
+  the prior business date, 04:00:00 to the next.
+  Cumulative per-invoice allocation is capped at the
+  invoice total; deduction, served-without-deduction,
+  unresolved-shortage and price-history boundaries use the
+  same instants, and `BusinessDate` honours cutoff seconds.
+- Period close refuses an unended business date and
+  incomplete cost coverage (no-recipe,
+  served-without-deduction, missing reference, unknown-cost
+  movements, incomplete closing cost, reconciliation
+  mismatch) instead of freezing a null or soon-stale
+  reference cost; supplying the missing as-of cost basis
+  makes the period closable.
+
 ## 2026-12-31 — OpenSpout exception applied (PR #52, no merge)
 
 - MH approved the exact, time-limited exception for
