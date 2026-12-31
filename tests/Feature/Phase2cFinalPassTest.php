@@ -92,8 +92,8 @@ function fpPay(Branch $branch, Invoice $invoice): void
 function fpRefund(Branch $branch, Invoice $invoice, int $amount, ?Carbon $paidAtUtc = null): void
 {
     $payment = $invoice->allocations()->firstOrFail()->payment()->firstOrFail();
-    $refund = app(BillingActions::class)->requestRefund($payment, $invoice, $amount, 'final_pass_test', (string) Str::uuid());
     $approver = TenantMembership::query()->where('tenant_id', $branch->tenant_id)->whereIn('role', ['owner', 'manager'])->firstOrFail();
+    $refund = app(BillingActions::class)->requestRefund($approver, $payment, $invoice, $amount, 'final_pass_test', (string) Str::uuid());
     app(BillingActions::class)->approveRefund($refund, $approver);
     app(BillingActions::class)->payRefund($refund);
     if ($paidAtUtc !== null) {

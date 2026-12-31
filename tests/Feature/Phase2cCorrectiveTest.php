@@ -130,8 +130,8 @@ function runConcurrently2c(int $count, callable $work): array
 function correctiveRefund(Branch $branch, Invoice $invoice, int $amount): void
 {
     $payment = $invoice->allocations()->firstOrFail()->payment()->firstOrFail();
-    $refund = app(BillingActions::class)->requestRefund($payment, $invoice, $amount, 'corrective_test', (string) Str::uuid());
     $approver = TenantMembership::query()->where('tenant_id', $branch->tenant_id)->whereIn('role', ['owner', 'manager'])->firstOrFail();
+    $refund = app(BillingActions::class)->requestRefund($approver, $payment, $invoice, $amount, 'corrective_test', (string) Str::uuid());
     app(BillingActions::class)->approveRefund($refund, $approver);
     app(BillingActions::class)->payRefund($refund);
 }
