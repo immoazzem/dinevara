@@ -35,7 +35,7 @@ function billingWorld(): array
     $register = CashRegister::create(['tenant_id' => $tenant->id, 'branch_id' => $branch->id, 'name' => 'Counter']);
     $cashSession = app(CashActions::class)->openRegister($register, 100000, $cashier);
 
-    return [$tenant, $branch, $biryani, $kebab, $session, $cashSession];
+    return [$tenant, $branch, $biryani, $kebab, $session, $cashSession, $cashier];
 }
 
 /** A manager membership for restricted cash operations (close, Z-report). */
@@ -185,7 +185,7 @@ test('split by items partitions the bill', function () {
 });
 
 test('cash reconciliation counts payments and refunds exactly once', function () {
-    [$tenant, $branch, $biryani, , $session, $cashSession] = billingWorld();
+    [$tenant, $branch, $biryani, , $session, $cashSession, $cashier] = billingWorld();
     app(TenantSettings::class)->set('billing.vat_rate_bp', 0);
     app(TenantSettings::class)->set('billing.service_charge_bp', 0);
 
@@ -196,7 +196,7 @@ test('cash reconciliation counts payments and refunds exactly once', function ()
     // float 100000 + cash kept (50000-22000=28000) = 128000
     expect($cashSession->fresh()->expectedCashMinor())->toBe(128000);
 
-    $refund = app(BillingActions::class)->requestRefund($payment, $invoice, 8000, 'guest_complaint', (string) Str::uuid());
+    $refund = app(BillingActions::class)->requestRefund($cashier, $payment, $invoice, 8000, 'guest_complaint', (string) Str::uuid());
     $manager = TenantMembership::create([
         'tenant_id' => $branch->tenant_id,
         'user_id' => User::create(['name' => 'Mgr', 'email' => 'mgr@test.local', 'password' => 'password'])->id,

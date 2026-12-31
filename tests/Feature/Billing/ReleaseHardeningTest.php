@@ -137,7 +137,7 @@ test('fully refunded invoice cannot be voided and history is unchanged', functio
     expect(app(LoyaltyService::class)->balance($customer))->toBeGreaterThan(0);
 
     $manager = hardeningManager($tenant, $branch);
-    $refund = $billing->requestRefund($payment, $invoice, $invoice->total_minor, 'guest_complaint', (string) Str::uuid());
+    $refund = $billing->requestRefund($manager, $payment, $invoice, $invoice->total_minor, 'guest_complaint', (string) Str::uuid());
     $billing->approveRefund($refund, $manager);
     $billing->payRefund($refund);
 
@@ -186,8 +186,8 @@ test('invoice with a requested refund or partial allocation history cannot be vo
     $billing = app(BillingActions::class);
     $invoice = $billing->issueForSession($session);
     $payment = $billing->recordPayment($branch, 'cash', 10000, [$invoice->id => 10000], (string) Str::uuid(), null, 10000);
-    $refund = $billing->requestRefund($payment, $invoice, 10000, 'guest_complaint', (string) Str::uuid());
     $manager = hardeningManager($tenant, $branch);
+    $refund = $billing->requestRefund($manager, $payment, $invoice, 10000, 'guest_complaint', (string) Str::uuid());
     $billing->approveRefund($refund, $manager);
     $billing->payRefund($refund);
 
