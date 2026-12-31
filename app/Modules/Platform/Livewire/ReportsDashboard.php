@@ -88,9 +88,9 @@ class ReportsDashboard extends Component
 
         [$headers, $rows, $name] = match ($report) {
             'financial' => [
-                ['Business date', 'Invoices', 'Subtotal', 'Discount', 'Service', 'VAT', 'Delivery', 'Loyalty discount', 'Total', 'Refunded', 'Net total', 'Paid', 'Balance'],
+                ['Business date', 'Invoices', 'Subtotal', 'Discount', 'Service', 'VAT', 'Delivery', 'Loyalty discount', 'Total', 'Refunded', 'Net total', 'Paid', 'Credit applied', 'Written off', 'Balance'],
                 $service->financial($branch, $from, $to)->map(fn ($r) => [
-                    (string) $r->business_date, $r->invoices, $money($r->subtotal), $money($r->discount), $money($r->service), $money($r->vat), $money($r->delivery), $money($r->loyalty_discount), $money($r->total), $money($r->refunded), $money($r->net_total), $money($r->paid), $money($r->balance),
+                    (string) $r->business_date, $r->invoices, $money($r->subtotal), $money($r->discount), $money($r->service), $money($r->vat), $money($r->delivery), $money($r->loyalty_discount), $money($r->total), $money($r->refunded), $money($r->net_total), $money($r->paid), $money($r->credit_applied), $money($r->written_off), $money($r->balance),
                 ]),
                 'financial-report',
             ],
