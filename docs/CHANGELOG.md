@@ -1,5 +1,21 @@
 # Changelog
 
+## 2027-01-01 — PR #54 corrective: lock hierarchy, cash/credit separation, grant recipient, rollback guards (no merge)
+
+- Credit/follow-up actions take the canonical hierarchy
+  (payment -> invoices -> orders -> branch -> customer ->
+  ledger row); sibling-invoice credit/grant/write-off versus
+  payment races no longer deadlock on PostgreSQL.
+- `paid_minor_cache` is collected cash only. Credit applied
+  and written off are separate settlement components in
+  invoice/order/report/receipt/tracking surfaces; loyalty
+  earns on collected cash when credit/write-off completes
+  settlement.
+- Overpayment credit grants bind to the sole customer behind
+  the source payment's allocated invoices.
+- `voidInvoice`/reports tolerate migration 000039 rollback;
+  000039 down/up are repeat-safe with tables absent/present.
+
 ## 2026-12-31 — P3-04b customer credit ledger, outstanding follow-ups and write-off (no merge)
 
 - Migration 000039: append-only `credit_ledger_entries`

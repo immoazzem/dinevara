@@ -1,5 +1,32 @@
 # Current State
 
+Updated: 2027-01-01 (PR #54 corrective, Nila P1/P2, no merge:
+canonical credit/follow-up lock hierarchy is now payment ->
+invoices ID order -> orders ID order -> branch -> customer ->
+ledger/follow-up row, matching recordPayment, so credit
+application/grant and write-off no longer deadlock sibling-
+invoice payments on the same order/customer through customer
+or ledger-insert branch-FK inversion (genuine PG races,
+pg_blocking_pids, sequential blocked starts; red deadlock
+before). Paid cache is collected cash only (allocations -
+paid refunds): credit/write-off settle balance as separate
+components (Invoice netCreditAppliedMinor/netWrittenOffMinor,
+order settlement, dashboard/financial reports + CSV, receipt,
+tracking), loyalty earns on collected cash when credit or
+write-off completes settlement, and credit/write-off-settled
+invoices block item void/order cancellation like paid ones.
+Source-payment grants are bound to the sole customer behind
+the allocated invoices (wrong/ambiguous/no recipient refused).
+voidInvoice and reports are Schema-guarded and migration
+000039 down/up are table-guarded, so legacy void works with
+the tables rolled back and repeated down/up is safe. Local evidence: PostgreSQL 536
+passed / 3,144 assertions; SQLite 463 passed / 2,749
+assertions with 73 PostgreSQL-only skipped (463 + 73 =
+536); Pint clean; Larastan clean; security audit passed
+with only the MH-approved OpenSpout exception. Parent
+uploads PR #54 + Nila re-review; MH merge approval still
+required)
+
 Updated: 2026-12-31 (P3-04b customer credit ledger +
 outstanding follow-ups/write-off, plan 7, after PR #53
 merged at 0203520: migration 000039 adds append-only
