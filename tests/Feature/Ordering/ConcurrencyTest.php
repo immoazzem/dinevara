@@ -356,10 +356,10 @@ test('concurrent refund payments keep invoice cache status version and loyalty c
     DB::statement("CREATE TRIGGER dinevara_refund_race_sleep BEFORE UPDATE OF status ON refunds FOR EACH ROW WHEN (NEW.status = 'paid') EXECUTE FUNCTION dinevara_refund_race_sleep()");
 
     try {
-        $results = runConcurrently(2, function (int $i) use ($refunds, $tenant) {
+        $results = runConcurrently(2, function (int $i) use ($refunds, $tenant, $manager) {
             app(TenantContext::class)->set($tenant->fresh());
             $refund = Refund::query()->findOrFail($refunds[$i]);
-            app(BillingActions::class)->payRefund($refund);
+            app(BillingActions::class)->payRefund($manager->fresh(), $refund);
 
             return 'paid:'.$refund->id;
         });
@@ -449,9 +449,9 @@ test('simultaneous refunds on separate invoices keep loyalty cache equal to ledg
     DB::statement("CREATE TRIGGER dinevara_loyalty_race_sleep BEFORE INSERT ON loyalty_transactions FOR EACH ROW WHEN (NEW.reason = 'earn_reversal') EXECUTE FUNCTION dinevara_loyalty_race_sleep()");
 
     try {
-        $results = runConcurrently(2, function (int $i) use ($refundIds, $tenant) {
+        $results = runConcurrently(2, function (int $i) use ($refundIds, $tenant, $manager) {
             app(TenantContext::class)->set($tenant->fresh());
-            app(BillingActions::class)->payRefund(Refund::query()->findOrFail($refundIds[$i]));
+            app(BillingActions::class)->payRefund($manager->fresh(), Refund::query()->findOrFail($refundIds[$i]));
 
             return 'paid';
         });
@@ -508,11 +508,11 @@ test('overlapping earn refund and redeem keep loyalty cache equal to ledger', fu
     DB::statement('CREATE TRIGGER dinevara_loyalty_race_sleep BEFORE INSERT ON loyalty_transactions FOR EACH ROW EXECUTE FUNCTION dinevara_loyalty_race_sleep()');
 
     try {
-        $results = runConcurrently(3, function (int $i) use ($tenant, $branch, $refund, $invoiceB, $orderC) {
+        $results = runConcurrently(3, function (int $i) use ($tenant, $branch, $refund, $invoiceB, $orderC, $manager) {
             app(TenantContext::class)->set($tenant->fresh());
             $billing = app(BillingActions::class);
             if ($i === 0) {
-                $billing->payRefund(Refund::query()->findOrFail($refund->id));
+                $billing->payRefund($manager->fresh(), Refund::query()->findOrFail($refund->id));
 
                 return 'refunded';
             }
@@ -795,7 +795,7 @@ test('cash register close racing cash refund keeps expected cash consistent', fu
 
                     return 'closed';
                 }
-                app(BillingActions::class)->payRefund(Refund::query()->findOrFail($refund->id));
+                app(BillingActions::class)->payRefund($manager->fresh(), Refund::query()->findOrFail($refund->id));
 
                 return 'refunded';
             } catch (ValidationException) {
@@ -1049,7 +1049,7 @@ test('online board collection racing cash refund does not deadlock', function ()
 
                 return str_contains($board->notice, 'Cash collected') ? 'collected' : 'nothing';
             }
-            app(BillingActions::class)->payRefund(Refund::query()->findOrFail($refund->id));
+            app(BillingActions::class)->payRefund($manager->fresh(), Refund::query()->findOrFail($refund->id));
 
             return 'refunded';
         });
