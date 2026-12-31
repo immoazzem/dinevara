@@ -7,8 +7,11 @@ use App\Modules\Billing\Models\OutstandingFollowup;
 use App\Modules\Billing\Models\Payment;
 use App\Modules\Customers\Models\Customer;
 use App\Modules\Identity\Models\TenantMembership;
+use App\Modules\Ordering\Models\Order;
 use App\Modules\Platform\Models\Tenant;
+use App\Modules\Platform\ReportsService;
 use App\Modules\Tenancy\TenantContext;
+use Carbon\Carbon;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
@@ -39,11 +42,12 @@ function creditWorld(): array
     return [$tenant, $branch, $otherBranch, $members, $customer];
 }
 
-function creditInvoice($tenant, $branch, ?Customer $customer, int $totalMinor, int $invoiceNo, ?string $businessDate = null): Invoice
+function creditInvoice($tenant, $branch, ?Customer $customer, int $totalMinor, int $invoiceNo, ?string $businessDate = null, ?Order $order = null): Invoice
 {
     return Invoice::create([
         'tenant_id' => $tenant->id,
         'branch_id' => $branch->id,
+        'order_id' => $order?->id,
         'loyalty_customer_id' => $customer?->id,
         'business_date' => $businessDate ?? now('Asia/Dhaka')->toDateString(),
         'invoice_no' => $invoiceNo,
@@ -83,7 +87,8 @@ test('customer credit grant apply and reversal reconcile from the append-only le
     // Application is allocation-like: it settles the invoice
     // balance without minting a cash payment.
     $application = $billing->applyCustomerCredit($members['manager'], $customer, $invoice, 30_000, 'credit-apply-1');
-    expect($invoice->fresh()->paid_minor_cache)->toBe(30_000)
+    expect($invoice->fresh()->paid_minor_cache)->toBe(0)
+        ->and($invoice->fresh()->netCreditAppliedMinor())->toBe(30_000)
         ->and($invoice->fresh()->balance_minor_cache)->toBe(50_000)
         ->and($invoice->fresh()->status)->toBe('partially_paid')
         ->and($billing->customerCreditBalance($members['manager'], $customer))->toBe(20_000)
@@ -97,7 +102,8 @@ test('customer credit grant apply and reversal reconcile from the append-only le
     // Reversing part of the application restores both balances
     // by a new entry; the original entry is untouched.
     $billing->reverseCustomerCredit($members['manager'], $application, 10_000, 'Applied to wrong bill', 'credit-reverse-1');
-    expect($invoice->fresh()->paid_minor_cache)->toBe(20_000)
+    expect($invoice->fresh()->paid_minor_cache)->toBe(0)
+        ->and($invoice->fresh()->netCreditAppliedMinor())->toBe(20_000)
         ->and($invoice->fresh()->balance_minor_cache)->toBe(60_000)
         ->and($billing->customerCreditBalance($members['manager'], $customer))->toBe(30_000)
         ->and(CreditLedgerEntry::query()->count())->toBe(3);
@@ -127,12 +133,56 @@ test('overpayment credit grant cannot exceed the unallocated captured payment', 
     // refundable overpayment credit exists.
     $payment = $billing->recordPayment($branch, 'bkash', 100_000, [$invoice->id => 60_000], 'overpay-1', $members['cashier']);
 
-    expect(fn () => $billing->grantCustomerCredit($members['manager'], $branch, $customer, 40_001, 'overpayment', 'overpay-grant-1', $payment))
+    $otherCustomer = Customer::create([
+        'tenant_id' => $tenant->id, 'name' => 'Wrong Recipient',
+        'phone' => '019'.random_int(10000000, 99999999), 'status' => 'active',
+    ]);
+    // Source-payment credit is bound to the customer behind the
+    // allocated invoice; another customer cannot receive it.
+    expect(fn () => $billing->grantCustomerCredit($members['manager'], $branch, $otherCustomer, 10_000, 'overpayment', 'overpay-grant-wrong', $payment))
+        ->toThrow(ValidationException::class)
+        ->and(fn () => $billing->grantCustomerCredit($members['manager'], $branch, $customer, 40_001, 'overpayment', 'overpay-grant-1', $payment))
         ->toThrow(ValidationException::class);
     $billing->grantCustomerCredit($members['manager'], $branch, $customer, 40_000, 'overpayment', 'overpay-grant-2', $payment);
     expect($billing->customerCreditBalance($members['manager'], $customer))->toBe(40_000)
         ->and(fn () => $billing->grantCustomerCredit($members['manager'], $branch, $customer, 1, 'overpayment', 'overpay-grant-3', $payment))
         ->toThrow(ValidationException::class);
+
+    // A payment allocated across two customers has no single
+    // recipient for its unallocated remainder.
+    $invoiceOther = creditInvoice($tenant, $branch, $otherCustomer, 60_000, 2);
+    $invoiceMine = creditInvoice($tenant, $branch, $customer, 60_000, 3);
+    $sharedPayment = $billing->recordPayment($branch, 'bkash', 150_000, [$invoiceMine->id => 60_000, $invoiceOther->id => 60_000], 'overpay-shared', $members['cashier']);
+    expect(fn () => $billing->grantCustomerCredit($members['manager'], $branch, $customer, 10_000, 'overpayment', 'overpay-grant-shared', $sharedPayment))
+        ->toThrow(ValidationException::class);
+});
+
+test('credit settlement stays separate from collected cash in paid cache loyalty and reports', function () {
+    [$tenant, $branch, , $members, $customer] = creditWorld();
+    $billing = app(BillingActions::class);
+    $invoice = creditInvoice($tenant, $branch, $customer, 100_000, 1);
+    $billing->recordPayment($branch, 'bkash', 60_000, [$invoice->id => 60_000], 'credit-cash-part', $members['cashier']);
+    $billing->grantCustomerCredit($members['manager'], $branch, $customer, 40_000, 'credit_note', 'credit-report-grant');
+    $billing->applyCustomerCredit($members['manager'], $customer, $invoice, 40_000, 'credit-report-apply');
+
+    expect($invoice->fresh()->paid_minor_cache)->toBe(60_000)
+        ->and($invoice->fresh()->netCreditAppliedMinor())->toBe(40_000)
+        ->and($invoice->fresh()->balance_minor_cache)->toBe(0)
+        ->and($invoice->fresh()->status)->toBe('paid')
+        // Loyalty earns on the ৳600 actually collected, not the
+        // ৳400 settled by credit.
+        ->and($customer->fresh()->loyalty_points_cache)->toBe(6);
+
+    $reports = app(ReportsService::class);
+    $today = Carbon::parse(now('Asia/Dhaka')->toDateString());
+    $dashboard = $reports->dashboard($branch, $today);
+    $financial = $reports->financial($branch, $today, $today);
+    expect($dashboard['paid_minor'])->toBe(60_000)
+        ->and($dashboard['credit_applied_minor'])->toBe(40_000)
+        ->and($dashboard['written_off_minor'])->toBe(0)
+        ->and((int) $financial[0]->paid)->toBe(60_000)
+        ->and((int) $financial[0]->credit_applied)->toBe(40_000)
+        ->and((int) $financial[0]->written_off)->toBe(0);
 });
 
 test('aged outstanding list, reminders and owner-only write-off reconcile', function () {
@@ -183,6 +233,7 @@ test('aged outstanding list, reminders and owner-only write-off reconcile', func
 test('migration 000039 rollback refuses while credit or follow-up evidence exists', function () {
     [$tenant, $branch, , $members, $customer] = creditWorld();
     $billing = app(BillingActions::class);
+    $legacyInvoice = creditInvoice($tenant, $branch, $customer, 10_000, 1);
     $grant = $billing->grantCustomerCredit($members['manager'], $branch, $customer, 10_000, 'credit_note', 'rollback-credit-1');
     $migration = require database_path('migrations/2026_12_31_000039_customer_credit_and_outstanding.php');
 
@@ -203,6 +254,11 @@ test('migration 000039 rollback refuses while credit or follow-up evidence exist
     $migration->down();
     expect(Schema::hasTable('credit_ledger_entries'))->toBeFalse()
         ->and(Schema::hasTable('outstanding_followups'))->toBeFalse();
+    // Legacy code paths keep working with the tables rolled
+    // back, and down/up are safe to repeat.
+    expect($billing->voidInvoice($legacyInvoice, 'legacy rollback', $members['owner'])->status)->toBe('voided');
+    $migration->down();
+    $migration->up();
     $migration->up();
     expect(Schema::hasTable('credit_ledger_entries'))->toBeTrue()
         ->and(Schema::hasTable('outstanding_followups'))->toBeTrue();
@@ -272,6 +328,10 @@ function creditRaceRun(string $table, int $rowId, array $workers): array
     creditRaceWaitFile("{$dir}/locked");
     $blocked = [];
     foreach ($workers as $i => $worker) {
+        // Start workers one at a time and prove each is blocked
+        // before starting the next: lock-queue order is then
+        // deterministic, which is what exposes hierarchy
+        // inversions as genuine deadlocks instead of timing luck.
         touch("{$dir}/worker{$i}.go");
         $blocked[$i] = false;
         $deadline = microtime(true) + 10;
@@ -314,7 +374,7 @@ afterEach(function () {
         DB::statement('ALTER TABLE credit_ledger_entries DISABLE TRIGGER credit_ledger_entries_append_only');
         DB::statement('ALTER TABLE outstanding_followups DISABLE TRIGGER outstanding_followups_append_only');
     }
-    foreach (['domain_event_outbox', 'outstanding_followups', 'credit_ledger_entries', 'payment_allocations', 'payments', 'invoices', 'customers', 'tenant_memberships', 'branches'] as $table) {
+    foreach (['domain_event_outbox', 'outstanding_followups', 'credit_ledger_entries', 'loyalty_transactions', 'payment_allocations', 'payments', 'invoices', 'orders', 'customers', 'tenant_memberships', 'branches'] as $table) {
         if (Schema::hasTable($table) && Schema::hasColumn($table, 'tenant_id')) {
             DB::table($table)->where('tenant_id', $tenantId)->delete();
         }
@@ -401,4 +461,102 @@ test('competing credit applications and write-off versus payment serialise on lo
         ->and($results[0])->toBe('done')
         ->and($results[1])->toStartWith('error:')
         ->and($invoiceC->fresh()->balance_minor_cache)->toBe(0);
+});
+
+test('credit grant application and write-off do not deadlock sibling invoice payments', function () {
+    if (DB::connection()->getDriverName() !== 'pgsql' || ! function_exists('pcntl_fork')) {
+        $this->markTestSkipped('PostgreSQL + pcntl required.');
+    }
+    [$tenant, $branch, , $members, $customer] = creditWorld();
+    $GLOBALS['credit_race_tenant_id'] = $tenant->id;
+    $billing = app(BillingActions::class);
+    $managerId = $members['manager']->id;
+    $ownerId = $members['owner']->id;
+    $cashierId = $members['cashier']->id;
+    $makeOrder = fn (string $key) => Order::create([
+        'tenant_id' => $tenant->id, 'branch_id' => $branch->id, 'customer_id' => $customer->id,
+        'channel' => 'pos', 'type' => 'takeaway', 'business_date' => now('Asia/Dhaka')->toDateString(),
+        'order_status' => 'accepted', 'fulfilment_status' => 'preparing',
+        'payment_status_cache' => 'unpaid', 'idempotency_key' => $key, 'placed_at' => now(),
+    ]);
+    $pay = fn (int $invoiceId, int $amount, string $key) => function () use ($tenant, $branch, $cashierId, $invoiceId, $amount, $key) {
+        app(TenantContext::class)->set(Tenant::query()->findOrFail($tenant->id));
+        app(BillingActions::class)->recordPayment(
+            $branch, 'bkash', $amount, [$invoiceId => $amount], $key,
+            TenantMembership::withoutTenantScope()->findOrFail($cashierId),
+        );
+
+        return 'done';
+    };
+
+    // Sibling invoices on one order/customer: credit settles A
+    // while a payment collects B. Payment locks invoice ->
+    // order -> branch -> customer, so credit must take the
+    // same hierarchy instead of customer before order/branch.
+    $order = $makeOrder('race-sibling-order');
+    $invoiceA = creditInvoice($tenant, $branch, $customer, 80_000, 1, null, $order);
+    $invoiceB = creditInvoice($tenant, $branch, $customer, 80_000, 2, null, $order);
+    $billing->grantCustomerCredit($members['manager'], $branch, $customer, 50_000, 'credit_note', 'race-sibling-grant');
+    [$results, $blocked] = creditRaceRun('customers', $customer->id, [
+        function () use ($tenant, $managerId, $customer, $invoiceA) {
+            app(TenantContext::class)->set(Tenant::query()->findOrFail($tenant->id));
+            app(BillingActions::class)->applyCustomerCredit(
+                TenantMembership::withoutTenantScope()->findOrFail($managerId),
+                Customer::withoutTenantScope()->findOrFail($customer->id),
+                Invoice::withoutTenantScope()->findOrFail($invoiceA->id),
+                40_000, 'race-sibling-apply',
+            );
+
+            return 'done';
+        },
+        $pay($invoiceB->id, 80_000, 'race-sibling-pay'),
+    ]);
+    expect($blocked)->toBe([true, true])
+        ->and($results)->toBe(['done', 'done'])
+        ->and($invoiceA->fresh()->balance_minor_cache)->toBe(40_000)
+        ->and($invoiceA->fresh()->paid_minor_cache)->toBe(0)
+        ->and($invoiceB->fresh()->balance_minor_cache)->toBe(0);
+
+    // A credit-note grant racing a payment: the ledger insert's
+    // branch FK must not invert branch -> customer.
+    $invoiceC = creditInvoice($tenant, $branch, $customer, 30_000, 3, null, $makeOrder('race-grant-order'));
+    [$results, $blocked] = creditRaceRun('customers', $customer->id, [
+        function () use ($tenant, $branch, $managerId, $customer) {
+            app(TenantContext::class)->set(Tenant::query()->findOrFail($tenant->id));
+            app(BillingActions::class)->grantCustomerCredit(
+                TenantMembership::withoutTenantScope()->findOrFail($managerId),
+                $branch,
+                Customer::withoutTenantScope()->findOrFail($customer->id),
+                10_000, 'credit_note', 'race-grant-note',
+            );
+
+            return 'done';
+        },
+        $pay($invoiceC->id, 30_000, 'race-grant-pay'),
+    ]);
+    expect($blocked)->toBe([true, true])->and($results)->toBe(['done', 'done']);
+
+    // Write-off on sibling D racing payment on E: follow-up
+    // insert branch FK + order refresh must follow invoice ->
+    // order -> branch.
+    $order2 = $makeOrder('race-writeoff-order');
+    $invoiceD = creditInvoice($tenant, $branch, $customer, 30_000, 4, null, $order2);
+    $invoiceE = creditInvoice($tenant, $branch, $customer, 30_000, 5, null, $order2);
+    [$results, $blocked] = creditRaceRun('branches', $branch->id, [
+        function () use ($tenant, $ownerId, $invoiceD) {
+            app(TenantContext::class)->set(Tenant::query()->findOrFail($tenant->id));
+            app(BillingActions::class)->writeOffOutstanding(
+                TenantMembership::withoutTenantScope()->findOrFail($ownerId),
+                Invoice::withoutTenantScope()->findOrFail($invoiceD->id),
+                30_000, 'Race sibling write-off', 'race-sibling-writeoff',
+            );
+
+            return 'done';
+        },
+        $pay($invoiceE->id, 30_000, 'race-writeoff-pay'),
+    ]);
+    expect($blocked)->toBe([true, true])
+        ->and($results)->toBe(['done', 'done'])
+        ->and($invoiceD->fresh()->balance_minor_cache)->toBe(0)
+        ->and($invoiceE->fresh()->balance_minor_cache)->toBe(0);
 });
