@@ -82,6 +82,10 @@
                 @if ($agg('paid_minor_cache') > 0)
                     <div class="flex justify-between gap-3"><span>{{ $bn ? 'পরিশোধিত' : 'Paid' }}</span><span class="tabular-nums">{{ $money($agg('paid_minor_cache')) }}</span></div>
                 @endif
+                @php $creditApplied = (int) $liveInvoices->sum(fn ($i) => $i->netCreditAppliedMinor()); @endphp
+                @if ($creditApplied > 0)
+                    <div class="flex justify-between gap-3"><span>{{ $bn ? 'ক্রেডিট প্রয়োগ' : 'Credit applied' }}</span><span class="tabular-nums">{{ $money($creditApplied) }}</span></div>
+                @endif
                 <div class="flex justify-between gap-3" data-kind="balance" data-amount="{{ $agg('balance_minor_cache') }}"><span>{{ $bn ? 'বাকি' : 'Balance due' }}</span><span class="tabular-nums">{{ $money($agg('balance_minor_cache')) }}</span></div>
             </div>
         @endif
