@@ -1,5 +1,21 @@
 # Current State
 
+Updated: 2026-12-31 (PR #53 corrective, legacy Billing
+ConcurrencyTest actor/world, no merge: the shared
+orderWorld()/billingWorld() test helpers moved from
+OrderTest.php/BillingTest.php into tests/Pest.php, so every
+suite that builds on them (Billing, Kitchen, POS, Floor)
+works regardless of which test files Pest loads first —
+running tests/Feature/Billing/ConcurrencyTest.php alone
+previously failed all three tests with "Call to undefined
+function billingWorld()". The billingWorld cashier and the
+legacy/POS manager actors now get unique emails per world:
+genuine-concurrency tests commit their world and delete
+only the tenant afterwards, so a fixed actor email would
+collide with the leaked user row on the next world in the
+same run. No app code changed. Parent uploads PR #53 +
+rerun; MH merge approval still required)
+
 Updated: 2026-12-31 (P3-04a refund approval depth, plan 7,
 after food-cost gate: migration 000038 adds requester /
 approval-time / rejection evidence and the idempotency

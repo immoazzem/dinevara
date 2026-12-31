@@ -1,5 +1,23 @@
 # Changelog
 
+## 2026-12-31 — PR #53 corrective: shared billing/order test worlds (no merge)
+
+- `orderWorld()` and `billingWorld()` moved from
+  `tests/Feature/Ordering/OrderTest.php` /
+  `tests/Feature/Billing/BillingTest.php` into
+  `tests/Pest.php`. Helpers defined in another test file are
+  only available when Pest loads that file first, so the
+  legacy `tests/Feature/Billing/ConcurrencyTest.php` (and
+  its ConcurrentPayment/ConcurrentIssuance siblings) failed
+  standalone with "Call to undefined function
+  billingWorld()".
+- The billingWorld cashier and the legacy/POS manager
+  actors use unique emails per world: committed
+  genuine-concurrency worlds delete only the tenant, leaving
+  the actor user row behind, so fixed actor emails could
+  collide on the next world in the same run.
+- No application code changed.
+
 ## 2026-12-31 — P3-04a refund approval depth (no merge)
 
 - Refund requests now carry an explicit actor:
