@@ -29,51 +29,54 @@ test('two payments racing one invoice cannot over-allocate', function () {
 
     // The correct remaining amount succeeds.
     app(BillingActions::class)->recordPayment($branch, 'bkash', 8000, [$invoice->id => 8000], (string) Str::uuid());
-    expect(Invoice::find($invoice->id)->fresh()->status)->toBe('paid');
+    expect(Invoice::find($invoice->id)->status)->toBe('paid');
 });
 
-test('stale discount on a settled invoice is rejected', function () {
+test('a payment can allocate across two invoices atomically', function () {
+    [, $branch, $biryani, $kebab, $session] = billingWorld();
+    app(TenantSettings::class)->set('billing.vat_rate_bp', 0);
+    app(TenantSettings::class)->set('billing.service_charge_bp', 0);
+
+    $order = app(PlaceOrder::class)->execute($branch, [
+        ['product_id' => $biryani->id, 'qty' => 1],
+        ['product_id' => $kebab->id, 'qty' => 1],
+    ], (string) Str::uuid(), $session);
+    [$a, $b] = $order->items->pluck('id')->all();
+    [$inv1, $inv2] = app(BillingActions::class)->splitByItems($session, [[$a], [$b]]);
+
+    app(BillingActions::class)->recordPayment($branch, 'cash', 66000, [
+        $inv1->id => 28000,
+        $inv2->id => 38000,
+    ], (string) Str::uuid(), tenderedMinor: 70000);
+
+    expect($inv1->fresh()->status)->toBe('paid')
+        ->and($inv2->fresh()->status)->toBe('paid');
+});
+
+test('voiding a paid invoice is rejected; voiding an unpaid one frees its items', function () {
     [, $branch, $biryani, , $session] = billingWorld();
     app(TenantSettings::class)->set('billing.vat_rate_bp', 0);
     app(TenantSettings::class)->set('billing.service_charge_bp', 0);
 
     app(PlaceOrder::class)->execute($branch, [['product_id' => $biryani->id, 'qty' => 1]], (string) Str::uuid(), $session);
     $invoice = app(BillingActions::class)->issueForSession($session);
-    $owner = TenantMembership::where('role', 'owner')->first()->user;
 
-    app(BillingActions::class)->recordPayment($branch, 'cash', 28000, [$invoice->id => 28000], (string) Str::uuid());
+    $manager = TenantMembership::create([
+        'tenant_id' => $branch->tenant_id,
+        'user_id' => User::create(['name' => 'Mgr2', 'email' => 'mgr2-'.Str::random(8).'@test.local', 'password' => 'password'])->id,
+        'role' => 'manager',
+        'status' => 'active',
+    ]);
 
-    // Discount after settlement would unbalance paid vs payable.
-    expect(fn () => app(BillingActions::class)->applyDiscount($invoice->fresh(), 'percent', 1000, $owner))
-        ->toThrow(ValidationException::class);
-});
+    $voided = app(BillingActions::class)->voidInvoice($invoice, 'wrong table', $manager);
+    expect($voided->status)->toBe('voided');
 
-test('refund racing itself cannot double-refund', function () {
-    [, $branch, $biryani, , $session] = billingWorld();
-    app(TenantSettings::class)->set('billing.vat_rate_bp', 0);
-    app(TenantSettings::class)->set('billing.service_charge_bp', 0);
+    // Items become billable again under a new invoice number.
+    $reissued = app(BillingActions::class)->issueForSession($session);
+    expect($reissued->invoice_no)->toBe(2)
+        ->and($reissued->total_minor)->toBe(28000);
 
-    app(PlaceOrder::class)->execute($branch, [['product_id' => $biryani->id, 'qty' => 1]], (string) Str::uuid(), $session);
-    $invoice = app(BillingActions::class)->issueForSession($session);
-    $payment = app(BillingActions::class)->recordPayment($branch, 'cash', 28000, [$invoice->id => 28000], (string) Str::uuid());
-    $owner = User::find(TenantMembership::where('role', 'owner')->first()->user_id);
-
-    app(BillingActions::class)->refund($payment, 28000, 'cash', 'full refund', $owner);
-
-    expect(fn () => app(BillingActions::class)->refund($payment->fresh(), 1, 'cash', 'again', $owner))
-        ->toThrow(ValidationException::class);
-});
-
-test('refund exceeding the payment amount is rejected', function () {
-    [, $branch, $biryani, , $session] = billingWorld();
-    app(TenantSettings::class)->set('billing.vat_rate_bp', 0);
-    app(TenantSettings::class)->set('billing.service_charge_bp', 0);
-
-    app(PlaceOrder::class)->execute($branch, [['product_id' => $biryani->id, 'qty' => 1]], (string) Str::uuid(), $session);
-    $invoice = app(BillingActions::class)->issueForSession($session);
-    $payment = app(BillingActions::class)->recordPayment($branch, 'cash', 10000, [$invoice->id => 10000], (string) Str::uuid());
-    $owner = User::find(TenantMembership::where('role', 'owner')->first()->user_id);
-
-    expect(fn () => app(BillingActions::class)->refund($payment, 10001, 'cash', 'too much', $owner))
+    app(BillingActions::class)->recordPayment($branch, 'cash', 28000, [$reissued->id => 28000], (string) Str::uuid());
+    expect(fn () => app(BillingActions::class)->voidInvoice($reissued->fresh(), 'too late', $manager))
         ->toThrow(ValidationException::class);
 });

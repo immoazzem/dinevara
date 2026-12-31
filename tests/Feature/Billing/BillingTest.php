@@ -2,41 +2,17 @@
 
 use App\Modules\Billing\Actions\BillingActions;
 use App\Modules\Billing\Actions\CashActions;
-use App\Modules\Billing\Models\CashRegister;
 use App\Modules\Billing\Models\Invoice;
 use App\Modules\Floor\Actions\TableSessionActions;
-use App\Modules\Floor\Models\DiningTable;
 use App\Modules\Identity\Models\TenantMembership;
 use App\Modules\Identity\Models\User;
 use App\Modules\Kitchen\Actions\KitchenActions;
 use App\Modules\Ordering\Actions\PlaceOrder;
 use App\Modules\Ordering\Models\Order;
-use App\Modules\Tenancy\TenantContext;
 use App\Modules\Tenancy\TenantSettings;
 use App\Support\Money;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
-
-function billingWorld(): array
-{
-    [$tenant, $branch, $biryani, $kebab] = orderWorld();
-    // The POS always runs as an authenticated staff member; the
-    // acting membership here is a cashier (billing.charge).
-    $cashier = TenantMembership::create([
-        'tenant_id' => $tenant->id,
-        'user_id' => User::create(['name' => 'Cashier', 'email' => 'cashier@test.local', 'password' => 'password'])->id,
-        'role' => 'cashier',
-        'status' => 'active',
-        'branch_id' => $branch->id,
-    ]);
-    app(TenantContext::class)->setMembership($cashier);
-    $table = DiningTable::create(['tenant_id' => $tenant->id, 'branch_id' => $branch->id, 'name' => 'T1']);
-    $session = app(TableSessionActions::class)->open($table, 2, null);
-    $register = CashRegister::create(['tenant_id' => $tenant->id, 'branch_id' => $branch->id, 'name' => 'Counter']);
-    $cashSession = app(CashActions::class)->openRegister($register, 100000, $cashier);
-
-    return [$tenant, $branch, $biryani, $kebab, $session, $cashSession, $cashier];
-}
 
 /** A manager membership for restricted cash operations (close, Z-report). */
 function cashManager($tenant, $branch): TenantMembership
@@ -199,7 +175,7 @@ test('cash reconciliation counts payments and refunds exactly once', function ()
     $refund = app(BillingActions::class)->requestRefund($cashier, $payment, $invoice, 8000, 'guest_complaint', (string) Str::uuid());
     $manager = TenantMembership::create([
         'tenant_id' => $branch->tenant_id,
-        'user_id' => User::create(['name' => 'Mgr', 'email' => 'mgr@test.local', 'password' => 'password'])->id,
+        'user_id' => User::create(['name' => 'Mgr', 'email' => 'mgr-'.Str::random(8).'@test.local', 'password' => 'password'])->id,
         'role' => 'manager',
         'status' => 'active',
     ]);
