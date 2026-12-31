@@ -61,6 +61,16 @@ use Illuminate\Validation\ValidationException;
  * at period end (price-history as-of fallback when closing
  * stock is zero), or the immutable cost snapshot when the
  * period has been closed.
+ *
+ * Net food sales use each invoice's VAT policy snapshot:
+ * exclusive VAT was never in the food subtotal, while
+ * inclusive VAT is allocated between discounted food and
+ * service charge and the food share is excluded, so split
+ * shares and mixed-policy invoices each reconcile to their
+ * own issued total. A period can close only after its last
+ * business date has ended and coverage is complete;
+ * otherwise closing would freeze a null or soon-stale
+ * reference cost as historical evidence.
  */
 class FoodCostReportService
 {
@@ -104,6 +114,31 @@ class FoodCostReportService
                 $existing = $this->snapshots($branch, $from, $to);
                 if ($existing->isNotEmpty()) {
                     return $existing;
+                }
+
+                if ($to >= BusinessDate::forBranch($branch)) {
+                    throw ValidationException::withMessages([
+                        'period' => 'A food-cost period cannot close before its last business date has ended.',
+                    ]);
+                }
+                $report = $this->buildReport($branch, $from, $to);
+                $incompleteClosing = collect($report['ingredients'])->contains(
+                    fn (array $row) => $row['closing_quantity_milli'] !== 0
+                        && ($row['reference_cost_micro'] === null || $row['closing_value_paisa'] === null),
+                );
+                if (! $report['coverage']['complete'] || $incompleteClosing
+                    || $report['reconciliation']['identity_holds'] === false) {
+                    $reasons = $report['coverage']['incomplete_reasons'];
+                    if ($incompleteClosing) {
+                        $reasons[] = 'incomplete_closing_cost';
+                    }
+                    if ($report['reconciliation']['identity_holds'] === false) {
+                        $reasons[] = 'reconciliation_mismatch';
+                    }
+                    throw ValidationException::withMessages([
+                        'period' => 'A food-cost period cannot close with incomplete cost coverage: '
+                            .implode(', ', array_unique($reasons)).'.',
+                    ]);
                 }
 
                 $rows = $this->movementRows($branch, $from, $to);
@@ -671,8 +706,8 @@ class FoodCostReportService
             ->where('tenant_id', $branch->tenant_id)
             ->where('branch_id', $branch->id)
             ->whereNotNull('posted_at')
-            ->where('posted_at', '>=', CarbonImmutable::parse($from)->subDays(2))
-            ->where('posted_at', '<', CarbonImmutable::parse($to)->addDays(3))
+            ->where('posted_at', '>=', $this->periodStartInstant($branch, $from))
+            ->where('posted_at', '<', $this->periodEndInstant($branch, $to))
             ->with('orderItem.modifiers')
             ->get()
             ->filter(fn (StockDeduction $d) => $this->businessDateInRange($branch, $d->posted_at, $from, $to));
@@ -733,8 +768,8 @@ class FoodCostReportService
             ->where('orders.branch_id', $branch->id)
             ->where('order_items.fulfilment_status', 'served')
             ->whereNotNull('order_items.served_at')
-            ->where('order_items.served_at', '>=', CarbonImmutable::parse($from)->subDays(2))
-            ->where('order_items.served_at', '<', CarbonImmutable::parse($to)->addDays(3))
+            ->where('order_items.served_at', '>=', $this->periodStartInstant($branch, $from))
+            ->where('order_items.served_at', '<', $this->periodEndInstant($branch, $to))
             ->whereNotExists(fn ($q) => $q->select(DB::raw(1))
                 ->from('stock_deductions')
                 ->whereColumn('stock_deductions.order_item_id', 'order_items.id'))
@@ -767,8 +802,8 @@ class FoodCostReportService
         $shortages = StockShortage::withoutTenantScope()
             ->where('tenant_id', $branch->tenant_id)
             ->where('branch_id', $branch->id)
-            ->where('created_at', '<=', $periodEnd)
-            ->where(fn ($q) => $q->whereNull('resolved_at')->orWhere('resolved_at', '>', $periodEnd))
+            ->where('created_at', '<', $periodEnd)
+            ->where(fn ($q) => $q->whereNull('resolved_at')->orWhere('resolved_at', '>=', $periodEnd))
             ->get(['ingredient_id', 'quantity_milli']);
 
         $result = [];
@@ -784,11 +819,14 @@ class FoodCostReportService
 
     /**
      * Net food sales and itemised sales-side figures.
-     * Refunds reduce sales on their refund business date;
-     * the food share of a refund is proportional to food net
-     * over invoice total (VAT/service/delivery excluded),
-     * allocated cumulatively per invoice so a full refund
-     * returns exactly the food net.
+     * Each invoice's VAT policy snapshot decides the food
+     * net: exclusive VAT sits outside the subtotal, inclusive
+     * VAT is allocated between discounted food and service
+     * charge and its food share is excluded. Refunds reduce
+     * sales on their refund business date; the food share of
+     * a refund is proportional to that ex-VAT food net over
+     * invoice total, allocated cumulatively per invoice so a
+     * full refund returns exactly the food net.
      *
      * @param  list<int>  $noRecipeItemIds
      * @return array<string, int|null>
@@ -804,17 +842,26 @@ class FoodCostReportService
             ->get();
         $gross = (int) $invoices->sum('subtotal_minor');
         $discounts = (int) $invoices->sum('discount_minor');
+        $inclusiveVatExcluded = (int) $invoices->sum(
+            fn (Invoice $invoice) => $this->invoiceFoodVatPaisa($invoice),
+        );
 
         $refunds = Refund::withoutTenantScope()
             ->where('tenant_id', $branch->tenant_id)
             ->where('branch_id', $branch->id)
             ->where('status', 'paid')
             ->whereNotNull('paid_at')
-            ->where('paid_at', '<', CarbonImmutable::parse($to)->addDays(3))
+            // Exact period-end instant: a refund at the next
+            // business date's cutoff belongs to that date,
+            // while one a second before it belongs here. All
+            // earlier refunds load for cumulative allocation.
+            ->where('paid_at', '<', $this->periodEndInstant($branch, $to))
             ->orderBy('paid_at')
             ->orderBy('id')
             ->get();
         $invoiceById = Invoice::withoutTenantScope()
+            ->where('tenant_id', $branch->tenant_id)
+            ->where('branch_id', $branch->id)
             ->whereIn('id', $refunds->pluck('invoice_id')->unique())
             ->get()
             ->keyBy('id');
@@ -828,9 +875,15 @@ class FoodCostReportService
             if ($invoice === null || $invoice->status === 'voided' || $invoice->total_minor <= 0) {
                 continue;
             }
-            $foodNet = max(0, (int) $invoice->subtotal_minor - (int) $invoice->discount_minor);
+            $foodNet = $this->invoiceFoodNetPaisa($invoice);
             $before = $cumulativeByInvoice[$invoice->id] ?? 0;
-            $after = $before + (int) $refund->amount_minor;
+            // Refund limits should already cap this at the
+            // invoice total; cap again so corrupt/legacy rows
+            // can never return more than the food net.
+            $after = min(
+                (int) $invoice->total_minor,
+                $before + max(0, (int) $refund->amount_minor),
+            );
             $cumulativeByInvoice[$invoice->id] = $after;
             if (! $this->businessDateInRange($branch, $refund->paid_at, $from, $to)) {
                 continue;
@@ -887,15 +940,41 @@ class FoodCostReportService
             ->where('invoices.business_date', '<', CarbonImmutable::parse($to)->addDay()->toDateString())
             ->where('invoices.status', '!=', 'voided')
             ->whereNotNull('invoice_lines.order_item_id')
+            ->orderBy('invoices.id')
+            ->orderBy('invoice_lines.id')
             ->get([
+                'invoice_lines.id',
+                'invoice_lines.invoice_id',
                 'invoice_lines.order_item_id',
                 'invoice_lines.line_total_minor',
                 'invoice_lines.discount_minor',
+                'invoices.subtotal_minor',
+                'invoices.discount_minor as invoice_discount_minor',
+                'invoices.service_charge_minor',
+                'invoices.vat_minor',
+                'invoices.vat_mode_snapshot',
             ]);
+        // No-recipe revenue is ex-VAT too: allocate each
+        // invoice's food net across its lines by line net, so
+        // inclusive VAT never inflates the flagged revenue.
         $noRecipeRevenue = 0;
-        foreach ($lineRows as $line) {
-            if (in_array((int) $line->order_item_id, $noRecipeItemIds, true)) {
-                $noRecipeRevenue += max(0, (int) $line->line_total_minor - (int) $line->discount_minor);
+        foreach ($lineRows->groupBy('invoice_id') as $invoiceLines) {
+            $first = $invoiceLines->first();
+            $foodNet = $this->foodNetPaisa(
+                (int) $first->subtotal_minor,
+                (int) $first->invoice_discount_minor,
+                (int) $first->service_charge_minor,
+                (int) $first->vat_minor,
+                (string) $first->vat_mode_snapshot,
+            );
+            $weights = $invoiceLines
+                ->map(fn ($line) => max(0, (int) $line->line_total_minor - (int) $line->discount_minor))
+                ->all();
+            $allocated = $this->allocatePaisa($foodNet, $weights);
+            foreach ($invoiceLines->values() as $index => $line) {
+                if (in_array((int) $line->order_item_id, $noRecipeItemIds, true)) {
+                    $noRecipeRevenue += $allocated[$index];
+                }
             }
         }
         foreach ($lineRows->groupBy('order_item_id') as $itemId => $lines) {
@@ -919,14 +998,94 @@ class FoodCostReportService
         return [
             'gross_food_subtotal_paisa' => $gross,
             'discounts_paisa' => $discounts,
+            'inclusive_vat_excluded_paisa' => $inclusiveVatExcluded,
             'refunded_food_share_paisa' => $refundedFoodShare,
-            'net_food_sales_paisa' => $gross - $discounts - $refundedFoodShare,
+            'net_food_sales_paisa' => $gross - $discounts - $inclusiveVatExcluded - $refundedFoodShare,
             'complimentary_item_cost_paisa' => $complimentaryKnown ? $complimentaryCost : null,
             'refunded_item_cost_allocated_paisa' => $refundedItemCostKnown
                 ? $this->roundHalfUpDivInt($refundedItemCostNumerator, '1000000')
                 : null,
             'no_recipe_revenue_paisa' => $noRecipeRevenue,
         ];
+    }
+
+    /** Ex-VAT food net for one issued invoice snapshot. */
+    private function invoiceFoodNetPaisa(Invoice $invoice): int
+    {
+        return $this->foodNetPaisa(
+            (int) $invoice->subtotal_minor,
+            (int) $invoice->discount_minor,
+            (int) $invoice->service_charge_minor,
+            (int) $invoice->vat_minor,
+            (string) $invoice->vat_mode_snapshot,
+        );
+    }
+
+    /** Food share of inclusive VAT; exclusive VAT is outside food. */
+    private function invoiceFoodVatPaisa(Invoice $invoice): int
+    {
+        $discountedFood = max(0, (int) $invoice->subtotal_minor - (int) $invoice->discount_minor);
+
+        return $discountedFood - $this->invoiceFoodNetPaisa($invoice);
+    }
+
+    private function foodNetPaisa(
+        int $subtotal,
+        int $discount,
+        int $serviceCharge,
+        int $vat,
+        string $vatModeSnapshot,
+    ): int {
+        $discountedFood = max(0, $subtotal - $discount);
+        if ($vatModeSnapshot !== 'inclusive' || $discountedFood === 0 || $vat <= 0) {
+            return $discountedFood;
+        }
+
+        // Recorded VAT was extracted from discounted food +
+        // service. Largest-remainder allocation between those
+        // two bases makes food ex-VAT + service ex-VAT + VAT
+        // reconcile to the issued total for every invoice,
+        // including each split share on its own snapshot.
+        $foodVat = $this->allocatePaisa($vat, [$discountedFood, max(0, $serviceCharge)])[0];
+
+        return max(0, $discountedFood - $foodVat);
+    }
+
+    /**
+     * Largest-remainder paisa allocation with bcmath, so
+     * parts always sum to the amount being allocated.
+     *
+     * @param  array<int, int>  $weights
+     * @return list<int>
+     */
+    private function allocatePaisa(int $amount, array $weights): array
+    {
+        $weights = array_map(fn (int $weight) => max(0, $weight), array_values($weights));
+        $totalWeight = array_sum($weights);
+        if ($amount <= 0 || $totalWeight === 0) {
+            return array_fill(0, count($weights), 0);
+        }
+
+        $parts = [];
+        $remainders = [];
+        $allocated = 0;
+        foreach ($weights as $index => $weight) {
+            $exact = bcmul((string) $amount, (string) $weight);
+            $parts[$index] = $this->toInt(bcdiv($exact, (string) $totalWeight, 0));
+            $remainders[$index] = bcmod($exact, (string) $totalWeight);
+            $allocated += $parts[$index];
+        }
+        $order = array_keys($remainders);
+        usort($order, function (int $a, int $b) use ($remainders) {
+            $byRemainder = bccomp($remainders[$b], $remainders[$a]);
+
+            return $byRemainder !== 0 ? $byRemainder : $a <=> $b;
+        });
+        for ($i = 0, $leftover = $amount - $allocated; $i < $leftover; $i++) {
+            $parts[$order[$i % count($order)]]++;
+        }
+
+        return $parts;
     }
 
     /**
@@ -1012,7 +1171,7 @@ class FoodCostReportService
         $history = PurchasePriceHistory::withoutTenantScope()
             ->where('tenant_id', $branch->tenant_id)
             ->where('ingredient_id', $row['ingredient_id'])
-            ->where('effective_at', '<=', $this->periodEndInstant($branch, $to))
+            ->where('effective_at', '<', $this->periodEndInstant($branch, $to))
             ->orderByDesc('effective_at')
             ->orderByDesc('id')
             ->first();
@@ -1099,13 +1258,24 @@ class FoodCostReportService
         return $date >= $from && $date <= $to;
     }
 
+    /** Start of the business date: that date at cutoff, UTC. */
+    private function periodStartInstant(Branch $branch, string $from): CarbonImmutable
+    {
+        $tz = $branch->timezone ?: 'Asia/Dhaka';
+        $cutoff = trim((string) ($branch->business_day_cutoff ?: '04:00:00'));
+        if (strlen($cutoff) === 5) {
+            $cutoff .= ':00';
+        }
+
+        return CarbonImmutable::parse($from.' '.substr($cutoff, 0, 8), $tz)->utc();
+    }
+
     /** End of the business date: next calendar day at cutoff, UTC. */
     private function periodEndInstant(Branch $branch, string $to): CarbonImmutable
     {
-        $tz = $branch->timezone ?: 'Asia/Dhaka';
-        $cutoff = substr($branch->business_day_cutoff ?: '04:00', 0, 5);
+        $nextDate = CarbonImmutable::parse($to)->addDay()->toDateString();
 
-        return CarbonImmutable::parse($to.' '.$cutoff, $tz)->addDay()->utc();
+        return $this->periodStartInstant($branch, $nextDate);
     }
 
     /** Signed round-half-up division with bcmath, capped to int64. */
