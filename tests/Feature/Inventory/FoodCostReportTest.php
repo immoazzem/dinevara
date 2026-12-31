@@ -825,3 +825,88 @@ test('served item without a deduction suppresses the actual percentage', functio
         Carbon::setTestNow();
     }
 });
+
+test('split-share refund item cost allocation is cumulative across periods for odd paisa', function () {
+    [$tenant, $branch, $product, $manager] = foodCostWorld();
+    $recipes = app(RecipeActions::class);
+    $rice = $recipes->createIngredient($manager, ['name_en' => 'Rice', 'canonical_unit' => 'g']);
+    foodCostRecipe($manager, $product, [['ingredient_id' => $rice->id, 'quantity_milli' => 100_000]]);
+    // The served item's deduction cost is exactly 501 paisa:
+    // half of it cannot round up in both refund periods.
+    foodCostReceive($manager, $branch, $rice, 2_000_000, 10_020);
+
+    Carbon::setTestNow(Carbon::parse('2026-12-31 12:00:00', 'Asia/Dhaka'));
+    try {
+        $table = DiningTable::create(['tenant_id' => $tenant->id, 'branch_id' => $branch->id, 'name' => 'FC3']);
+        $session = app(TableSessionActions::class)->open($table, 2, $manager);
+        $order = app(PlaceOrder::class)->execute($branch, [
+            ['product_id' => $product->id, 'qty' => 1],
+        ], (string) Str::uuid(), $session);
+        $ticketItem = $order->kitchenTickets->first()->items->first();
+        app(KitchenActions::class)->readyItem($ticketItem);
+        app(KitchenActions::class)->serveItem($ticketItem->fresh());
+
+        $billing = app(BillingActions::class);
+        $shares = $billing->splitEvenly($session, 2);
+        $service = app(FoodCostReportService::class);
+        foreach ($shares as $index => $share) {
+            if ($index === 1) {
+                Carbon::setTestNow(Carbon::parse('2027-01-01 12:00:00', 'Asia/Dhaka'));
+            }
+            $payment = $billing->recordPayment(
+                $branch, 'bkash', $share->total_minor,
+                [$share->id => $share->total_minor], (string) Str::uuid(), null, $share->total_minor,
+            );
+            $refund = $billing->requestRefund($payment, $share, $share->total_minor, 'quality', (string) Str::uuid());
+            $billing->payRefund($billing->approveRefund($refund, $manager));
+        }
+
+        $first = $service->report($manager, $branch, '2026-12-31', '2026-12-31');
+        $second = $service->report($manager, $branch, '2027-01-01', '2027-01-01');
+        $combined = $service->report($manager, $branch, '2026-12-31', '2027-01-01');
+        expect($first['sales']['refunded_item_cost_allocated_paisa'])->toBe(251)
+            ->and($second['sales']['refunded_item_cost_allocated_paisa'])->toBe(250)
+            ->and($combined['sales']['refunded_item_cost_allocated_paisa'])->toBe(501)
+            ->and($first['sales']['refunded_item_cost_allocated_paisa']
+                + $second['sales']['refunded_item_cost_allocated_paisa'])->toBe(501);
+    } finally {
+        Carbon::setTestNow();
+    }
+});
+
+test('partial refund item cost allocation is cumulative across periods for odd paisa', function () {
+    [, $branch, $product, $manager] = foodCostWorld();
+    $recipes = app(RecipeActions::class);
+    $rice = $recipes->createIngredient($manager, ['name_en' => 'Rice', 'canonical_unit' => 'g']);
+    foodCostRecipe($manager, $product, [['ingredient_id' => $rice->id, 'quantity_milli' => 100_000]]);
+    foodCostReceive($manager, $branch, $rice, 2_000_000, 10_020);
+
+    Carbon::setTestNow(Carbon::parse('2026-12-31 12:00:00', 'Asia/Dhaka'));
+    try {
+        $order = foodCostServe($branch, $product, 1);
+        $billing = app(BillingActions::class);
+        $invoice = $billing->issueForOrder($order);
+        $payment = $billing->recordPayment(
+            $branch, 'bkash', $invoice->total_minor,
+            [$invoice->id => $invoice->total_minor], (string) Str::uuid(), null, $invoice->total_minor,
+        );
+        $half = intdiv($invoice->total_minor, 2);
+        expect($invoice->total_minor)->toBe($half * 2);
+
+        $firstRefund = $billing->requestRefund($payment, $invoice, $half, 'quality', (string) Str::uuid());
+        $billing->payRefund($billing->approveRefund($firstRefund, $manager));
+        Carbon::setTestNow(Carbon::parse('2027-01-01 12:00:00', 'Asia/Dhaka'));
+        $secondRefund = $billing->requestRefund($payment, $invoice, $half, 'quality', (string) Str::uuid());
+        $billing->payRefund($billing->approveRefund($secondRefund, $manager));
+
+        $service = app(FoodCostReportService::class);
+        $first = $service->report($manager, $branch, '2026-12-31', '2026-12-31');
+        $second = $service->report($manager, $branch, '2027-01-01', '2027-01-01');
+        $combined = $service->report($manager, $branch, '2026-12-31', '2027-01-01');
+        expect($first['sales']['refunded_item_cost_allocated_paisa'])->toBe(251)
+            ->and($second['sales']['refunded_item_cost_allocated_paisa'])->toBe(250)
+            ->and($combined['sales']['refunded_item_cost_allocated_paisa'])->toBe(501);
+    } finally {
+        Carbon::setTestNow();
+    }
+});
