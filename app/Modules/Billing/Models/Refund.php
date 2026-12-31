@@ -9,7 +9,8 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
 /**
  * A refund request and its approval/payment lifecycle
  * (requested -> approved -> paid, or requested -> rejected).
- * Requester/rejecter ids are historical attribution with no
+ * Requester/approver/rejecter/payer ids are historical
+ * attribution with no
  * foreign key (migration 000038), so deleting a membership
  * never rewrites financial evidence.
  *
@@ -18,6 +19,7 @@ use Illuminate\Database\Eloquent\Relations\BelongsTo;
  * @property int|null $requested_by_membership_id
  * @property int|null $approved_by_membership_id
  * @property int|null $rejected_by_membership_id
+ * @property int|null $paid_by_membership_id
  */
 class Refund extends Model
 {
@@ -27,7 +29,7 @@ class Refund extends Model
         'tenant_id', 'branch_id', 'payment_id', 'invoice_id', 'amount_minor', 'reason_code',
         'requested_by_membership_id', 'approved_by_membership_id', 'approved_at',
         'rejected_by_membership_id', 'rejected_at', 'rejection_reason',
-        'status', 'cash_register_session_id', 'idempotency_key', 'idempotency_payload_hash',
+        'status', 'paid_by_membership_id', 'cash_register_session_id', 'idempotency_key', 'idempotency_payload_hash',
         'original_payment_amount_snapshot', 'original_invoice_total_snapshot', 'paid_at',
     ];
 

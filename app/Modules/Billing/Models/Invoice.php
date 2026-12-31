@@ -157,7 +157,7 @@ class Invoice extends Model
         // and splits put one order on several invoices, so one
         // invoice must never write the whole order's status.
         // Order rows are locked in ID order (deterministic
-        // hierarchy: cash session -> refund -> invoices ID order
+        // hierarchy: cash session -> payment -> invoice -> refund
         // -> orders ID order -> customers ID order).
         $orderIds = collect([$this->order_id])
             ->merge($this->lines()->join('order_items', 'order_items.id', '=', 'invoice_lines.order_item_id')->pluck('order_items.order_id'))
