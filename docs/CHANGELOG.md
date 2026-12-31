@@ -1,5 +1,24 @@
 # Changelog
 
+## 2027-01-01 — PR #54 CI reports corrective: canonical ReportsService path (no merge)
+
+- Root cause: the updated `ReportsService` was uploaded to
+  `app/Modules/Platform/Services/ReportsService.php`, so CI
+  still autoloaded the pre-credit service from
+  `app/Modules/Platform/ReportsService.php` and failed on
+  undefined `credit_applied_minor`. Parent uploads the local
+  file to `app/Modules/Platform/` and deletes the wrong-path
+  duplicate from the PR branch.
+- Dashboard/financial credit-applied and written-off
+  settlement components are integer-cast with shared zero
+  defaults. Regression coverage pins the dashboard keys,
+  financial properties, dashboard/financial UI labels and
+  financial CSV columns.
+- Local evidence: PostgreSQL 536 passed / 3,167 assertions;
+  SQLite 463 passed / 2,772 assertions, 73 skipped
+  (463 + 73 = 536); Pint and Larastan clean; security audit
+  passed with only the MH-approved OpenSpout exception.
+
 ## 2027-01-01 — PR #54 corrective: lock hierarchy, cash/credit separation, grant recipient, rollback guards (no merge)
 
 - Credit/follow-up actions take the canonical hierarchy

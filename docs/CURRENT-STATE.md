@@ -1,5 +1,26 @@
 # Current State
 
+Updated: 2027-01-01 (PR #54 CI reports corrective, no merge:
+CI head 8103f62 failed only on undefined
+credit_applied_minor because the updated ReportsService was
+uploaded to app/Modules/Platform/Services/ReportsService.php
+instead of its canonical app/Modules/Platform/ReportsService.php,
+leaving the pre-credit service at the autoloaded path and a
+duplicate class at the wrong path. Parent must upload the
+local ReportsService to app/Modules/Platform/ and delete
+app/Modules/Platform/Services/ReportsService.php from the PR
+branch. Dashboard/financial settlement components are now
+integer-cast with one shared zero default; ReportsTest pins
+credit_applied_minor/written_off_minor dashboard keys,
+credit_applied/written_off financial properties, the
+dashboard/financial UI labels and the financial CSV columns.
+Local evidence: PostgreSQL 536 passed / 3,167 assertions;
+SQLite 463 passed / 2,772 assertions with 73 PostgreSQL-only
+skipped (463 + 73 = 536); Pint clean; Larastan clean;
+security audit passed with only the MH-approved OpenSpout
+exception. Parent uploads PR #54 + Nila re-review; MH merge
+approval still required)
+
 Updated: 2027-01-01 (PR #54 corrective, Nila P1/P2, no merge:
 canonical credit/follow-up lock hierarchy is now payment ->
 invoices ID order -> orders ID order -> branch -> customer ->
