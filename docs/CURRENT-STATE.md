@@ -1,5 +1,29 @@
 # Current State
 
+Updated: 2026-12-31 (PR #53 corrective, Nila P1s, no merge:
+payRefund now takes an explicit actor holding the new
+billing.refunds.pay ability (owner/manager/cashier), checked
+on the fresh membership row against the refund tenant/branch
+before any lock and again under the locks; waiter, other-
+branch, cross-tenant, suspended/stale and mismatched ambient
+tenant context all fail closed, and the payer is recorded as
+paid_by_membership_id. Canonical refund lock order is cash
+session (cash only) -> payment -> invoice -> refund -> orders
+(request payment -> invoice; approve/reject payment ->
+invoice -> refund), so a duplicate approval racing payment
+serialises on the payment row with pg_blocking_pids proof
+instead of deadlocking refund-vs-payment. Migration 000038
+drops the v1 approved_by_membership_id nullOnDelete FK
+(migration 000011), so deleting an approver never rewrites
+attribution; rollback refuses on orphaned approver evidence
+and otherwise restores the FK. Local evidence: PostgreSQL
+529 passed / 3,062 assertions; SQLite 458 passed / 2,687
+assertions with 71 PostgreSQL-only skipped (458 + 71 = 529);
+Pint clean on changed files; Larastan clean; security audit
+passed with only the MH-approved OpenSpout exception.
+Parent uploads PR #53 + Nila re-review; MH merge approval
+still required)
+
 Updated: 2026-12-31 (PR #53 corrective, legacy Billing
 ConcurrencyTest actor/world, no merge: the shared
 orderWorld()/billingWorld() test helpers moved from

@@ -1,5 +1,38 @@
 # Changelog
 
+## 2026-12-31 — PR #53 corrective: refund payment authorisation, lock order, approver attribution (no merge)
+
+- `payRefund()` takes an explicit actor with the new
+  `billing.refunds.pay` ability (owner/manager/cashier).
+  The fresh membership row is checked against the refund's
+  tenant/branch before locking and again under the locks;
+  waiter, other-branch, cross-tenant, suspended/stale
+  actors and a mismatched ambient tenant context fail
+  closed. The payer is recorded in
+  `paid_by_membership_id` (migration 000038) and in the
+  `refund.paid` outbox payload; refund outbox events now
+  carry the refund tenant explicitly.
+- Canonical refund lock order: cash session (cash only) ->
+  payment -> invoice -> refund -> orders. Request locks
+  payment -> invoice and approve/reject lock payment ->
+  invoice -> refund, matching cash payment/close taking the
+  cash session first. A genuine PostgreSQL race (payment-row
+  holder, `pg_blocking_pids` contention) proves a duplicate
+  approval racing payment serialises without deadlock; the
+  refund is paid exactly once.
+- Migration 000038 drops the v1
+  `approved_by_membership_id` nullOnDelete foreign key
+  (migration 000011): approver attribution is historical,
+  so deleting a membership no longer nulls who approved a
+  refund. Rollback refuses while new evidence exists or an
+  approver id is orphaned; otherwise it restores the v1 FK.
+- Local evidence: PostgreSQL 529 passed / 3,062 assertions;
+  SQLite 458 passed / 2,687 assertions with 71
+  PostgreSQL-only skipped; Pint clean on changed files;
+  Larastan clean; security audit passed with only the
+  MH-approved OpenSpout exception (expires after
+  2027-01-14).
+
 ## 2026-12-31 — PR #53 corrective: shared billing/order test worlds (no merge)
 
 - `orderWorld()` and `billingWorld()` moved from
