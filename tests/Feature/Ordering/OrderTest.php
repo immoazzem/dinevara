@@ -2,10 +2,8 @@
 
 use App\Modules\Floor\Actions\TableSessionActions;
 use App\Modules\Floor\Models\DiningTable;
-use App\Modules\Menu\Models\Category;
 use App\Modules\Menu\Models\Modifier;
 use App\Modules\Menu\Models\ModifierGroup;
-use App\Modules\Menu\Models\Product;
 use App\Modules\Ordering\Actions\OrderActions;
 use App\Modules\Ordering\Actions\PlaceOrder;
 use App\Modules\Ordering\Models\Order;
@@ -13,18 +11,6 @@ use App\Modules\Platform\Models\Tenant;
 use App\Modules\Tenancy\TenantContext;
 use Illuminate\Support\Str;
 use Illuminate\Validation\ValidationException;
-
-function orderWorld(): array
-{
-    $tenant = Tenant::factory()->create();
-    $branch = $tenant->branches()->create(['name' => 'Main', 'slug' => 'main', 'is_active' => true]);
-    app(TenantContext::class)->set($tenant);
-    $category = Category::factory()->create(['tenant_id' => $tenant->id]);
-    $biryani = Product::factory()->create(['tenant_id' => $tenant->id, 'category_id' => $category->id, 'name_en' => 'Chicken Biryani', 'price_minor' => 28000, 'station' => 'kitchen']);
-    $kebab = Product::factory()->create(['tenant_id' => $tenant->id, 'category_id' => $category->id, 'name_en' => 'Seekh Kebab', 'price_minor' => 38000, 'station' => 'grill']);
-
-    return [$tenant, $branch, $biryani, $kebab];
-}
 
 test('placing an order prices server-side, snapshots items and fires station tickets', function () {
     [, $branch, $biryani, $kebab] = orderWorld();

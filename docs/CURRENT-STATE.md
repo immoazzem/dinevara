@@ -1,5 +1,78 @@
 # Current State
 
+Updated: 2026-12-31 (PR #53 corrective, Nila P1s, no merge:
+payRefund now takes an explicit actor holding the new
+billing.refunds.pay ability (owner/manager/cashier), checked
+on the fresh membership row against the refund tenant/branch
+before any lock and again under the locks; waiter, other-
+branch, cross-tenant, suspended/stale and mismatched ambient
+tenant context all fail closed, and the payer is recorded as
+paid_by_membership_id. Canonical refund lock order is cash
+session (cash only) -> payment -> invoice -> refund -> orders
+(request payment -> invoice; approve/reject payment ->
+invoice -> refund), so a duplicate approval racing payment
+serialises on the payment row with pg_blocking_pids proof
+instead of deadlocking refund-vs-payment. Migration 000038
+drops the v1 approved_by_membership_id nullOnDelete FK
+(migration 000011), so deleting an approver never rewrites
+attribution; rollback refuses on orphaned approver evidence
+and otherwise restores the FK. Local evidence: PostgreSQL
+529 passed / 3,062 assertions; SQLite 458 passed / 2,687
+assertions with 71 PostgreSQL-only skipped (458 + 71 = 529);
+Pint clean on changed files; Larastan clean; security audit
+passed with only the MH-approved OpenSpout exception.
+Parent uploads PR #53 + Nila re-review; MH merge approval
+still required)
+
+Updated: 2026-12-31 (PR #53 corrective, legacy Billing
+ConcurrencyTest actor/world, no merge: the shared
+orderWorld()/billingWorld() test helpers moved from
+OrderTest.php/BillingTest.php into tests/Pest.php, so every
+suite that builds on them (Billing, Kitchen, POS, Floor)
+works regardless of which test files Pest loads first —
+running tests/Feature/Billing/ConcurrencyTest.php alone
+previously failed all three tests with "Call to undefined
+function billingWorld()". The billingWorld cashier and the
+legacy/POS manager actors now get unique emails per world:
+genuine-concurrency tests commit their world and delete
+only the tenant afterwards, so a fixed actor email would
+collide with the leaked user row on the next world in the
+same run. No app code changed. Parent uploads PR #53 +
+rerun; MH merge approval still required)
+
+Updated: 2026-12-31 (P3-04a refund approval depth, plan 7,
+after food-cost gate: migration 000038 adds requester /
+approval-time / rejection evidence and the idempotency
+payload hash to the preserved v1 refund rows; rollback
+refuses while that evidence exists. requestRefund now takes
+an explicit actor — billing.refunds.request is
+owner/manager/cashier, billing.refunds.approve owner/manager
+— with tenant/branch checks on the fresh membership row
+before any replay lookup. A request reserves against BOTH
+limits on locked payment -> invoice rows: payment-level
+(requested + approved + paid never exceed the captured
+amount) and allocation-level (Fixture D exact: 500 allowed,
++200 against the 600 allocation rejected, 400 against B
+allowed, +150 rejected; net collections 100, outstanding 0,
+settled balances never reopen). Manager approval is capped
+at the cumulative BDT 2,000 ceiling across related refunds
+(approved + paid on the same payment or invoice aggregate,
+tenant setting billing.refund_manager_ceiling_minor with
+branch override), so splitting cannot bypass it; the owner
+approves above it. Rejection is terminal, records who/why
+and frees the reservation. Approval and payment revalidate
+both caps, so a legacy/direct over-cap refund cannot be
+approved or paid. Genuine PG races with pg_blocking_pids:
+competing requests exactly one reserves, same-key retries
+create one refund, concurrent manager approvals cannot
+split past the ceiling. No UI, credit ledger or outstanding
+follow-ups yet — later P3-04 slices. Local evidence: PostgreSQL 526 passed / 3,039 assertions;
+SQLite 456 passed / 2,670 assertions with 70 PostgreSQL-only
+skipped; Pint clean on changed PHP/test files; Larastan
+clean across 195 files; security audit passed with only the
+existing MH-approved OpenSpout exception. Parent branch/PR/Nila;
+MH merge approval still required)
+
 Updated: 2026-12-31 (PR #52 corrective, close capture /
 refund allocation, no merge: period close now captures in
 one serializable PostgreSQL transaction (bounded retry on

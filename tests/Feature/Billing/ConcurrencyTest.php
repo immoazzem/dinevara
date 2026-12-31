@@ -63,7 +63,7 @@ test('voiding a paid invoice is rejected; voiding an unpaid one frees its items'
 
     $manager = TenantMembership::create([
         'tenant_id' => $branch->tenant_id,
-        'user_id' => User::create(['name' => 'Mgr2', 'email' => 'mgr2@test.local', 'password' => 'password'])->id,
+        'user_id' => User::create(['name' => 'Mgr2', 'email' => 'mgr2-'.Str::random(8).'@test.local', 'password' => 'password'])->id,
         'role' => 'manager',
         'status' => 'active',
     ]);

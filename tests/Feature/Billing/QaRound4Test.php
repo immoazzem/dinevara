@@ -47,9 +47,10 @@ function qa4Refund($tenant, $branch, Invoice $invoice, int $amountMinor): void
 {
     $billing = app(BillingActions::class);
     $payment = $invoice->fresh()->allocations()->latest('id')->firstOrFail()->payment()->firstOrFail();
-    $refund = $billing->requestRefund($payment, $invoice->fresh(), $amountMinor, 'guest_complaint', (string) Str::uuid());
-    $billing->approveRefund($refund, hardeningManager($tenant, $branch));
-    $billing->payRefund($refund);
+    $manager = hardeningManager($tenant, $branch);
+    $refund = $billing->requestRefund($manager, $payment, $invoice->fresh(), $amountMinor, 'guest_complaint', (string) Str::uuid());
+    $billing->approveRefund($refund, $manager);
+    $billing->payRefund($manager, $refund);
 }
 
 function qa4PayAmount($branch, Invoice $invoice, int $amountMinor): void

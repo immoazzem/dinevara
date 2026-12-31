@@ -1,5 +1,89 @@
 # Changelog
 
+## 2026-12-31 — PR #53 corrective: refund payment authorisation, lock order, approver attribution (no merge)
+
+- `payRefund()` takes an explicit actor with the new
+  `billing.refunds.pay` ability (owner/manager/cashier).
+  The fresh membership row is checked against the refund's
+  tenant/branch before locking and again under the locks;
+  waiter, other-branch, cross-tenant, suspended/stale
+  actors and a mismatched ambient tenant context fail
+  closed. The payer is recorded in
+  `paid_by_membership_id` (migration 000038) and in the
+  `refund.paid` outbox payload; refund outbox events now
+  carry the refund tenant explicitly.
+- Canonical refund lock order: cash session (cash only) ->
+  payment -> invoice -> refund -> orders. Request locks
+  payment -> invoice and approve/reject lock payment ->
+  invoice -> refund, matching cash payment/close taking the
+  cash session first. A genuine PostgreSQL race (payment-row
+  holder, `pg_blocking_pids` contention) proves a duplicate
+  approval racing payment serialises without deadlock; the
+  refund is paid exactly once.
+- Migration 000038 drops the v1
+  `approved_by_membership_id` nullOnDelete foreign key
+  (migration 000011): approver attribution is historical,
+  so deleting a membership no longer nulls who approved a
+  refund. Rollback refuses while new evidence exists or an
+  approver id is orphaned; otherwise it restores the v1 FK.
+- Local evidence: PostgreSQL 529 passed / 3,062 assertions;
+  SQLite 458 passed / 2,687 assertions with 71
+  PostgreSQL-only skipped; Pint clean on changed files;
+  Larastan clean; security audit passed with only the
+  MH-approved OpenSpout exception (expires after
+  2027-01-14).
+
+## 2026-12-31 — PR #53 corrective: shared billing/order test worlds (no merge)
+
+- `orderWorld()` and `billingWorld()` moved from
+  `tests/Feature/Ordering/OrderTest.php` /
+  `tests/Feature/Billing/BillingTest.php` into
+  `tests/Pest.php`. Helpers defined in another test file are
+  only available when Pest loads that file first, so the
+  legacy `tests/Feature/Billing/ConcurrencyTest.php` (and
+  its ConcurrentPayment/ConcurrentIssuance siblings) failed
+  standalone with "Call to undefined function
+  billingWorld()".
+- The billingWorld cashier and the legacy/POS manager
+  actors use unique emails per world: committed
+  genuine-concurrency worlds delete only the tenant, leaving
+  the actor user row behind, so fixed actor emails could
+  collide on the next world in the same run.
+- No application code changed.
+
+## 2026-12-31 — P3-04a refund approval depth (no merge)
+
+- Refund requests now carry an explicit actor:
+  `billing.refunds.request` (owner/manager/cashier) creates
+  the request and `billing.refunds.approve` (owner/manager)
+  approves or rejects it, tenant/branch checked on the
+  fresh membership row before any idempotency replay.
+  Cashiers never approve. Migration 000038 adds requester,
+  approval-time and rejection evidence plus the idempotency
+  payload hash to the v1 refund rows (same key + different
+  payload conflicts); rollback refuses while that evidence
+  exists.
+- Both refund limits are enforced on locked payment ->
+  invoice rows: payment-level and allocation-level
+  (Fixture D exact), with requests reserving against both.
+  Manager approval is capped at the cumulative BDT 2,000
+  ceiling across related approved + paid refunds (same
+  payment or invoice), tenant-configurable via
+  `billing.refund_manager_ceiling_minor`; the owner
+  approves above it. Rejection is terminal and frees the
+  reservation; approval and payment revalidate both caps
+  so legacy over-cap refunds cannot proceed. Settled
+  invoices stay settled after refund.
+- Genuine PostgreSQL races (pg_blocking_pids contention):
+  competing requests exactly one reserves, same-key
+  retries create one refund, concurrent manager approvals
+  cannot split past the cumulative ceiling.
+- Local evidence: PostgreSQL 526 passed / 3,039 assertions;
+  SQLite 456 passed / 2,670 assertions with 70 PostgreSQL-only
+  skipped; Pint clean on changed PHP/test files; Larastan
+  clean across 195 files; security audit passed with only
+  the existing MH-approved OpenSpout exception.
+
 ## 2026-12-31 — PR #52 corrective: serializable close capture, cumulative refund allocation (no merge)
 
 - Period close captures in one serializable PostgreSQL

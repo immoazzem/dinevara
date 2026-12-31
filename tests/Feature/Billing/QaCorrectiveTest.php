@@ -445,9 +445,9 @@ test('cancellation after paid invoice requires refund first', function () {
 
     $payment = $invoice->fresh()->allocations()->firstOrFail()->payment()->firstOrFail();
     $manager = hardeningManager($tenant, $branch);
-    $refund = $billing->requestRefund($payment, $invoice->fresh(), $invoice->total_minor, 'guest_complaint', (string) Str::uuid());
+    $refund = $billing->requestRefund($manager, $payment, $invoice->fresh(), $invoice->total_minor, 'guest_complaint', (string) Str::uuid());
     $billing->approveRefund($refund, $manager);
-    $billing->payRefund($refund);
+    $billing->payRefund($manager, $refund);
     expect($invoice->fresh()->status)->toBe('refunded');
 
     $cancelled = app(OrderActions::class)->cancel($order->fresh(), $order->fresh()->version, 'Refunded in full');
