@@ -1,5 +1,38 @@
 # Changelog
 
+## 2026-12-31 — P3-04b customer credit ledger, outstanding follow-ups and write-off (no merge)
+
+- Migration 000039: append-only `credit_ledger_entries`
+  and `outstanding_followups` (Eloquent guards plus
+  PostgreSQL update/delete triggers); rollback refuses
+  while any evidence exists. Actor ids are historical
+  attribution with no foreign key.
+- Customer credit (plan 7): balance always derived from
+  entries. Grants are credit notes or overpayments capped
+  at the source payment's unallocated remainder net of
+  prior grants; application settles that customer's own
+  invoice balance/paid caches without minting a payment;
+  grant/application reversal is a new entry, partial,
+  irreversible, and a grant reversal cannot take the
+  balance below zero. `billing.credits.manage`
+  owner/manager, branch-pinned, fresh-actor checked before
+  replay; tenant idempotency keys with payload hashes.
+- Outstanding: aged per-branch list with buckets and
+  derived open/reminded state; reminders cashier-and-above
+  (`billing.outstanding.manage`); write-off owner-only
+  (`billing.writeoff`), capped at the collectible balance,
+  no longer collectible afterwards, invoice status
+  `written_off` at zero balance; owner reversal reopens
+  exactly the reversed part. Void refuses invoices with
+  credit/write-off history.
+- Genuine PostgreSQL races (`pg_blocking_pids` proof):
+  competing credit applications — exactly one lands;
+  owner write-off racing collection — exactly one settles.
+- Local evidence: PostgreSQL 534 passed / 3,117 assertions;
+  SQLite 462 passed / 2,733 assertions, 72 skipped
+  (462 + 72 = 534); Pint and Larastan clean; security audit
+  passed with only the MH-approved OpenSpout exception.
+
 ## 2026-12-31 — PR #53 corrective: refund payment authorisation, lock order, approver attribution (no merge)
 
 - `payRefund()` takes an explicit actor with the new

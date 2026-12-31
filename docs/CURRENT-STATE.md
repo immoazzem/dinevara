@@ -1,5 +1,42 @@
 # Current State
 
+Updated: 2026-12-31 (P3-04b customer credit ledger +
+outstanding follow-ups/write-off, plan 7, after PR #53
+merged at 0203520: migration 000039 adds append-only
+credit_ledger_entries and outstanding_followups (model
+guards + PostgreSQL triggers; rollback refuses while
+evidence exists). Refundable credits are a derived-balance
+ledger — grant (credit note, or overpayment capped at the
+captured payment's unallocated remainder net of prior
+grants), allocation-like application to that customer's own
+invoice (settles paid/balance caches without minting a
+payment, so gross payments and net collections stay
+separate from credits), and partial reversals of grants/
+applications by new entries; reversals are irreversible and
+a grant reversal never takes the balance below zero.
+billing.credits.manage is owner/manager, branch-pinned,
+fresh-membership checked before any idempotency replay;
+every operation is tenant-key idempotent with payload-hash
+conflict. Aged outstanding list per branch (0-7/8-30/31-60/
+61+ buckets, customer/session, derived open/reminded state;
+settled/written-off leave the list), reminders by cashier
+and above, write-off owner-only capped at the collectible
+balance (written-off part is no longer collectible, invoice
+status written_off at zero balance), owner write-off
+reversal reopens exactly that part. Invoice cache derives
+from allocations, paid refunds, net credit applications and
+net write-offs; voiding an invoice with credit/write-off
+history is refused. Genuine PG races with pg_blocking_pids:
+competing credit applications exactly one lands, owner
+write-off racing collection exactly one settles. No UI or
+multi-tender polish yet — later P3-04 slices. Local
+evidence: PostgreSQL 534 passed / 3,117 assertions; SQLite
+462 passed / 2,733 assertions with 72 PostgreSQL-only
+skipped (462 + 72 = 534); Pint clean; Larastan clean across
+198 files; security audit passed with only the MH-approved
+OpenSpout exception. Parent branch/PR/Nila; MH merge
+approval still required)
+
 Updated: 2026-12-31 (PR #53 corrective, Nila P1s, no merge:
 payRefund now takes an explicit actor holding the new
 billing.refunds.pay ability (owner/manager/cashier), checked
