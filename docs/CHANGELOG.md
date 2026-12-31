@@ -1,5 +1,48 @@
 # Changelog
 
+## 2026-12-31 — Food-cost milestone gate (plan 6, no merge)
+
+- `FoodCostReportService` (Reports module): branch +
+  business-date-range food-cost report from issued
+  invoices and the append-only stock ledger. Net food
+  sales exclude VAT/service/delivery; paid refunds reduce
+  sales on their refund business date by their proportional
+  food share (cumulative per invoice, so a full refund
+  returns exactly the food net). Theoretical cost sums
+  exact recipe quantities (wastage basis points and
+  versioned modifier effects) before one final rounding;
+  actual cost is deduction + shortage-resolution + waste +
+  spoilage (expiry write-offs itemised once) + valuation
+  adjustments. Price/usage variance split reconciles to
+  the paisa; unresolved shortages are a separate
+  management estimate at reference cost.
+- Reconciliation identity per ingredient and in total:
+  opening + purchases + other receipts − supplier returns
+  − actual cost − transfers out + transfers in ± approved
+  count adjustments = closing, with in-transit stock
+  itemised. Consumed supplier returns carry the full
+  credit on the return line and a negative valuation
+  expense; transfer-cancel rounding is consumption
+  expense, never transfer income/loss; count adjustments
+  never enter consumption cost.
+- Coverage honesty: no-recipe items, missing reference
+  costs and unknown-cost movements flag the report
+  incomplete with null totals (never known zero), and
+  percentages are not presented against zero or negative
+  net food sales. Complimentary and allocated
+  refunded-item costs are itemised.
+- Migration 000037 `cost_snapshots`: period close
+  (owner/manager; `reports.foodcost.view` also grants
+  accountant read-only) snapshots every ingredient's
+  weighted-average closing reference cost (price-history
+  as-of fallback at zero closing stock) append-only at
+  model and database level; concurrent closes produce
+  exactly one set, closed periods read the snapshot, and
+  populated rollback refuses.
+- Fixture C acceptance test reproduces the plan figures
+  exactly, including the rice identity. No UI or seeded
+  demo screen in this slice.
+
 ## 2026-12-31 — PR #51 residual P1 (branch authorisation on reversals, no merge)
 
 - `reverseSupplierCredit` now authorises against the

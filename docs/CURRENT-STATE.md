@@ -1,5 +1,34 @@
 # Current State
 
+Updated: 2026-12-31 (food-cost milestone gate, plan 6,
+after P3-03b merged: FoodCostReportService reports one
+branch/business-date range from issued invoices, paid
+refunds (food share proportional, refund-date attributed,
+VAT/service/delivery excluded) and the append-only stock
+ledger. Theoretical cost aggregates exact recipe quantities
+(wastage + modifier effects) before one final rounding at
+the weighted-average closing reference cost (price-history
+as-of fallback at zero closing stock); actual cost is
+deduction + shortage-resolution + waste + spoilage (expiry
+itemised once) + valuation adjustments, with consumed
+supplier-return variance reducing expense against the full
+return credit and transfer-cancel rounding classified as
+consumption expense. Count adjustments reconcile separately,
+transfers/in-transit itemise per branch, unresolved
+shortages are a separate management estimate, and no-recipe/
+missing-reference/unknown-cost coverage flags incomplete
+(null, never zero; no percentage on zero/negative net food
+sales). Fixture C reproduces exactly (net sales ৳28,200,
+theoretical ৳4,807.50, actual ৳4,998, 17.72%/17.05%,
+rice identity 920 + 2,258 − 1,265 − 23 = 1,890).
+Migration 000037 adds append-only cost_snapshots;
+closePeriod (owner/manager; accountant read-only via
+reports.foodcost.view) snapshots every ingredient's
+reference cost idempotently under the branch lock, closed
+periods read the snapshot, populated rollback refuses.
+No UI/seeded demo screen yet. Parent branch/PR/Nila;
+MH merge approval still required)
+
 Updated: 2026-12-31 (PR #51 residual P1, no merge: credit
 reversal is branch-authorised by the entry's source branch
 — damaged grant via its receipt, return grant via its
