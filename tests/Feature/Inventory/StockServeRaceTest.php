@@ -19,7 +19,9 @@ use App\Modules\Purchasing\Models\GoodsReceiptLine;
 use App\Modules\Purchasing\Models\PurchaseOrder;
 use App\Modules\Purchasing\Models\Supplier;
 use App\Modules\Purchasing\Models\SupplierCreditLedgerEntry;
+use App\Modules\Reports\FoodCostReportService;
 use App\Modules\Tenancy\TenantContext;
+use App\Support\BusinessDate;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
@@ -52,7 +54,7 @@ afterEach(function () {
     // cleanup must bypass its guard trigger.
     DB::statement("SET session_replication_role = 'replica'");
     foreach ([
-        'domain_event_outbox', 'supplier_returns', 'purchase_price_history', 'supplier_credit_ledger', 'goods_receipt_lines', 'goods_receipts', 'purchase_order_lines', 'purchase_orders', 'suppliers', 'stock_transfer_allocations', 'stock_transfer_lines', 'stock_transfers', 'stock_alerts', 'branch_ingredient_reorder_points', 'stock_count_lines', 'stock_counts', 'stock_idempotency_keys', 'stock_shortages', 'stock_movements', 'stock_allocations', 'stock_deductions', 'stock_batches',
+        'domain_event_outbox', 'cost_snapshots', 'supplier_returns', 'purchase_price_history', 'supplier_credit_ledger', 'goods_receipt_lines', 'goods_receipts', 'purchase_order_lines', 'purchase_orders', 'suppliers', 'stock_transfer_allocations', 'stock_transfer_lines', 'stock_transfers', 'stock_alerts', 'branch_ingredient_reorder_points', 'stock_count_lines', 'stock_counts', 'stock_idempotency_keys', 'stock_shortages', 'stock_movements', 'stock_allocations', 'stock_deductions', 'stock_batches',
         'kitchen_ticket_items', 'kitchen_tickets', 'order_item_modifiers', 'order_items', 'order_events', 'orders',
         'modifier_recipe_effects', 'recipe_version_lines', 'recipe_versions', 'recipes', 'ingredients',
         'branch_products', 'products', 'categories', 'branches', 'tenant_memberships', 'tenant_settings',
@@ -2047,4 +2049,33 @@ test('supplier return and waste competing for the last batch never over-consume'
         ->and((int) $return->physical_milli + (int) $return->consumed_milli)->toBe(600_000)
         ->and((int) DB::table('stock_batches')->where('id', $batchId)->value('remaining_milli'))
         ->toBe($results[1] === 'done' ? 0 : 400_000);
+});
+
+test('concurrent period closes produce exactly one cost snapshot set', function () {
+    [, $branch, , $manager, $rice] = stockRaceWorld();
+    app(StockActions::class)->receiveBatch($manager, $branch, $rice, [
+        'quantity_milli' => 1_000_000,
+        'batch_value_paisa' => 5_000,
+        'source_type' => 'opening',
+        'idempotency_key' => 'fc-close-race-batch',
+    ]);
+    $today = BusinessDate::forBranch($branch);
+    [$managerId, $branchId] = [$manager->id, $branch->id];
+    $close = fn () => function () use ($managerId, $branchId, $today) {
+        app(FoodCostReportService::class)->closePeriod(
+            TenantMembership::query()->findOrFail($managerId),
+            Branch::withoutTenantScope()->findOrFail($branchId),
+            $today,
+            $today,
+        );
+    };
+    // Holder locks the branch row; both closes must prove
+    // lock contention, then exactly one snapshot set exists
+    // and the loser returns the winner's set.
+    [$results, $blocked] = stockRaceTwoWriters($branchId, $close(), $close(), 'branches');
+
+    expect($blocked)->toBe([true, true])
+        ->and($results)->toBe(['done', 'done'])
+        ->and(DB::table('cost_snapshots')->count())->toBe(1)
+        ->and((int) DB::table('cost_snapshots')->value('reference_cost_micro'))->toBe(5_000_000);
 });
