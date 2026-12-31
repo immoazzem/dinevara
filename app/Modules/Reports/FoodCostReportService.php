@@ -1,0 +1,1159 @@
+<?php
+
+namespace App\Modules\Reports;
+
+use App\Modules\Billing\Models\Invoice;
+use App\Modules\Billing\Models\Refund;
+use App\Modules\Floor\Models\Branch;
+use App\Modules\Identity\Models\TenantMembership;
+use App\Modules\Identity\RolePermissions;
+use App\Modules\Inventory\Models\CostSnapshot;
+use App\Modules\Inventory\Models\Ingredient;
+use App\Modules\Inventory\Models\ModifierRecipeEffect;
+use App\Modules\Inventory\Models\RecipeVersionLine;
+use App\Modules\Inventory\Models\StockDeduction;
+use App\Modules\Inventory\Models\StockMovement;
+use App\Modules\Inventory\Models\StockShortage;
+use App\Modules\Ordering\Models\OrderItem;
+use App\Modules\Purchasing\Models\PurchasePriceHistory;
+use App\Support\BusinessDate;
+use Carbon\CarbonImmutable;
+use Illuminate\Auth\Access\AuthorizationException;
+use Illuminate\Database\Eloquent\Collection as EloquentCollection;
+use Illuminate\Database\QueryException;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Validation\ValidationException;
+
+/**
+ * Food-cost acceptance milestone (Phase 3 plan section 6).
+ *
+ * One branch, one business-date range. The report is built
+ * from issued financial records and the append-only stock
+ * ledger only — never from mutable batch caches — so the
+ * physical reconciliation identity holds by classification:
+ *
+ *   opening + purchases + other receipts − supplier returns
+ *   − actual cost − transfers out + transfers in
+ *   ± approved count adjustments = closing
+ *
+ * Classification rules that keep the identity exact:
+ *  - actual cost = deduction + shortage-resolution + waste
+ *    + spoilage (expiry write-offs are spoilage, counted
+ *    once) + valuation adjustments. A consumed supplier
+ *    return's variance is a negative valuation expense and
+ *    the return line carries the full credit, so the pair
+ *    nets to the physical stock that left. A transfer-cancel
+ *    rounding adjustment is consumption expense, never
+ *    transfer income/loss.
+ *  - count adjustments are their own reconciling line,
+ *    never consumption cost.
+ *  - unresolved shortages are a management estimate at
+ *    reference cost, reported separately from physical
+ *    actual cost (plan 4.0).
+ *  - unknown-cost movements (null cost) make the affected
+ *    totals incomplete (null), never known zero; missing
+ *    recipes and missing reference costs do the same for
+ *    theoretical cost. Percentages are not presented
+ *    against zero/negative net food sales or incomplete
+ *    actual cost.
+ *
+ * Reference cost is the weighted-average closing-stock cost
+ * at period end (price-history as-of fallback when closing
+ * stock is zero), or the immutable cost snapshot when the
+ * period has been closed.
+ */
+class FoodCostReportService
+{
+    /** Movement types whose cost is recorded consumption. */
+    private const ACTUAL_TYPES = ['deduction', 'shortage_resolution', 'waste', 'spoilage', 'valuation_adjustment'];
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function report(TenantMembership $actor, Branch $branch, string $from, string $to): array
+    {
+        $this->authorize($actor, $branch);
+        [$from, $to] = $this->validateRange($from, $to);
+
+        return $this->consistentRead(fn () => $this->buildReport($branch, $from, $to));
+    }
+
+    /**
+     * Close a period: snapshot every tenant ingredient's
+     * reference cost for this branch/period. Idempotent —
+     * a second close returns the existing snapshots, and
+     * concurrent closes produce exactly one set (branch row
+     * lock plus the period unique index).
+     *
+     * @return EloquentCollection<int, CostSnapshot>
+     */
+    public function closePeriod(TenantMembership $actor, Branch $branch, string $from, string $to): EloquentCollection
+    {
+        $this->authorize($actor, $branch);
+        if (! in_array($actor->role, ['owner', 'manager'], true)) {
+            // Accountant access is read-only (plan 10.4);
+            // closing writes historical evidence.
+            throw new AuthorizationException('Closing a food-cost period requires an owner or manager.');
+        }
+        [$from, $to] = $this->validateRange($from, $to);
+
+        try {
+            return DB::transaction(function () use ($actor, $branch, $from, $to) {
+                Branch::withoutTenantScope()->whereKey($branch->id)->lockForUpdate()->firstOrFail();
+
+                $existing = $this->snapshots($branch, $from, $to);
+                if ($existing->isNotEmpty()) {
+                    return $existing;
+                }
+
+                $rows = $this->movementRows($branch, $from, $to);
+                $ingredients = Ingredient::withoutTenantScope()
+                    ->where('tenant_id', $branch->tenant_id)
+                    ->orderBy('id')
+                    ->get();
+
+                $created = new EloquentCollection;
+                foreach ($ingredients as $ingredient) {
+                    $row = $rows[$ingredient->id] ?? $this->emptyRow($ingredient->id);
+                    $created->push(CostSnapshot::create([
+                        'tenant_id' => $branch->tenant_id,
+                        'branch_id' => $branch->id,
+                        'ingredient_id' => $ingredient->id,
+                        'period_start' => $from,
+                        'period_end' => $to,
+                        'reference_cost_micro' => $this->liveReferenceCostMicro($branch, $to, $row),
+                        'closing_quantity_milli' => $this->toInt($row['closing_quantity_milli']),
+                        'closing_value_paisa' => $row['unknown_movements'] > 0
+                            ? null
+                            : $this->toInt($row['closing_value_paisa']),
+                        'closed_by_membership_id' => $actor->id,
+                        'computed_at' => now(),
+                    ]));
+                }
+
+                return $created;
+            });
+        } catch (QueryException $e) {
+            // A concurrent close committed first and this
+            // transaction hit the period unique index: the
+            // period is closed, return the winning set.
+            $existing = $this->snapshots($branch, $from, $to);
+            if ($existing->isNotEmpty()) {
+                return $existing;
+            }
+            throw $e;
+        }
+    }
+
+    /** @return array<string, mixed> */
+    private function buildReport(Branch $branch, string $from, string $to): array
+    {
+        $rows = $this->movementRows($branch, $from, $to);
+        $snapshots = $this->snapshots($branch, $from, $to)->keyBy('ingredient_id');
+        $theoretical = $this->theoreticalQuantities($branch, $from, $to);
+        $shortages = $this->unresolvedShortages($branch, $to);
+
+        // Ingredient universe: anything with movements, a
+        // theoretical requirement, an unresolved shortage or
+        // a snapshot. A required ingredient with no stock
+        // history must still appear (missing reference).
+        $ingredientIds = array_unique(array_merge(
+            array_keys($rows),
+            array_keys($theoretical['quantities']),
+            array_keys($shortages),
+            $snapshots->keys()->all(),
+        ));
+        sort($ingredientIds);
+        $ingredients = Ingredient::withoutTenantScope()
+            ->where('tenant_id', $branch->tenant_id)
+            ->whereIn('id', $ingredientIds)
+            ->get()
+            ->keyBy('id');
+
+        $missingReference = [];
+        $theoreticalNumerator = '0'; // paisa x 10^13, exact
+        $theoreticalKnown = $theoretical['no_recipe_item_count'] === 0
+            && $theoretical['served_without_deduction_count'] === 0;
+        $priceVarianceNumerator = '0';
+        $priceVarianceKnown = true;
+        $shortageEstimateNumerator = '0';
+        $shortageEstimateKnown = true;
+
+        foreach ($ingredientIds as $ingredientId) {
+            $row = $rows[$ingredientId] ?? $this->emptyRow($ingredientId);
+            $ingredient = $ingredients->get($ingredientId);
+            $row['name_en'] = $ingredient?->name_en;
+            $row['canonical_unit'] = $ingredient?->canonical_unit;
+
+            $snapshot = $snapshots->get($ingredientId);
+            if ($snapshots->isNotEmpty()) {
+                // Closed period: only snapshot references are
+                // authoritative. An ingredient created after
+                // the close has none — incomplete, not live.
+                $reference = $snapshot?->reference_cost_micro;
+            } else {
+                $reference = $this->liveReferenceCostMicro($branch, $to, $row);
+            }
+            $row['reference_cost_micro'] = $reference;
+
+            $requiredNumerator = $theoretical['quantities'][$ingredientId] ?? '0';
+            $row['theoretical_quantity_milli'] = $this->decimalMilli($requiredNumerator);
+            if (bccomp($requiredNumerator, '0') > 0) {
+                if ($reference === null) {
+                    $missingReference[] = $ingredientId;
+                    $theoreticalKnown = false;
+                    $row['theoretical_cost_paisa'] = null;
+                } else {
+                    $costNumerator = bcmul($requiredNumerator, (string) $reference);
+                    $theoreticalNumerator = bcadd($theoreticalNumerator, $costNumerator);
+                    $row['theoretical_cost_paisa'] = $this->roundHalfUpDivInt($costNumerator, '10000000000000');
+                }
+            } else {
+                $row['theoretical_cost_paisa'] = 0;
+            }
+
+            // Price variance: actual served quantity valued at
+            // reference vs what the batches actually cost.
+            if (bccomp($row['served_quantity_milli'], '0') > 0 || bccomp($row['deduction_cost_paisa'], '0') !== 0) {
+                if ($reference === null || $row['unknown_actual_movements'] > 0) {
+                    $priceVarianceKnown = false;
+                    if ($reference === null && ! in_array($ingredientId, $missingReference, true)) {
+                        $missingReference[] = $ingredientId;
+                    }
+                } else {
+                    $atReference = bcmul(
+                        bcmul($row['served_quantity_milli'], '10000'),
+                        (string) $reference,
+                    );
+                    $actualNumerator = bcmul($row['served_cost_paisa'], '10000000000000');
+                    $priceVarianceNumerator = bcadd(
+                        $priceVarianceNumerator,
+                        bcsub($actualNumerator, $atReference),
+                    );
+                }
+            }
+
+            $shortageQty = $shortages[$ingredientId] ?? '0';
+            $row['unresolved_shortage_quantity_milli'] = $this->toInt($shortageQty);
+            if (bccomp($shortageQty, '0') > 0) {
+                if ($reference === null) {
+                    $shortageEstimateKnown = false;
+                    if (! in_array($ingredientId, $missingReference, true)) {
+                        $missingReference[] = $ingredientId;
+                    }
+                } else {
+                    $shortageEstimateNumerator = bcadd(
+                        $shortageEstimateNumerator,
+                        bcmul(bcmul($shortageQty, '10000'), (string) $reference),
+                    );
+                }
+            }
+
+            $rows[$ingredientId] = $this->presentRow($row);
+        }
+        ksort($rows);
+
+        $totals = $this->totals($rows);
+        $sales = $this->sales($branch, $from, $to, $theoretical['no_recipe_item_ids']);
+
+        $actualKnown = $totals['unknown_actual_movements'] === 0;
+        $actualCost = $actualKnown ? $totals['known_actual_cost_paisa'] : null;
+        $theoreticalCost = $theoreticalKnown
+            ? $this->roundHalfUpDivInt($theoreticalNumerator, '10000000000000')
+            : null;
+        $variance = $actualCost !== null && $theoreticalCost !== null
+            ? $actualCost - $theoreticalCost
+            : null;
+        $priceVariance = $variance !== null && $priceVarianceKnown
+            ? $this->roundHalfUpDivInt($priceVarianceNumerator, '10000000000000')
+            : null;
+        // Usage is the exact residual so price + usage always
+        // reconciles to the paisa (waste, spoilage, quantity
+        // differences and rounding live here).
+        $usageVariance = $variance !== null && $priceVariance !== null
+            ? $variance - $priceVariance
+            : null;
+        $shortageEstimate = $shortageEstimateKnown
+            ? $this->roundHalfUpDivInt($shortageEstimateNumerator, '10000000000000')
+            : null;
+
+        $netSales = $sales['net_food_sales_paisa'];
+        $percentageStatus = match (true) {
+            $netSales === 0 => 'n/a — no net food sales',
+            $netSales < 0 => 'n/a — net refunds exceed sales',
+            default => 'ok',
+        };
+        $actualPercentage = $netSales > 0 && $actualCost !== null
+            && $theoretical['no_recipe_item_count'] === 0
+            ? $this->percent($actualCost, $netSales)
+            : null;
+        $theoreticalPercentage = $netSales > 0 && $theoreticalCost !== null
+            ? $this->percent($theoreticalCost, $netSales)
+            : null;
+
+        $incompleteReasons = [];
+        if ($theoretical['no_recipe_item_count'] > 0) {
+            $incompleteReasons[] = 'no_recipe';
+        }
+        if ($theoretical['served_without_deduction_count'] > 0) {
+            $incompleteReasons[] = 'served_without_deduction';
+        }
+        if ($missingReference !== []) {
+            $incompleteReasons[] = 'missing_reference_cost';
+        }
+        if ($totals['unknown_movements'] > 0) {
+            $incompleteReasons[] = 'unknown_cost_movements';
+        }
+
+        $inTransit = $this->inTransit($branch, $to);
+        $identityHolds = null;
+        if ($totals['unknown_movements'] === 0 && $actualCost !== null) {
+            $computed = $totals['opening_value_paisa']
+                + $totals['purchases_value_paisa']
+                + $totals['other_receipts_value_paisa']
+                - $totals['supplier_returns_value_paisa']
+                - $actualCost
+                - $totals['transfers_out_value_paisa']
+                + $totals['transfers_in_value_paisa']
+                + $totals['count_adjustments_value_paisa'];
+            $identityHolds = $computed === $totals['closing_value_paisa'];
+        }
+
+        return [
+            'branch_id' => $branch->id,
+            'period_start' => $from,
+            'period_end' => $to,
+            'sales' => $sales,
+            'costs' => [
+                'theoretical_cost_paisa' => $theoreticalCost,
+                'known_theoretical_cost_paisa' => $this->roundHalfUpDivInt($theoreticalNumerator, '10000000000000'),
+                'deduction_cost_paisa' => $totals['deduction_cost_paisa'],
+                'shortage_resolution_cost_paisa' => $totals['shortage_resolution_cost_paisa'],
+                'waste_cost_paisa' => $totals['waste_cost_paisa'],
+                'spoilage_cost_paisa' => $totals['spoilage_cost_paisa'],
+                'expiry_spoilage_cost_paisa' => $totals['expiry_spoilage_cost_paisa'],
+                'valuation_adjustment_expense_paisa' => $totals['valuation_adjustment_expense_paisa'],
+                'known_actual_cost_paisa' => $totals['known_actual_cost_paisa'],
+                'actual_cost_paisa' => $actualCost,
+                'variance_paisa' => $variance,
+                'price_variance_paisa' => $priceVariance,
+                'usage_variance_paisa' => $usageVariance,
+                'management_actual_cost_paisa' => $actualCost !== null && $shortageEstimate !== null
+                    ? $actualCost + $shortageEstimate
+                    : null,
+            ],
+            'percentages' => [
+                'actual' => $actualPercentage,
+                'theoretical' => $theoreticalPercentage,
+                'status' => $percentageStatus,
+            ],
+            'shortages' => [
+                'unresolved_quantity_milli' => $totals['unresolved_shortage_quantity_milli'],
+                'estimate_paisa' => $shortageEstimate,
+            ],
+            'reconciliation' => [
+                'opening_value_paisa' => $totals['unknown_opening_movements'] > 0 ? null : $totals['opening_value_paisa'],
+                'purchases_value_paisa' => $totals['purchases_value_paisa'],
+                'other_receipts_value_paisa' => $totals['other_receipts_value_paisa'],
+                'supplier_returns_value_paisa' => $totals['supplier_returns_value_paisa'],
+                'actual_cost_paisa' => $actualCost,
+                'transfers_out_value_paisa' => $totals['transfers_out_value_paisa'],
+                'transfers_in_value_paisa' => $totals['transfers_in_value_paisa'],
+                'count_adjustments_value_paisa' => $totals['count_adjustments_value_paisa'],
+                'closing_value_paisa' => $totals['unknown_movements'] > 0 ? null : $totals['closing_value_paisa'],
+                'in_transit_quantity_milli' => $inTransit['quantity_milli'],
+                'in_transit_value_paisa' => $inTransit['value_paisa'],
+                'identity_holds' => $identityHolds,
+            ],
+            'coverage' => [
+                'complete' => $incompleteReasons === [],
+                'incomplete_reasons' => $incompleteReasons,
+                'missing_reference_ingredient_ids' => $missingReference,
+                'no_recipe_item_count' => $theoretical['no_recipe_item_count'],
+                'served_without_deduction_count' => $theoretical['served_without_deduction_count'],
+                'unknown_cost_movement_count' => $totals['unknown_movements'],
+            ],
+            'snapshot' => [
+                'used' => $snapshots->isNotEmpty(),
+                'computed_at' => $snapshots->first()?->computed_at?->toIso8601String(),
+            ],
+            'ingredients' => $rows,
+        ];
+    }
+
+    /**
+     * Per-ingredient ledger aggregation up to period end.
+     * Values are bcmath strings until presentation.
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    private function movementRows(Branch $branch, string $from, string $to): array
+    {
+        $movements = StockMovement::withoutTenantScope()
+            ->where('stock_movements.tenant_id', $branch->tenant_id)
+            ->where('stock_movements.branch_id', $branch->id)
+            ->where('stock_movements.business_date', '<', CarbonImmutable::parse($to)->addDay()->toDateString())
+            ->leftJoin('stock_batches', 'stock_batches.id', '=', 'stock_movements.batch_id')
+            ->orderBy('stock_movements.business_date')
+            ->orderBy('stock_movements.id')
+            ->get([
+                'stock_movements.*',
+                'stock_batches.source_type as batch_source_type',
+            ]);
+
+        $rows = [];
+        foreach ($movements as $movement) {
+            $ingredientId = (int) $movement->ingredient_id;
+            $rows[$ingredientId] ??= $this->emptyRow($ingredientId);
+            $row = &$rows[$ingredientId];
+            $quantity = (string) $movement->quantity_milli;
+            $cost = $movement->cost_paisa === null ? null : (string) $movement->cost_paisa;
+            $inPeriod = substr((string) $movement->business_date, 0, 10) >= $from;
+
+            if ($movement->type === 'shortage') {
+                // Management demand estimate, never physical
+                // stock or value (plan 4.0).
+                if ($inPeriod) {
+                    $row['shortage_quantity_milli'] = bcadd(
+                        $row['shortage_quantity_milli'],
+                        bcsub('0', $quantity),
+                    );
+                }
+                unset($row);
+
+                continue;
+            }
+
+            if ($cost === null) {
+                $row['unknown_movements']++;
+                if (! $inPeriod) {
+                    $row['unknown_opening_movements']++;
+                }
+                if ($inPeriod && in_array($movement->type, self::ACTUAL_TYPES, true)) {
+                    $row['unknown_actual_movements']++;
+                }
+            }
+            $knownCost = $cost ?? '0';
+
+            $row['closing_quantity_milli'] = bcadd($row['closing_quantity_milli'], $quantity);
+            // A consumed supplier return's variance movement
+            // is a cost offset, not stock value: the physical
+            // stock already left through consumption/return.
+            // Transfer-cancel rounding, by contrast, restores
+            // batch valuation and does move closing value.
+            $stockValueCost = $movement->type === 'valuation_adjustment'
+                && $movement->reason === 'supplier_return_consumed'
+                ? '0'
+                : $knownCost;
+            $row['closing_value_paisa'] = bcadd($row['closing_value_paisa'], $stockValueCost);
+
+            if (! $inPeriod) {
+                $row['opening_quantity_milli'] = bcadd($row['opening_quantity_milli'], $quantity);
+                $row['opening_value_paisa'] = bcadd($row['opening_value_paisa'], $stockValueCost);
+                unset($row);
+
+                continue;
+            }
+
+            switch ($movement->type) {
+                case 'receipt':
+                    if ($movement->getAttribute('batch_source_type') === 'purchase') {
+                        $row['purchases_quantity_milli'] = bcadd($row['purchases_quantity_milli'], $quantity);
+                        $row['purchases_value_paisa'] = bcadd($row['purchases_value_paisa'], $knownCost);
+                    } else {
+                        $row['other_receipts_quantity_milli'] = bcadd($row['other_receipts_quantity_milli'], $quantity);
+                        $row['other_receipts_value_paisa'] = bcadd($row['other_receipts_value_paisa'], $knownCost);
+                    }
+                    break;
+                case 'return':
+                    $row['supplier_returns_value_paisa'] = bcsub($row['supplier_returns_value_paisa'], $knownCost);
+                    break;
+                case 'deduction':
+                case 'shortage_resolution':
+                    $key = $movement->type === 'deduction' ? 'deduction_cost_paisa' : 'shortage_resolution_cost_paisa';
+                    $row[$key] = bcsub($row[$key], $knownCost);
+                    $row['served_quantity_milli'] = bcsub($row['served_quantity_milli'], $quantity);
+                    $row['served_cost_paisa'] = bcsub($row['served_cost_paisa'], $knownCost);
+                    break;
+                case 'waste':
+                    $row['waste_cost_paisa'] = bcsub($row['waste_cost_paisa'], $knownCost);
+                    break;
+                case 'spoilage':
+                    $row['spoilage_cost_paisa'] = bcsub($row['spoilage_cost_paisa'], $knownCost);
+                    if ($movement->reason === 'expiry') {
+                        $row['expiry_spoilage_cost_paisa'] = bcsub($row['expiry_spoilage_cost_paisa'], $knownCost);
+                    }
+                    break;
+                case 'valuation_adjustment':
+                    // Consumed-return variance carries a
+                    // negative movement cost and reduces
+                    // expense by that amount; transfer-cancel
+                    // rounding is the opposite sign (its
+                    // movement restores stock value).
+                    $row['valuation_adjustment_expense_paisa'] = $movement->reason === 'supplier_return_consumed'
+                        ? bcadd($row['valuation_adjustment_expense_paisa'], $knownCost)
+                        : bcsub($row['valuation_adjustment_expense_paisa'], $knownCost);
+                    if ($movement->reason === 'supplier_return_consumed') {
+                        // The return line carries the full
+                        // credit; the negative expense above
+                        // keeps actual cost physical.
+                        $row['supplier_returns_value_paisa'] = bcsub($row['supplier_returns_value_paisa'], $knownCost);
+                    }
+                    break;
+                case 'transfer_out':
+                    $row['transfers_out_quantity_milli'] = bcsub($row['transfers_out_quantity_milli'], $quantity);
+                    $row['transfers_out_value_paisa'] = bcsub($row['transfers_out_value_paisa'], $knownCost);
+                    break;
+                case 'transfer_in':
+                    $row['transfers_in_quantity_milli'] = bcadd($row['transfers_in_quantity_milli'], $quantity);
+                    $row['transfers_in_value_paisa'] = bcadd($row['transfers_in_value_paisa'], $knownCost);
+                    break;
+                case 'count_variance':
+                    $row['count_adjustment_quantity_milli'] = bcadd($row['count_adjustment_quantity_milli'], $quantity);
+                    $row['count_adjustment_value_paisa'] = bcadd($row['count_adjustment_value_paisa'], $knownCost);
+                    break;
+                default:
+                    // Unknown future movement type: it still
+                    // moved closing stock above, so flag the
+                    // report incomplete rather than guessing
+                    // its classification.
+                    $row['unknown_movements']++;
+                    break;
+            }
+            unset($row);
+        }
+
+        return $rows;
+    }
+
+    /** @return array<string, mixed> */
+    private function emptyRow(int $ingredientId): array
+    {
+        return [
+            'ingredient_id' => $ingredientId,
+            'name_en' => null,
+            'canonical_unit' => null,
+            'opening_quantity_milli' => '0',
+            'opening_value_paisa' => '0',
+            'purchases_quantity_milli' => '0',
+            'purchases_value_paisa' => '0',
+            'other_receipts_quantity_milli' => '0',
+            'other_receipts_value_paisa' => '0',
+            'supplier_returns_value_paisa' => '0',
+            'deduction_cost_paisa' => '0',
+            'shortage_resolution_cost_paisa' => '0',
+            'waste_cost_paisa' => '0',
+            'spoilage_cost_paisa' => '0',
+            'expiry_spoilage_cost_paisa' => '0',
+            'valuation_adjustment_expense_paisa' => '0',
+            'served_quantity_milli' => '0',
+            'served_cost_paisa' => '0',
+            'shortage_quantity_milli' => '0',
+            'transfers_out_quantity_milli' => '0',
+            'transfers_out_value_paisa' => '0',
+            'transfers_in_quantity_milli' => '0',
+            'transfers_in_value_paisa' => '0',
+            'count_adjustment_quantity_milli' => '0',
+            'count_adjustment_value_paisa' => '0',
+            'closing_quantity_milli' => '0',
+            'closing_value_paisa' => '0',
+            'unknown_movements' => 0,
+            'unknown_opening_movements' => 0,
+            'unknown_actual_movements' => 0,
+            'reference_cost_micro' => null,
+            'theoretical_quantity_milli' => '0',
+            'theoretical_cost_paisa' => 0,
+            'unresolved_shortage_quantity_milli' => 0,
+        ];
+    }
+
+    /**
+     * Convert a bcmath row to presentation ints; actual and
+     * closing values become null when unknown-cost movements
+     * contaminate them.
+     *
+     * @param  array<string, mixed>  $row
+     * @return array<string, mixed>
+     */
+    private function presentRow(array $row): array
+    {
+        $knownActual = bcadd(
+            bcadd($row['deduction_cost_paisa'], $row['shortage_resolution_cost_paisa']),
+            bcadd(
+                bcadd($row['waste_cost_paisa'], $row['spoilage_cost_paisa']),
+                $row['valuation_adjustment_expense_paisa'],
+            ),
+        );
+
+        $intKeys = [
+            'opening_quantity_milli', 'purchases_quantity_milli', 'purchases_value_paisa',
+            'other_receipts_quantity_milli', 'other_receipts_value_paisa',
+            'supplier_returns_value_paisa', 'deduction_cost_paisa',
+            'shortage_resolution_cost_paisa', 'waste_cost_paisa', 'spoilage_cost_paisa',
+            'expiry_spoilage_cost_paisa', 'valuation_adjustment_expense_paisa',
+            'served_quantity_milli', 'served_cost_paisa', 'shortage_quantity_milli',
+            'transfers_out_quantity_milli', 'transfers_out_value_paisa',
+            'transfers_in_quantity_milli', 'transfers_in_value_paisa',
+            'count_adjustment_quantity_milli', 'count_adjustment_value_paisa',
+            'closing_quantity_milli',
+        ];
+        foreach ($intKeys as $key) {
+            $row[$key] = $this->toInt($row[$key]);
+        }
+        $row['known_opening_value_paisa'] = $this->toInt($row['opening_value_paisa']);
+        $row['opening_value_paisa'] = $row['unknown_opening_movements'] > 0
+            ? null
+            : $row['known_opening_value_paisa'];
+        $row['known_actual_cost_paisa'] = $this->toInt($knownActual);
+        $row['actual_cost_paisa'] = $row['unknown_actual_movements'] > 0
+            ? null
+            : $this->toInt($knownActual);
+        // Keep the known closing value for identity checks in
+        // totals even when presentation is null.
+        $row['known_closing_value_paisa'] = $this->toInt($row['closing_value_paisa']);
+        $row['closing_value_paisa'] = $row['unknown_movements'] > 0
+            ? null
+            : $row['known_closing_value_paisa'];
+
+        return $row;
+    }
+
+    /**
+     * @param  array<int, array<string, mixed>>  $rows
+     * @return array<string, int>
+     */
+    private function totals(array $rows): array
+    {
+        $keys = [
+            'purchases_value_paisa', 'other_receipts_value_paisa', 'supplier_returns_value_paisa',
+            'deduction_cost_paisa', 'shortage_resolution_cost_paisa', 'waste_cost_paisa',
+            'spoilage_cost_paisa', 'expiry_spoilage_cost_paisa',
+            'valuation_adjustment_expense_paisa', 'known_actual_cost_paisa',
+            'transfers_out_value_paisa', 'transfers_in_value_paisa',
+            'count_adjustment_value_paisa', 'unresolved_shortage_quantity_milli',
+            'unknown_movements', 'unknown_opening_movements', 'unknown_actual_movements',
+        ];
+        $totals = array_fill_keys($keys, 0);
+        $totals['opening_value_paisa'] = 0;
+        $totals['closing_value_paisa'] = 0;
+        foreach ($rows as $row) {
+            foreach ($keys as $key) {
+                $totals[$key] = $this->toInt(bcadd((string) $totals[$key], (string) $row[$key]));
+            }
+            // Opening/closing presentation may be null; totals
+            // use the known sums and are nulled by the caller
+            // when unknown movements exist.
+            $totals['closing_value_paisa'] = $this->toInt(bcadd(
+                (string) $totals['closing_value_paisa'],
+                (string) $row['known_closing_value_paisa'],
+            ));
+            $totals['opening_value_paisa'] = $this->toInt(bcadd(
+                (string) $totals['opening_value_paisa'],
+                (string) $row['known_opening_value_paisa'],
+            ));
+        }
+        $totals['count_adjustments_value_paisa'] = $totals['count_adjustment_value_paisa'];
+
+        return $totals;
+    }
+
+    /**
+     * Exact theoretical quantities per ingredient for items
+     * served in the period: numerator over 10,000 milli-units
+     * (wastage basis points stay exact; rounding happens
+     * once, after aggregation — Fixture C).
+     *
+     * @return array{quantities: array<int, string>, no_recipe_item_count: int, no_recipe_item_ids: list<int>, served_without_deduction_count: int}
+     */
+    private function theoreticalQuantities(Branch $branch, string $from, string $to): array
+    {
+        $deductions = StockDeduction::withoutTenantScope()
+            ->where('tenant_id', $branch->tenant_id)
+            ->where('branch_id', $branch->id)
+            ->whereNotNull('posted_at')
+            ->where('posted_at', '>=', CarbonImmutable::parse($from)->subDays(2))
+            ->where('posted_at', '<', CarbonImmutable::parse($to)->addDays(3))
+            ->with('orderItem.modifiers')
+            ->get()
+            ->filter(fn (StockDeduction $d) => $this->businessDateInRange($branch, $d->posted_at, $from, $to));
+
+        $quantities = [];
+        $noRecipeItemIds = [];
+        foreach ($deductions as $deduction) {
+            $item = $deduction->orderItem;
+            if ($item === null || $deduction->recipe_version_id === null) {
+                if ($item !== null) {
+                    $noRecipeItemIds[] = $item->id;
+                }
+
+                continue;
+            }
+            $required = [];
+            $lines = RecipeVersionLine::withoutTenantScope()
+                ->where('recipe_version_id', $deduction->recipe_version_id)
+                ->get();
+            foreach ($lines as $line) {
+                $numerator = bcmul(
+                    bcmul((string) $line->quantity_milli, (string) $item->qty),
+                    (string) (10000 + $line->wastage_bp),
+                );
+                $required[$line->ingredient_id] = bcadd($required[$line->ingredient_id] ?? '0', $numerator);
+            }
+            $modifierIds = $item->modifiers->pluck('modifier_id')->filter()->all();
+            if ($modifierIds !== []) {
+                $effects = ModifierRecipeEffect::withoutTenantScope()
+                    ->where('recipe_version_id', $deduction->recipe_version_id)
+                    ->whereIn('modifier_id', $modifierIds)
+                    ->get();
+                foreach ($effects as $effect) {
+                    $delta = bcmul(
+                        bcmul((string) $effect->quantity_milli, (string) $item->qty),
+                        '10000',
+                    );
+                    if ($effect->effect_type !== 'add') {
+                        $delta = '-'.$delta;
+                    }
+                    $required[$effect->ingredient_id] = bcadd($required[$effect->ingredient_id] ?? '0', $delta);
+                }
+            }
+            foreach ($required as $ingredientId => $numerator) {
+                // Net modifier effects clamp at zero once per
+                // item, matching the deduction engine.
+                if (bccomp($numerator, '0') > 0) {
+                    $quantities[$ingredientId] = bcadd($quantities[$ingredientId] ?? '0', $numerator);
+                }
+            }
+        }
+
+        // Served items with no deduction row at all (served
+        // before the stock engine): cost unknown, flagged.
+        $servedWithout = OrderItem::withoutTenantScope()
+            ->where('order_items.tenant_id', $branch->tenant_id)
+            ->join('orders', 'orders.id', '=', 'order_items.order_id')
+            ->where('orders.branch_id', $branch->id)
+            ->where('order_items.fulfilment_status', 'served')
+            ->whereNotNull('order_items.served_at')
+            ->where('order_items.served_at', '>=', CarbonImmutable::parse($from)->subDays(2))
+            ->where('order_items.served_at', '<', CarbonImmutable::parse($to)->addDays(3))
+            ->whereNotExists(fn ($q) => $q->select(DB::raw(1))
+                ->from('stock_deductions')
+                ->whereColumn('stock_deductions.order_item_id', 'order_items.id'))
+            ->get(['order_items.id', 'order_items.served_at'])
+            ->filter(fn ($item) => $this->businessDateInRange(
+                $branch,
+                CarbonImmutable::parse((string) $item->served_at),
+                $from,
+                $to,
+            ))
+            ->count();
+
+        return [
+            'quantities' => $quantities,
+            'no_recipe_item_count' => count($noRecipeItemIds),
+            'no_recipe_item_ids' => $noRecipeItemIds,
+            'served_without_deduction_count' => $servedWithout,
+        ];
+    }
+
+    /**
+     * Unresolved shortage quantity per ingredient as of
+     * period end (resolved after the period still counts).
+     *
+     * @return array<int, string>
+     */
+    private function unresolvedShortages(Branch $branch, string $to): array
+    {
+        $periodEnd = $this->periodEndInstant($branch, $to);
+        $shortages = StockShortage::withoutTenantScope()
+            ->where('tenant_id', $branch->tenant_id)
+            ->where('branch_id', $branch->id)
+            ->where('created_at', '<=', $periodEnd)
+            ->where(fn ($q) => $q->whereNull('resolved_at')->orWhere('resolved_at', '>', $periodEnd))
+            ->get(['ingredient_id', 'quantity_milli']);
+
+        $result = [];
+        foreach ($shortages as $shortage) {
+            $result[$shortage->ingredient_id] = bcadd(
+                $result[$shortage->ingredient_id] ?? '0',
+                (string) $shortage->quantity_milli,
+            );
+        }
+
+        return $result;
+    }
+
+    /**
+     * Net food sales and itemised sales-side figures.
+     * Refunds reduce sales on their refund business date;
+     * the food share of a refund is proportional to food net
+     * over invoice total (VAT/service/delivery excluded),
+     * allocated cumulatively per invoice so a full refund
+     * returns exactly the food net.
+     *
+     * @param  list<int>  $noRecipeItemIds
+     * @return array<string, int|null>
+     */
+    private function sales(Branch $branch, string $from, string $to, array $noRecipeItemIds): array
+    {
+        $invoices = Invoice::withoutTenantScope()
+            ->where('tenant_id', $branch->tenant_id)
+            ->where('branch_id', $branch->id)
+            ->where('business_date', '>=', $from)
+            ->where('business_date', '<', CarbonImmutable::parse($to)->addDay()->toDateString())
+            ->where('status', '!=', 'voided')
+            ->get();
+        $gross = (int) $invoices->sum('subtotal_minor');
+        $discounts = (int) $invoices->sum('discount_minor');
+
+        $refunds = Refund::withoutTenantScope()
+            ->where('tenant_id', $branch->tenant_id)
+            ->where('branch_id', $branch->id)
+            ->where('status', 'paid')
+            ->whereNotNull('paid_at')
+            ->where('paid_at', '<', CarbonImmutable::parse($to)->addDays(3))
+            ->orderBy('paid_at')
+            ->orderBy('id')
+            ->get();
+        $invoiceById = Invoice::withoutTenantScope()
+            ->whereIn('id', $refunds->pluck('invoice_id')->unique())
+            ->get()
+            ->keyBy('id');
+
+        $refundedFoodShare = 0;
+        $refundedItemCostNumerator = '0'; // paisa x 10^6
+        $refundedItemCostKnown = true;
+        $cumulativeByInvoice = [];
+        foreach ($refunds as $refund) {
+            $invoice = $invoiceById->get($refund->invoice_id);
+            if ($invoice === null || $invoice->status === 'voided' || $invoice->total_minor <= 0) {
+                continue;
+            }
+            $foodNet = max(0, (int) $invoice->subtotal_minor - (int) $invoice->discount_minor);
+            $before = $cumulativeByInvoice[$invoice->id] ?? 0;
+            $after = $before + (int) $refund->amount_minor;
+            $cumulativeByInvoice[$invoice->id] = $after;
+            if (! $this->businessDateInRange($branch, $refund->paid_at, $from, $to)) {
+                continue;
+            }
+            $shareBefore = $this->roundHalfUpDivInt(
+                bcmul((string) $before, (string) $foodNet),
+                (string) $invoice->total_minor,
+            );
+            $shareAfter = $this->roundHalfUpDivInt(
+                bcmul((string) $after, (string) $foodNet),
+                (string) $invoice->total_minor,
+            );
+            $share = $shareAfter - $shareBefore;
+            $refundedFoodShare += $share;
+
+            // Allocated refunded-item cost: the invoice's
+            // deduction cost in proportion to the refunded
+            // food share (refunds carry no item detail).
+            if ($share > 0 && $foodNet > 0) {
+                $itemIds = DB::table('invoice_lines')
+                    ->where('invoice_id', $invoice->id)
+                    ->whereNotNull('order_item_id')
+                    ->distinct()
+                    ->pluck('order_item_id');
+                $deductions = StockDeduction::withoutTenantScope()
+                    ->whereIn('order_item_id', $itemIds)
+                    ->get();
+                if ($deductions->contains(fn (StockDeduction $d) => $d->total_cost_paisa === null)) {
+                    $refundedItemCostKnown = false;
+                } else {
+                    $invoiceCost = (int) $deductions->sum('total_cost_paisa');
+                    $refundedItemCostNumerator = bcadd(
+                        $refundedItemCostNumerator,
+                        bcdiv(
+                            bcmul(bcmul((string) $invoiceCost, (string) $share), '1000000'),
+                            (string) $foodNet,
+                            0,
+                        ),
+                    );
+                }
+            }
+        }
+
+        // Complimentary items: every live invoice line for
+        // the item nets to zero; their deduction cost is
+        // itemised (cost with no sales).
+        $complimentaryCost = 0;
+        $complimentaryKnown = true;
+        $lineRows = DB::table('invoice_lines')
+            ->join('invoices', 'invoices.id', '=', 'invoice_lines.invoice_id')
+            ->where('invoices.tenant_id', $branch->tenant_id)
+            ->where('invoices.branch_id', $branch->id)
+            ->where('invoices.business_date', '>=', $from)
+            ->where('invoices.business_date', '<', CarbonImmutable::parse($to)->addDay()->toDateString())
+            ->where('invoices.status', '!=', 'voided')
+            ->whereNotNull('invoice_lines.order_item_id')
+            ->get([
+                'invoice_lines.order_item_id',
+                'invoice_lines.line_total_minor',
+                'invoice_lines.discount_minor',
+            ]);
+        $noRecipeRevenue = 0;
+        foreach ($lineRows as $line) {
+            if (in_array((int) $line->order_item_id, $noRecipeItemIds, true)) {
+                $noRecipeRevenue += max(0, (int) $line->line_total_minor - (int) $line->discount_minor);
+            }
+        }
+        foreach ($lineRows->groupBy('order_item_id') as $itemId => $lines) {
+            $net = $lines->sum(fn ($l) => (int) $l->line_total_minor - (int) $l->discount_minor);
+            if ($net > 0) {
+                continue;
+            }
+            $deduction = StockDeduction::withoutTenantScope()
+                ->where('order_item_id', $itemId)
+                ->first();
+            if ($deduction === null) {
+                continue;
+            }
+            if ($deduction->total_cost_paisa === null) {
+                $complimentaryKnown = false;
+            } else {
+                $complimentaryCost += (int) $deduction->total_cost_paisa;
+            }
+        }
+
+        return [
+            'gross_food_subtotal_paisa' => $gross,
+            'discounts_paisa' => $discounts,
+            'refunded_food_share_paisa' => $refundedFoodShare,
+            'net_food_sales_paisa' => $gross - $discounts - $refundedFoodShare,
+            'complimentary_item_cost_paisa' => $complimentaryKnown ? $complimentaryCost : null,
+            'refunded_item_cost_allocated_paisa' => $refundedItemCostKnown
+                ? $this->roundHalfUpDivInt($refundedItemCostNumerator, '1000000')
+                : null,
+            'no_recipe_revenue_paisa' => $noRecipeRevenue,
+        ];
+    }
+
+    /**
+     * Stock transferred out of this branch and not yet
+     * received (or cancel-reversed) anywhere at period end,
+     * from cumulative transfer movements per transfer.
+     *
+     * @return array{quantity_milli: int, value_paisa: int|null}
+     */
+    private function inTransit(Branch $branch, string $to): array
+    {
+        $movements = StockMovement::withoutTenantScope()
+            ->where('tenant_id', $branch->tenant_id)
+            ->whereIn('type', ['transfer_out', 'transfer_in'])
+            ->where('business_date', '<', CarbonImmutable::parse($to)->addDay()->toDateString())
+            ->get(['branch_id', 'ingredient_id', 'type', 'quantity_milli', 'cost_paisa', 'reference_id']);
+
+        $groups = [];
+        foreach ($movements as $movement) {
+            $key = $movement->reference_id.'|'.$movement->ingredient_id;
+            $groups[$key] ??= ['source_branch_id' => null, 'quantity' => '0', 'value' => '0', 'unknown' => false];
+            if ($movement->type === 'transfer_out') {
+                $groups[$key]['source_branch_id'] = (int) $movement->branch_id;
+            }
+            $groups[$key]['quantity'] = bcadd($groups[$key]['quantity'], (string) $movement->quantity_milli);
+            if ($movement->cost_paisa === null) {
+                $groups[$key]['unknown'] = true;
+            } else {
+                $groups[$key]['value'] = bcadd($groups[$key]['value'], (string) $movement->cost_paisa);
+            }
+        }
+
+        $quantity = '0';
+        $value = '0';
+        $unknown = false;
+        foreach ($groups as $group) {
+            if ($group['source_branch_id'] !== $branch->id || bccomp($group['quantity'], '0') >= 0) {
+                continue;
+            }
+            $quantity = bcsub($quantity, $group['quantity']);
+            $value = bcsub($value, $group['value']);
+            $unknown = $unknown || $group['unknown'];
+        }
+
+        return [
+            'quantity_milli' => $this->toInt($quantity),
+            'value_paisa' => $unknown ? null : $this->toInt($value),
+        ];
+    }
+
+    /**
+     * Weighted-average closing cost, or price-history as-of
+     * period end when nothing is on hand. Unknown-cost
+     * closing stock has no reference (never diluted).
+     *
+     * @param  array<string, mixed>  $row
+     */
+    private function liveReferenceCostMicro(Branch $branch, string $to, array $row): ?int
+    {
+        $closingQuantity = is_string($row['closing_quantity_milli'])
+            ? $row['closing_quantity_milli']
+            : (string) $row['closing_quantity_milli'];
+        if (bccomp($closingQuantity, '0') > 0) {
+            if ($row['unknown_movements'] > 0) {
+                return null;
+            }
+            $closingValue = is_string($row['closing_value_paisa'])
+                ? $row['closing_value_paisa']
+                : (string) ($row['known_closing_value_paisa'] ?? $row['closing_value_paisa']);
+            if (bccomp($closingValue, '0') < 0) {
+                return null;
+            }
+
+            return $this->roundHalfUpDivInt(
+                bcmul($closingValue, '1000000000'),
+                $closingQuantity,
+            );
+        }
+        if (bccomp($closingQuantity, '0') < 0) {
+            return null;
+        }
+
+        $history = PurchasePriceHistory::withoutTenantScope()
+            ->where('tenant_id', $branch->tenant_id)
+            ->where('ingredient_id', $row['ingredient_id'])
+            ->where('effective_at', '<=', $this->periodEndInstant($branch, $to))
+            ->orderByDesc('effective_at')
+            ->orderByDesc('id')
+            ->first();
+
+        return $history?->unit_cost_micro;
+    }
+
+    /** @return EloquentCollection<int, CostSnapshot> */
+    private function snapshots(Branch $branch, string $from, string $to): EloquentCollection
+    {
+        return CostSnapshot::withoutTenantScope()
+            ->where('tenant_id', $branch->tenant_id)
+            ->where('branch_id', $branch->id)
+            ->where('period_start', $from)
+            ->where('period_end', $to)
+            ->orderBy('ingredient_id')
+            ->get();
+    }
+
+    private function authorize(TenantMembership $actor, Branch $branch): void
+    {
+        if ($actor->tenant_id !== $branch->tenant_id
+            || ! RolePermissions::allows($actor, 'reports.foodcost.view')
+            || ($actor->branch_id !== null && (int) $actor->branch_id !== $branch->id)) {
+            throw new AuthorizationException('Food-cost reports require owner, manager or accountant access to this branch.');
+        }
+    }
+
+    /** @return array{0: string, 1: string} */
+    private function validateRange(string $from, string $to): array
+    {
+        foreach ([$from, $to] as $date) {
+            $parsed = CarbonImmutable::createFromFormat('Y-m-d', $date);
+            if ($parsed === null || $parsed->toDateString() !== $date) {
+                throw ValidationException::withMessages([
+                    'period' => 'Food-cost period dates must be Y-m-d business dates.',
+                ]);
+            }
+        }
+        if ($from > $to) {
+            throw ValidationException::withMessages([
+                'period' => 'Food-cost period start must not be after its end.',
+            ]);
+        }
+        if (CarbonImmutable::parse($from)->diffInDays(CarbonImmutable::parse($to)) > 366) {
+            throw ValidationException::withMessages([
+                'period' => 'Food-cost period must not exceed 367 business dates.',
+            ]);
+        }
+
+        return [$from, $to];
+    }
+
+    /**
+     * Read the whole report from one database snapshot on
+     * PostgreSQL so a concurrent movement cannot tear the
+     * figures; SQLite serialises writers already.
+     */
+    private function consistentRead(callable $callback): mixed
+    {
+        if (DB::transactionLevel() > 0) {
+            return $callback();
+        }
+
+        return DB::transaction(function () use ($callback) {
+            if (DB::connection()->getDriverName() === 'pgsql') {
+                DB::statement('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+            }
+
+            return $callback();
+        });
+    }
+
+    private function businessDateInRange(Branch $branch, mixed $at, string $from, string $to): bool
+    {
+        if ($at === null) {
+            return false;
+        }
+        $date = BusinessDate::forBranch(
+            $branch,
+            $at instanceof CarbonImmutable ? $at : CarbonImmutable::parse((string) $at),
+        );
+
+        return $date >= $from && $date <= $to;
+    }
+
+    /** End of the business date: next calendar day at cutoff, UTC. */
+    private function periodEndInstant(Branch $branch, string $to): CarbonImmutable
+    {
+        $tz = $branch->timezone ?: 'Asia/Dhaka';
+        $cutoff = substr($branch->business_day_cutoff ?: '04:00', 0, 5);
+
+        return CarbonImmutable::parse($to.' '.$cutoff, $tz)->addDay()->utc();
+    }
+
+    /** Signed round-half-up division with bcmath, capped to int64. */
+    private function roundHalfUpDivInt(string $numerator, string $denominator): int
+    {
+        $negative = bccomp($numerator, '0') < 0;
+        $absolute = $negative ? bcsub('0', $numerator) : $numerator;
+        $quotient = bcdiv($absolute, $denominator, 0);
+        $remainder = bcmod($absolute, $denominator);
+        if (bccomp(bcmul($remainder, '2'), $denominator) >= 0) {
+            $quotient = bcadd($quotient, '1');
+        }
+
+        return $this->toInt($negative ? '-'.$quotient : $quotient);
+    }
+
+    private function percent(int $cost, int $netSales): string
+    {
+        $hundredths = $this->roundHalfUpDivInt(
+            bcmul((string) $cost, '10000'),
+            (string) $netSales,
+        );
+        $sign = $hundredths < 0 ? '-' : '';
+        $absolute = abs($hundredths);
+
+        return $sign.intdiv($absolute, 100).'.'.str_pad((string) ($absolute % 100), 2, '0', STR_PAD_LEFT);
+    }
+
+    /** Exact milli quantity from a numerator over 10,000. */
+    private function decimalMilli(string $numerator): string
+    {
+        $whole = bcdiv($numerator, '10000', 0);
+        $remainder = (int) bcmod($numerator, '10000');
+        if ($remainder === 0) {
+            return $whole;
+        }
+
+        return $whole.'.'.rtrim(str_pad((string) $remainder, 4, '0', STR_PAD_LEFT), '0');
+    }
+
+    private function toInt(string $value): int
+    {
+        if (bccomp($value, (string) PHP_INT_MAX) > 0 || bccomp($value, (string) PHP_INT_MIN) < 0) {
+            throw ValidationException::withMessages([
+                'period' => 'Food-cost figures exceed the supported range.',
+            ]);
+        }
+
+        return (int) $value;
+    }
+}
