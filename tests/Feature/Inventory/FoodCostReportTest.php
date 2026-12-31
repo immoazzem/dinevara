@@ -137,7 +137,7 @@ test('fixture C food-cost period reconciles exactly', function () {
         // Refund total includes its VAT share; the food share is
         // exactly one biryani (৳300), VAT excluded from sales.
         $refund = $billing->requestRefund($manager, $payment, $invoice, 31_500, 'quality', (string) Str::uuid());
-        $billing->payRefund($billing->approveRefund($refund, $manager));
+        $billing->payRefund($manager, $billing->approveRefund($refund, $manager));
 
         // Waste ৳120 (rice 2 kg ৳92 + spice ৳28), spoilage ৳45.
         $stock->recordMovement($manager, $branch, $rice, [
@@ -236,7 +236,7 @@ test('zero and negative net food sales present no percentage but full costs', fu
             [$invoice2->id => $invoice2->total_minor], (string) Str::uuid(), null, $invoice2->total_minor,
         );
         $refund = $billing->requestRefund($manager, $payment, $invoice2, $invoice2->total_minor, 'quality', (string) Str::uuid());
-        $billing->payRefund($billing->approveRefund($refund, $manager));
+        $billing->payRefund($manager, $billing->approveRefund($refund, $manager));
         // Move the invoice to the previous business date; the
         // refund stays attributed to its refund date (today).
         DB::table('invoices')->where('id', $invoice2->id)
@@ -536,7 +536,7 @@ test('inclusive VAT denominator uses each invoice policy snapshot and refund cut
         );
         $inclusiveRefund = $billing->approveRefund($inclusiveRefund, $manager);
         Carbon::setTestNow(Carbon::parse('2027-01-01 03:59:59', 'Asia/Dhaka'));
-        $billing->payRefund($inclusiveRefund);
+        $billing->payRefund($manager, $inclusiveRefund);
         $report = $service->report($manager, $branch, '2026-12-31', '2026-12-31');
         expect($report['sales']['refunded_food_share_paisa'])->toBe(26_666)
             ->and($report['sales']['net_food_sales_paisa'])->toBe(28_000);
@@ -551,7 +551,7 @@ test('inclusive VAT denominator uses each invoice policy snapshot and refund cut
         );
         $exclusiveRefund = $billing->approveRefund($exclusiveRefund, $manager);
         Carbon::setTestNow(Carbon::parse('2027-01-01 04:00:00', 'Asia/Dhaka'));
-        $billing->payRefund($exclusiveRefund);
+        $billing->payRefund($manager, $exclusiveRefund);
         expect($service->report($manager, $branch, '2026-12-31', '2026-12-31')['sales']['refunded_food_share_paisa'])
             ->toBe(26_666)
             ->and($service->report($manager, $branch, '2027-01-01', '2027-01-01')['sales']['refunded_food_share_paisa'])
@@ -699,7 +699,7 @@ test('split-share refunds allocate the item deduction cost once across shares', 
                 [$share->id => $share->total_minor], (string) Str::uuid(), null, $share->total_minor,
             );
             $refund = $billing->requestRefund($manager, $payment, $share, $share->total_minor, 'quality', (string) Str::uuid());
-            $billing->payRefund($billing->approveRefund($refund, $manager));
+            $billing->payRefund($manager, $billing->approveRefund($refund, $manager));
 
             // The one served item cost 500 paisa to deduct.
             // Refunding one of two even shares allocates half
@@ -817,7 +817,7 @@ test('served item without a deduction suppresses the actual percentage', functio
         $refund = $billing->requestRefund(
             $manager, $payment, $invoiceModel, (int) $invoice->total_minor, 'quality', (string) Str::uuid(),
         );
-        $billing->payRefund($billing->approveRefund($refund, $manager));
+        $billing->payRefund($manager, $billing->approveRefund($refund, $manager));
         $report = app(FoodCostReportService::class)
             ->report($manager, $branch, '2026-12-31', '2026-12-31');
         expect($report['sales']['refunded_item_cost_allocated_paisa'])->toBeNull();
@@ -858,7 +858,7 @@ test('split-share refund item cost allocation is cumulative across periods for o
                 [$share->id => $share->total_minor], (string) Str::uuid(), null, $share->total_minor,
             );
             $refund = $billing->requestRefund($manager, $payment, $share, $share->total_minor, 'quality', (string) Str::uuid());
-            $billing->payRefund($billing->approveRefund($refund, $manager));
+            $billing->payRefund($manager, $billing->approveRefund($refund, $manager));
         }
 
         $first = $service->report($manager, $branch, '2026-12-31', '2026-12-31');
@@ -894,10 +894,10 @@ test('partial refund item cost allocation is cumulative across periods for odd p
         expect($invoice->total_minor)->toBe($half * 2);
 
         $firstRefund = $billing->requestRefund($manager, $payment, $invoice, $half, 'quality', (string) Str::uuid());
-        $billing->payRefund($billing->approveRefund($firstRefund, $manager));
+        $billing->payRefund($manager, $billing->approveRefund($firstRefund, $manager));
         Carbon::setTestNow(Carbon::parse('2027-01-01 12:00:00', 'Asia/Dhaka'));
         $secondRefund = $billing->requestRefund($manager, $payment, $invoice, $half, 'quality', (string) Str::uuid());
-        $billing->payRefund($billing->approveRefund($secondRefund, $manager));
+        $billing->payRefund($manager, $billing->approveRefund($secondRefund, $manager));
 
         $service = app(FoodCostReportService::class);
         $first = $service->report($manager, $branch, '2026-12-31', '2026-12-31');
