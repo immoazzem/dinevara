@@ -1,5 +1,45 @@
 # Changelog
 
+## 2026-12-31 — OpenSpout exception applied (PR #52, no merge)
+
+- MH approved the exact, time-limited exception for
+  PKSA-ksz1-8djv-qfc9 / GHSA-2fvc-2hc6-3v92.
+  `composer.json` `config.audit.ignore` lists exactly that
+  one advisory; locked openspout/openspout stays 4.33.2,
+  composer.lock unchanged.
+- `scripts/security-audit.sh` enforces the exception
+  fail-closed in CI: it expires after 2027-01-14 (14 days),
+  the ignore list must be exactly that advisory, the locked
+  openspout version must be exactly 4.33.2, and any other
+  advisory (ignored or not) fails the job. All three
+  negative paths verified locally; `composer audit
+  --locked` exits 0 reporting only the one ignored advisory.
+- Before expiry: update as soon as a fixed 4.33.x backport
+  or a Filament release allowing a fixed 5.x lands and
+  remove the ignore, or renew only with fresh explicit MH
+  approval. Adding any untrusted ODS/XLSX import voids the
+  exception until re-reviewed.
+
+## 2026-12-31 — OpenSpout advisory blocker (PR #52, no merge)
+
+- New advisory PKSA-ksz1-8djv-qfc9 / GHSA-2fvc-2hc6-3v92
+  (medium, no CVE, reported 2026-12-31): XLSX reader
+  quadratic time on number formats with unclosed brackets;
+  affected `>=3.4.0,<=4.33.2` and `>=5.0.0,<=5.20.2`.
+- Locked openspout/openspout 4.33.2 is already the latest
+  4.x release (transitive via filament/actions `^4.23`);
+  `composer update openspout/openspout` cannot resolve —
+  no fixed stable release exists yet on either line. The
+  upstream fix branch `dev-xlsx-number-format-brackets`
+  is 5.x-based and was not aliased as 4.33.x.
+- `composer audit --locked` fails with exactly this one
+  advisory, zero ignored. No exception applied: an exact
+  time-limited ignore requires MH approval (precedent
+  2026-12-25). Exposure: no OpenSpout/import usage in app
+  code; Filament uses OpenSpout writer-only, so the
+  reader path is not reachable as inspected. Update and
+  re-audit as soon as a fixed compatible release lands.
+
 ## 2026-12-31 — Food-cost milestone gate (plan 6, no merge)
 
 - `FoodCostReportService` (Reports module): branch +

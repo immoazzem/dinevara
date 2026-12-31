@@ -1,5 +1,29 @@
 # Current State
 
+Updated: 2026-12-31 (PR #52 OpenSpout exception applied,
+no merge: MH approved the exact, time-limited exception
+for advisory PKSA-ksz1-8djv-qfc9 / GHSA-2fvc-2hc6-3v92
+(medium, no CVE — XLSX reader quadratic time on number
+formats with unclosed brackets, affected >=3.4.0,<=4.33.2
+and >=5.0.0,<=5.20.2; locked openspout 4.33.2 is the
+latest 4.x release, transitive via filament/actions ^4.23,
+and no fixed stable release exists yet on either line).
+composer.json config.audit.ignore lists exactly that one
+advisory; scripts/security-audit.sh enforces it fail-closed
+in CI — expiry after 2027-01-14 (14 days), ignore list
+exactly that advisory, locked openspout exactly 4.33.2,
+any other advisory (ignored or not) fails the job; all
+three negative paths verified locally. `composer audit
+--locked` exits 0 reporting only the one ignored advisory;
+composer.lock unchanged. Exposure unchanged: no
+OpenSpout/import usage in app code, Filament writer-only,
+reader path not reachable as inspected. Before expiry:
+update as soon as a fixed 4.33.x backport or a Filament
+release allowing a fixed 5.x lands and remove the ignore,
+or renew only with fresh explicit MH approval. Parent:
+upload to PR #52, rerun checks, Nila review; MH merge
+approval still required)
+
 Updated: 2026-12-31 (food-cost milestone gate, plan 6,
 after P3-03b merged: FoodCostReportService reports one
 branch/business-date range from issued invoices, paid
