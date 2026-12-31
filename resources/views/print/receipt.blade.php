@@ -42,6 +42,8 @@
       <tr><td>Change</td><td class="r">{{ \App\Support\Money::of($allocation->payment->change_minor)->format() }}</td></tr>
       @endif
     @endforeach
+    @if ($invoice->netCreditAppliedMinor() > 0)<tr><td>Credit applied</td><td class="r">{{ \App\Support\Money::of($invoice->netCreditAppliedMinor())->format() }}</td></tr>@endif
+    @if ($invoice->netWrittenOffMinor() > 0)<tr><td>Written off</td><td class="r">{{ \App\Support\Money::of($invoice->netWrittenOffMinor())->format() }}</td></tr>@endif
     <tr><td>Balance</td><td class="r">{{ \App\Support\Money::of($invoice->balance_minor_cache)->format() }}</td></tr>
   </table>
   <div class="foot">{{ $invoice->receipt_footer_snapshot ?? 'ধন্যবাদ! আবার আসবেন।' }}</div>
