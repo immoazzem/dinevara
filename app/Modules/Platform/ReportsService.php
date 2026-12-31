@@ -15,6 +15,7 @@ use Carbon\CarbonImmutable;
 use Carbon\CarbonInterface;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 
 /**
  * Management reports (P2C-05, corrective pass).
@@ -73,12 +74,18 @@ class ReportsService
             ->sum('amount_minor');
 
         $gross = (int) $invoices->sum('total_minor');
+        $components = $this->settlementComponentsByDate($branch, $businessDate, $businessDate)
+            ->get($businessDate->toDateString(), ['credit_applied' => 0, 'written_off' => 0]);
 
         return [
             'gross_minor' => $gross,
             'refunded_minor' => $refunded,
             'net_minor' => $gross - $refunded,
+            // Collected cash only; credit/write-off settlement
+            // is reported separately, never as collections.
             'paid_minor' => (int) $invoices->sum('paid_minor_cache'),
+            'credit_applied_minor' => (int) $components['credit_applied'],
+            'written_off_minor' => (int) $components['written_off'],
             'balance_minor' => (int) $invoices->sum('balance_minor_cache'),
             'invoice_count' => $invoices->count(),
             'order_count' => $orders->count(),
@@ -130,13 +137,15 @@ class ReportsService
             ->keyBy(fn ($r) => Carbon::parse((string) $r->business_date)->toDateString());
 
         $refunds = $this->refundsByBusinessDate($branch, $from, $to);
+        $components = $this->settlementComponentsByDate($branch, $from, $to);
 
-        $dates = $rows->keys()->merge($refunds->keys())->unique()->sort()->values();
+        $dates = $rows->keys()->merge($refunds->keys())->merge($components->keys())->unique()->sort()->values();
 
-        return $dates->map(function (string $date) use ($rows, $refunds) {
+        return $dates->map(function (string $date) use ($rows, $refunds, $components) {
             $row = $rows->get($date);
             $refunded = (int) ($refunds->get($date)?->sum('amount_minor') ?? 0);
             $total = (int) ($row->total ?? 0);
+            $settlement = $components->get($date, ['credit_applied' => 0, 'written_off' => 0]);
 
             return (object) [
                 'business_date' => $date,
@@ -151,9 +160,64 @@ class ReportsService
                 'refunded' => $refunded,
                 'net_total' => $total - $refunded,
                 'paid' => (int) ($row->paid ?? 0),
+                'credit_applied' => (int) $settlement['credit_applied'],
+                'written_off' => (int) $settlement['written_off'],
                 'balance' => (int) ($row->balance ?? 0),
             ];
         });
+    }
+
+    /**
+     * Net credit-applied / written-off settlement grouped by
+     * the invoice's business date (same attribution as the
+     * paid/balance caches), Schema-guarded for rollback.
+     *
+     * @return Collection<string, array{credit_applied: int, written_off: int}>
+     */
+    private function settlementComponentsByDate(Branch $branch, CarbonInterface $from, CarbonInterface $to): Collection
+    {
+        $byDate = collect();
+        $add = function (string $date, string $key, int $amount) use (&$byDate) {
+            $row = $byDate->get($date, ['credit_applied' => 0, 'written_off' => 0]);
+            $row[$key] += $amount;
+            $byDate->put($date, $row);
+        };
+        $invoiceScope = fn ($query, string $table) => $query
+            ->join('invoices', 'invoices.id', '=', $table.'.invoice_id')
+            ->where('invoices.branch_id', $branch->id)
+            ->where('invoices.status', '!=', 'voided')
+            ->where('invoices.business_date', '>=', $from->toDateString())
+            ->where('invoices.business_date', '<', $to->copy()->addDay()->toDateString());
+
+        if (Schema::hasTable('credit_ledger_entries')) {
+            $applied = $invoiceScope(DB::table('credit_ledger_entries'), 'credit_ledger_entries')
+                ->where('credit_ledger_entries.entry_type', 'credit_applied')
+                ->selectRaw('invoices.business_date as business_date, SUM(credit_ledger_entries.amount_minor) as amount')
+                ->groupBy('invoices.business_date')->get();
+            foreach ($applied as $row) {
+                $add(Carbon::parse((string) $row->business_date)->toDateString(), 'credit_applied', (int) $row->amount);
+            }
+            $reversed = $invoiceScope(DB::table('credit_ledger_entries'), 'credit_ledger_entries')
+                ->join('credit_ledger_entries as original', 'original.id', '=', 'credit_ledger_entries.reversal_of_id')
+                ->where('credit_ledger_entries.entry_type', 'credit_reversed')
+                ->where('original.entry_type', 'credit_applied')
+                ->selectRaw('invoices.business_date as business_date, SUM(credit_ledger_entries.amount_minor) as amount')
+                ->groupBy('invoices.business_date')->get();
+            foreach ($reversed as $row) {
+                $add(Carbon::parse((string) $row->business_date)->toDateString(), 'credit_applied', -(int) $row->amount);
+            }
+        }
+        if (Schema::hasTable('outstanding_followups')) {
+            $followups = $invoiceScope(DB::table('outstanding_followups'), 'outstanding_followups')
+                ->whereIn('outstanding_followups.entry_type', ['writeoff', 'writeoff_reversal'])
+                ->selectRaw("invoices.business_date as business_date, SUM(CASE WHEN outstanding_followups.entry_type = 'writeoff' THEN outstanding_followups.amount_minor ELSE -outstanding_followups.amount_minor END) as amount")
+                ->groupBy('invoices.business_date')->get();
+            foreach ($followups as $row) {
+                $add(Carbon::parse((string) $row->business_date)->toDateString(), 'written_off', (int) $row->amount);
+            }
+        }
+
+        return $byDate;
     }
 
     /**
