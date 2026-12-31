@@ -63,7 +63,10 @@ test('dashboard and financial report exclude voided invoices', function () {
     $expectedPaid = (int) $all->where('status', '!=', 'voided')->sum('paid_minor_cache');
 
     $dash = $service->dashboard($branch, Carbon::parse($today));
-    expect($dash['gross_minor'])->toBe($expectedGross)
+    expect($dash)->toHaveKeys(['credit_applied_minor', 'written_off_minor'])
+        ->and($dash['credit_applied_minor'])->toBeInt()->toBeGreaterThanOrEqual(0)
+        ->and($dash['written_off_minor'])->toBeInt()->toBeGreaterThanOrEqual(0)
+        ->and($dash['gross_minor'])->toBe($expectedGross)
         ->and($dash['paid_minor'])->toBe($expectedPaid)
         ->and($dash['invoice_count'])->toBe($all->where('status', '!=', 'voided')->count())
         ->and($dash['online_orders'])->toBeGreaterThanOrEqual(1)
@@ -71,6 +74,9 @@ test('dashboard and financial report exclude voided invoices', function () {
 
     $financial = $service->financial($branch, Carbon::parse($today), Carbon::parse($today));
     expect($financial)->toHaveCount(1)
+        ->and($financial[0])->toHaveProperties(['credit_applied', 'written_off'])
+        ->and($financial[0]->credit_applied)->toBeInt()->toBeGreaterThanOrEqual(0)
+        ->and($financial[0]->written_off)->toBeInt()->toBeGreaterThanOrEqual(0)
         ->and((int) $financial[0]->total)->toBe($expectedGross)
         ->and((int) $financial[0]->paid)->toBe($expectedPaid);
 });
@@ -119,7 +125,19 @@ test('reports page is restricted to reports roles', function () {
     app(TenantContext::class)->setMembership($owner->memberships()->where('tenant_id', $tenant->id)->firstOrFail());
     app(TenantContext::class)->setBranch($branch);
 
-    Livewire::test(ReportsDashboard::class)->assertSee('Gross sales');
+    Livewire::test(ReportsDashboard::class)
+        ->assertSee('Gross sales')
+        ->assertSee('Credit applied')
+        ->assertSee('Written off')
+        ->call('setTab', 'financial')
+        ->assertSee('Credit applied')
+        ->assertSee('Written off');
+
+    $response = (new ReportsDashboard)->exportCsv('financial');
+    ob_start();
+    $response->sendContent();
+    $financialCsv = (string) ob_get_clean();
+    expect($financialCsv)->toContain('"Credit applied","Written off",Balance');
 
     // A cashier membership is refused at the HTTP layer.
     $cashierMembership = TenantMembership::query()->where('tenant_id', $tenant->id)->where('role', 'cashier')->first();
