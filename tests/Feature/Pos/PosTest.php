@@ -9,6 +9,7 @@ use App\Modules\Ordering\Models\Order;
 use App\Modules\Pos\Livewire\PosScreen;
 use App\Modules\Tenancy\TenantContext;
 use App\Modules\Tenancy\TenantSettings;
+use Illuminate\Support\Str;
 use Livewire\Livewire;
 
 test('pos flow: pay before serving keeps table open until kitchen finishes (spec 8.2)', function () {
@@ -74,7 +75,7 @@ test('manager override closes a paid table before serving; cashier cannot overri
     // Switch the acting membership to a manager and override succeeds.
     $manager = TenantMembership::create([
         'tenant_id' => $tenant->id,
-        'user_id' => User::create(['name' => 'Mgr', 'email' => 'mgr@test.local', 'password' => 'password'])->id,
+        'user_id' => User::create(['name' => 'Mgr', 'email' => 'mgr-'.Str::random(8).'@test.local', 'password' => 'password'])->id,
         'role' => 'manager',
         'status' => 'active',
         'branch_id' => $branch->id,
