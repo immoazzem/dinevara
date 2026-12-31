@@ -66,6 +66,11 @@ class RolePermissions
         // Plan 10.4: branch transfers move valued stock between
         // branches; owner/manager only.
         'inventory.transfers.manage' => ['owner', 'manager'],
+        // Plan 10.4 food-cost milestone: owner/manager plus
+        // accountant read-only. Closing a period writes cost
+        // snapshots, so the service additionally refuses
+        // accountant closes.
+        'reports.foodcost.view' => ['owner', 'manager', 'accountant'],
     ];
 
     public static function allows(?TenantMembership $membership, string $ability): bool
