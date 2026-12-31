@@ -133,7 +133,7 @@ function correctiveRefund(Branch $branch, Invoice $invoice, int $amount): void
     $approver = TenantMembership::query()->where('tenant_id', $branch->tenant_id)->whereIn('role', ['owner', 'manager'])->firstOrFail();
     $refund = app(BillingActions::class)->requestRefund($approver, $payment, $invoice, $amount, 'corrective_test', (string) Str::uuid());
     app(BillingActions::class)->approveRefund($refund, $approver);
-    app(BillingActions::class)->payRefund($refund);
+    app(BillingActions::class)->payRefund($approver, $refund);
 }
 
 // ---- 1. Atomic online checkout ----

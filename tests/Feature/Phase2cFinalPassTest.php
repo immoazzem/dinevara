@@ -95,7 +95,7 @@ function fpRefund(Branch $branch, Invoice $invoice, int $amount, ?Carbon $paidAt
     $approver = TenantMembership::query()->where('tenant_id', $branch->tenant_id)->whereIn('role', ['owner', 'manager'])->firstOrFail();
     $refund = app(BillingActions::class)->requestRefund($approver, $payment, $invoice, $amount, 'final_pass_test', (string) Str::uuid());
     app(BillingActions::class)->approveRefund($refund, $approver);
-    app(BillingActions::class)->payRefund($refund);
+    app(BillingActions::class)->payRefund($approver, $refund);
     if ($paidAtUtc !== null) {
         DB::table('refunds')->where('id', $refund->id)->update(['paid_at' => $paidAtUtc->format('Y-m-d H:i:s')]);
     }
