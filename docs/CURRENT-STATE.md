@@ -1,5 +1,38 @@
 # Current State
 
+Updated: 2026-12-31 (P3-04a refund approval depth, plan 7,
+after food-cost gate: migration 000038 adds requester /
+approval-time / rejection evidence and the idempotency
+payload hash to the preserved v1 refund rows; rollback
+refuses while that evidence exists. requestRefund now takes
+an explicit actor — billing.refunds.request is
+owner/manager/cashier, billing.refunds.approve owner/manager
+— with tenant/branch checks on the fresh membership row
+before any replay lookup. A request reserves against BOTH
+limits on locked payment -> invoice rows: payment-level
+(requested + approved + paid never exceed the captured
+amount) and allocation-level (Fixture D exact: 500 allowed,
++200 against the 600 allocation rejected, 400 against B
+allowed, +150 rejected; net collections 100, outstanding 0,
+settled balances never reopen). Manager approval is capped
+at the cumulative BDT 2,000 ceiling across related refunds
+(approved + paid on the same payment or invoice aggregate,
+tenant setting billing.refund_manager_ceiling_minor with
+branch override), so splitting cannot bypass it; the owner
+approves above it. Rejection is terminal, records who/why
+and frees the reservation. Approval and payment revalidate
+both caps, so a legacy/direct over-cap refund cannot be
+approved or paid. Genuine PG races with pg_blocking_pids:
+competing requests exactly one reserves, same-key retries
+create one refund, concurrent manager approvals cannot
+split past the ceiling. No UI, credit ledger or outstanding
+follow-ups yet — later P3-04 slices. Local evidence: PostgreSQL 526 passed / 3,039 assertions;
+SQLite 456 passed / 2,670 assertions with 70 PostgreSQL-only
+skipped; Pint clean on changed PHP/test files; Larastan
+clean across 195 files; security audit passed with only the
+existing MH-approved OpenSpout exception. Parent branch/PR/Nila;
+MH merge approval still required)
+
 Updated: 2026-12-31 (PR #52 corrective, close capture /
 refund allocation, no merge: period close now captures in
 one serializable PostgreSQL transaction (bounded retry on

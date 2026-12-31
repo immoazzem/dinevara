@@ -1,5 +1,38 @@
 # Changelog
 
+## 2026-12-31 — P3-04a refund approval depth (no merge)
+
+- Refund requests now carry an explicit actor:
+  `billing.refunds.request` (owner/manager/cashier) creates
+  the request and `billing.refunds.approve` (owner/manager)
+  approves or rejects it, tenant/branch checked on the
+  fresh membership row before any idempotency replay.
+  Cashiers never approve. Migration 000038 adds requester,
+  approval-time and rejection evidence plus the idempotency
+  payload hash to the v1 refund rows (same key + different
+  payload conflicts); rollback refuses while that evidence
+  exists.
+- Both refund limits are enforced on locked payment ->
+  invoice rows: payment-level and allocation-level
+  (Fixture D exact), with requests reserving against both.
+  Manager approval is capped at the cumulative BDT 2,000
+  ceiling across related approved + paid refunds (same
+  payment or invoice), tenant-configurable via
+  `billing.refund_manager_ceiling_minor`; the owner
+  approves above it. Rejection is terminal and frees the
+  reservation; approval and payment revalidate both caps
+  so legacy over-cap refunds cannot proceed. Settled
+  invoices stay settled after refund.
+- Genuine PostgreSQL races (pg_blocking_pids contention):
+  competing requests exactly one reserves, same-key
+  retries create one refund, concurrent manager approvals
+  cannot split past the cumulative ceiling.
+- Local evidence: PostgreSQL 526 passed / 3,039 assertions;
+  SQLite 456 passed / 2,670 assertions with 70 PostgreSQL-only
+  skipped; Pint clean on changed PHP/test files; Larastan
+  clean across 195 files; security audit passed with only
+  the existing MH-approved OpenSpout exception.
+
 ## 2026-12-31 — PR #52 corrective: serializable close capture, cumulative refund allocation (no merge)
 
 - Period close captures in one serializable PostgreSQL
