@@ -6,6 +6,7 @@ use App\Modules\Billing\Models\CashRegisterSession;
 use App\Modules\Billing\Models\Invoice;
 use App\Modules\Billing\Models\InvoiceLine;
 use App\Modules\Billing\Models\Payment;
+use App\Modules\Billing\Models\PaymentAllocation;
 use App\Modules\Billing\Models\Refund;
 use App\Modules\Billing\Services\BillingSettings;
 use App\Modules\Customers\LoyaltyService;
@@ -13,12 +14,15 @@ use App\Modules\Customers\Models\Customer;
 use App\Modules\Floor\Models\Branch;
 use App\Modules\Floor\Models\TableSession;
 use App\Modules\Identity\Models\TenantMembership;
+use App\Modules\Identity\RolePermissions;
 use App\Modules\Ordering\Models\Order;
 use App\Modules\Ordering\Models\OrderItem;
 use App\Modules\Platform\Models\Tenant;
+use App\Modules\Tenancy\Models\TenantSetting;
 use App\Support\BusinessDate;
 use App\Support\Money;
 use App\Support\OutboxRecorder;
+use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Database\QueryException;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
@@ -591,58 +595,169 @@ class BillingActions
         });
     }
 
-    public function requestRefund(Payment $payment, Invoice $invoice, int $amountMinor, string $reasonCode, string $idempotencyKey): Refund
+    /**
+     * Request a refund against one payment allocation
+     * (P3-04a, plan 7). Cashier and above may request; the
+     * request reserves against BOTH limits — payment-level
+     * (approved + paid + requested refunds for the payment
+     * never exceed the captured amount) and allocation-level
+     * (refunds against one invoice never exceed that
+     * invoice's allocation from the payment, Fixture D).
+     * Lock order payment -> invoice serialises competing
+     * requests on either limit. The idempotency key is
+     * tenant-scoped with a payload hash: same key + same
+     * payload replays the original, different payload is a
+     * conflict (plan 10.5). Authorisation is checked before
+     * any replay lookup, so an unauthorised actor cannot use
+     * a key to read a refund back.
+     */
+    public function requestRefund(TenantMembership $actor, Payment $payment, Invoice $invoice, int $amountMinor, string $reasonCode, string $idempotencyKey): Refund
     {
-        $existing = Refund::query()->where('idempotency_key', $idempotencyKey)->first();
-        if ($existing) {
-            return $existing;
+        $reasonCode = trim($reasonCode);
+        $idempotencyKey = trim($idempotencyKey);
+        if ($amountMinor < 1 || $reasonCode === '' || $idempotencyKey === '') {
+            throw ValidationException::withMessages(['amount' => 'A refund needs a positive amount, a reason and an idempotency key.']);
         }
+        if ((int) $payment->tenant_id !== (int) $invoice->tenant_id
+            || (int) $payment->branch_id !== (int) $invoice->branch_id) {
+            throw ValidationException::withMessages(['invoice' => 'Payment and invoice do not belong to the same branch.']);
+        }
+        $this->freshRefundActor($actor, (int) $payment->tenant_id, (int) $payment->branch_id, 'billing.refunds.request');
+        $payloadHash = $this->refundPayloadHash($payment->id, $invoice->id, $amountMinor, $reasonCode);
 
-        return DB::transaction(function () use ($payment, $invoice, $amountMinor, $reasonCode, $idempotencyKey) {
-            $lockedInvoice = Invoice::query()->lockForUpdate()->findOrFail($invoice->id);
-            // Idempotency recheck under the invoice lock (QA
-            // round 7 sibling sweep): a concurrent same-key
-            // request blocked here until the winner committed
-            // and must return that refund, not fail the
-            // refundable-amount validation below.
-            $winner = Refund::query()->where('idempotency_key', $idempotencyKey)->first();
-            if ($winner) {
-                return $winner;
+        try {
+            return DB::transaction(function () use ($actor, $payment, $invoice, $amountMinor, $reasonCode, $idempotencyKey, $payloadHash) {
+                $lockedPayment = Payment::withoutTenantScope()->lockForUpdate()->findOrFail($payment->id);
+                $lockedInvoice = Invoice::withoutTenantScope()->lockForUpdate()->findOrFail($invoice->id);
+                if ((int) $lockedPayment->tenant_id !== (int) $lockedInvoice->tenant_id
+                    || (int) $lockedPayment->branch_id !== (int) $lockedInvoice->branch_id) {
+                    throw ValidationException::withMessages(['invoice' => 'Payment and invoice do not belong to the same branch.']);
+                }
+                // Re-read the actor under the locks: a role or
+                // branch change that committed while this
+                // request waited must not be acted on stale.
+                $freshActor = $this->freshRefundActor($actor, (int) $lockedPayment->tenant_id, (int) $lockedPayment->branch_id, 'billing.refunds.request');
+
+                $existing = Refund::withoutTenantScope()
+                    ->where('tenant_id', $lockedPayment->tenant_id)
+                    ->where('idempotency_key', $idempotencyKey)
+                    ->first();
+                if ($existing) {
+                    $this->assertRefundReplay($existing, $payloadHash, $lockedPayment->id, $lockedInvoice->id, $amountMinor, $reasonCode);
+
+                    return $existing;
+                }
+                if ($lockedPayment->status !== 'captured' || $lockedInvoice->status === 'voided') {
+                    throw ValidationException::withMessages(['payment' => 'Only a captured payment on a live invoice can be refunded.']);
+                }
+                $this->assertRefundCaps($lockedPayment, $lockedInvoice, $amountMinor, ['requested', 'approved', 'paid']);
+
+                $refund = Refund::create([
+                    'tenant_id' => $lockedPayment->tenant_id,
+                    'branch_id' => $lockedPayment->branch_id,
+                    'payment_id' => $lockedPayment->id,
+                    'invoice_id' => $lockedInvoice->id,
+                    'amount_minor' => $amountMinor,
+                    'reason_code' => $reasonCode,
+                    'requested_by_membership_id' => $freshActor->id,
+                    'status' => 'requested',
+                    'idempotency_key' => $idempotencyKey,
+                    'idempotency_payload_hash' => $payloadHash,
+                    'original_payment_amount_snapshot' => $lockedPayment->amount_minor,
+                    'original_invoice_total_snapshot' => $lockedInvoice->total_minor,
+                ]);
+                $this->outbox->record('refund.requested', 'refund', (string) $refund->id, ['amount_minor' => $amountMinor]);
+
+                return $refund;
+            });
+        } catch (QueryException $e) {
+            // A concurrent same-key request on a different
+            // payment/invoice pair won the unique index while
+            // this one held unrelated locks. Replay or conflict
+            // from the winner; never surface the raw violation.
+            $winner = Refund::withoutTenantScope()
+                ->where('tenant_id', $payment->tenant_id)
+                ->where('idempotency_key', $idempotencyKey)
+                ->first();
+            if (! $winner) {
+                throw $e;
             }
-            $allocated = (int) $lockedInvoice->allocations()->where('payment_id', $payment->id)->sum('amount_minor');
-            $alreadyRefunded = (int) $lockedInvoice->refunds()->where('payment_id', $payment->id)->whereIn('status', ['requested', 'approved', 'paid'])->sum('amount_minor');
+            $this->assertRefundReplay($winner, $payloadHash, $payment->id, $invoice->id, $amountMinor, $reasonCode);
 
-            if ($amountMinor < 1 || $amountMinor > $allocated - $alreadyRefunded) {
-                throw ValidationException::withMessages(['amount' => 'Refund exceeds the refundable amount for this payment.']);
-            }
-
-            return Refund::create([
-                'tenant_id' => $payment->tenant_id,
-                'branch_id' => $payment->branch_id,
-                'payment_id' => $payment->id,
-                'invoice_id' => $invoice->id,
-                'amount_minor' => $amountMinor,
-                'reason_code' => $reasonCode,
-                'status' => 'requested',
-                'idempotency_key' => $idempotencyKey,
-                'original_payment_amount_snapshot' => $payment->amount_minor,
-                'original_invoice_total_snapshot' => $lockedInvoice->total_minor,
-            ]);
-        });
+            return $winner;
+        }
     }
 
+    /**
+     * Approve a requested refund (plan 7): owner, or manager
+     * up to the cumulative ceiling across related refunds —
+     * approved + paid refunds on the same payment OR the same
+     * invoice aggregate, so splitting a large refund cannot
+     * bypass the BDT 2,000 manager ceiling; above it the
+     * owner must approve. Both refund limits are revalidated
+     * on locked rows, so a legacy/direct over-cap request
+     * cannot be approved into existence. Lock order payment
+     * -> invoice -> refund serialises related approvals on
+     * either relation.
+     */
     public function approveRefund(Refund $refund, TenantMembership $approver): Refund
     {
-        if (! in_array($approver->role, ['owner', 'manager'], true)) {
-            throw ValidationException::withMessages(['approver' => 'Only owner or manager can approve refunds.']);
-        }
-
         return DB::transaction(function () use ($refund, $approver) {
-            $locked = Refund::query()->lockForUpdate()->findOrFail($refund->id);
+            [$lockedPayment, $lockedInvoice, $locked] = $this->lockRefundContext($refund);
+            $freshApprover = $this->freshRefundActor($approver, (int) $locked->tenant_id, (int) $locked->branch_id, 'billing.refunds.approve');
             if ($locked->status !== 'requested') {
                 throw ValidationException::withMessages(['refund' => 'Only a requested refund can be approved.']);
             }
-            $locked->forceFill(['status' => 'approved', 'approved_by_membership_id' => $approver->id])->save();
+            $this->assertRefundCaps($lockedPayment, $lockedInvoice, (int) $locked->amount_minor, ['approved', 'paid'], (int) $locked->id);
+            if ($freshApprover->role !== 'owner') {
+                $ceiling = $this->refundManagerCeilingMinor((int) $locked->tenant_id, (int) $locked->branch_id);
+                $related = (string) Refund::withoutTenantScope()
+                    ->where('tenant_id', $locked->tenant_id)
+                    ->whereIn('status', ['approved', 'paid'])
+                    ->where(fn ($q) => $q->where('payment_id', $locked->payment_id)->orWhere('invoice_id', $locked->invoice_id))
+                    ->sum('amount_minor');
+                if (bccomp(bcadd($related, (string) $locked->amount_minor), (string) $ceiling) > 0) {
+                    throw new AuthorizationException(
+                        'This refund takes related refunds above the manager ceiling; the owner must approve it.',
+                    );
+                }
+            }
+            $locked->forceFill([
+                'status' => 'approved',
+                'approved_by_membership_id' => $freshApprover->id,
+                'approved_at' => now(),
+            ])->save();
+            $this->outbox->record('refund.approved', 'refund', (string) $locked->id, ['amount_minor' => $locked->amount_minor]);
+
+            return $locked;
+        });
+    }
+
+    /**
+     * Reject a requested refund. Rejection is terminal,
+     * records who/why, and frees the amount the request had
+     * reserved against both refund limits.
+     */
+    public function rejectRefund(Refund $refund, TenantMembership $actor, string $reason): Refund
+    {
+        $reason = trim($reason);
+        if ($reason === '') {
+            throw ValidationException::withMessages(['reason' => 'A rejection reason is required.']);
+        }
+
+        return DB::transaction(function () use ($refund, $actor, $reason) {
+            [, , $locked] = $this->lockRefundContext($refund);
+            $freshActor = $this->freshRefundActor($actor, (int) $locked->tenant_id, (int) $locked->branch_id, 'billing.refunds.approve');
+            if ($locked->status !== 'requested') {
+                throw ValidationException::withMessages(['refund' => 'Only a requested refund can be rejected.']);
+            }
+            $locked->forceFill([
+                'status' => 'rejected',
+                'rejected_by_membership_id' => $freshActor->id,
+                'rejected_at' => now(),
+                'rejection_reason' => $reason,
+            ])->save();
+            $this->outbox->record('refund.rejected', 'refund', (string) $locked->id, ['amount_minor' => $locked->amount_minor]);
 
             return $locked;
         });
@@ -652,6 +767,9 @@ class BillingActions
      * Pay an approved refund. A cash refund attaches to the open cash
      * session and is counted exactly once in reconciliation — as a paid
      * cash refund by refund ID, never as a cash movement (spec 8.4/8.5).
+     * Both refund limits are revalidated before money moves, so
+     * a legacy/direct approved refund beyond either cap cannot
+     * be paid.
      */
     public function payRefund(Refund $refund): Refund
     {
@@ -662,29 +780,29 @@ class BillingActions
             // closeRegister holds while computing expected cash —
             // so a refund can never land in a session whose
             // close-out total was already computed.
-            $preRefund = Refund::query()->findOrFail($refund->id);
-            $prePayment = $preRefund->payment()->firstOrFail();
+            $preRefund = Refund::withoutTenantScope()->findOrFail($refund->id);
+            $prePayment = Payment::withoutTenantScope()->findOrFail($preRefund->payment_id);
             $cashSessionId = null;
             if ($prePayment->method === 'cash') {
-                $cashSessionId = $this->openCashSessionFor($prePayment->branch()->firstOrFail())->id;
+                $cashSessionId = $this->openCashSessionFor(Branch::withoutTenantScope()->findOrFail($prePayment->branch_id))->id;
             }
-            $locked = Refund::query()->lockForUpdate()->findOrFail($refund->id);
+            $locked = Refund::withoutTenantScope()->lockForUpdate()->findOrFail($refund->id);
             if ($locked->status !== 'approved') {
                 throw ValidationException::withMessages(['refund' => 'Only an approved refund can be paid.']);
             }
 
-            // Lock the invoice row before mutating anything
-            // (QA P1, 2026-12-23): refreshPaymentCache() and the
-            // loyalty reversal read refund/allocation sums, so
-            // two concurrent refund payments on one invoice must
-            // serialize here — otherwise each sees only its own
-            // refund and the last writer leaves a stale paid
-            // cache/status/version. Lock order refund → invoice
-            // cannot deadlock against voidInvoice (session →
-            // invoice, never locks refunds), requestRefund
-            // (invoice only) or recordPayment (invoice locks,
-            // never refunds).
-            $invoice = Invoice::query()->lockForUpdate()->findOrFail($locked->invoice_id);
+            // Lock payment then invoice before mutating
+            // anything: the payment lock serialises the
+            // payment-level cap across invoices, the invoice
+            // lock serialises cache/loyalty sums (QA P1,
+            // 2026-12-23). Status was checked under the refund
+            // lock first, so a pay racing an approval of the
+            // same refund fails on status instead of deadlocking
+            // against the approval's payment -> invoice -> refund
+            // hierarchy.
+            $lockedPayment = Payment::withoutTenantScope()->lockForUpdate()->findOrFail($locked->payment_id);
+            $invoice = Invoice::withoutTenantScope()->lockForUpdate()->findOrFail($locked->invoice_id);
+            $this->assertRefundCaps($lockedPayment, $invoice, (int) $locked->amount_minor, ['approved', 'paid'], (int) $locked->id);
 
             $orderIds = collect([$invoice->order_id])
                 ->merge($invoice->lines()->join('order_items', 'order_items.id', '=', 'invoice_lines.order_item_id')->pluck('order_items.order_id'))
@@ -701,6 +819,126 @@ class BillingActions
 
             return $locked;
         });
+    }
+
+    /**
+     * Reload the acting membership and check tenant, branch
+     * pin and ability on the fresh row — a stale in-memory
+     * membership (role/branch/status changed since it was
+     * loaded) must not authorise a refund action.
+     */
+    private function freshRefundActor(TenantMembership $actor, int $tenantId, int $branchId, string $ability): TenantMembership
+    {
+        $fresh = TenantMembership::withoutTenantScope()->find($actor->id);
+        if ($fresh === null
+            || (int) $fresh->tenant_id !== $tenantId
+            || ($fresh->branch_id !== null && (int) $fresh->branch_id !== $branchId)
+            || ! RolePermissions::allows($fresh, $ability)) {
+            throw new AuthorizationException('You cannot perform this refund action for this branch.');
+        }
+
+        return $fresh;
+    }
+
+    private function refundPayloadHash(int $paymentId, int $invoiceId, int $amountMinor, string $reasonCode): string
+    {
+        return hash('sha256', json_encode([$paymentId, $invoiceId, $amountMinor, $reasonCode], JSON_THROW_ON_ERROR));
+    }
+
+    private function assertRefundReplay(Refund $existing, string $payloadHash, int $paymentId, int $invoiceId, int $amountMinor, string $reasonCode): void
+    {
+        $matches = $existing->idempotency_payload_hash !== null
+            ? hash_equals((string) $existing->idempotency_payload_hash, $payloadHash)
+            : (int) $existing->payment_id === $paymentId
+                && (int) $existing->invoice_id === $invoiceId
+                && (int) $existing->amount_minor === $amountMinor
+                && $existing->reason_code === $reasonCode;
+        if (! $matches) {
+            throw ValidationException::withMessages([
+                'idempotency_key' => 'This idempotency key was already used for a different refund.',
+            ]);
+        }
+    }
+
+    /**
+     * Both refund limits (plan 7) on locked payment/invoice
+     * rows, in exact bcmath minor units. $statuses is the set
+     * that reserves against the caps at this stage: request
+     * counts requested + approved + paid; approval/payment
+     * revalidate approved + paid excluding the candidate.
+     *
+     * @param  list<string>  $statuses
+     */
+    private function assertRefundCaps(Payment $payment, Invoice $invoice, int $amountMinor, array $statuses, ?int $excludeRefundId = null): void
+    {
+        $allocated = (string) PaymentAllocation::withoutTenantScope()
+            ->where('tenant_id', $payment->tenant_id)
+            ->where('payment_id', $payment->id)
+            ->where('invoice_id', $invoice->id)
+            ->sum('amount_minor');
+        $allocationRefunded = (string) Refund::withoutTenantScope()
+            ->where('tenant_id', $payment->tenant_id)
+            ->where('payment_id', $payment->id)
+            ->where('invoice_id', $invoice->id)
+            ->whereIn('status', $statuses)
+            ->when($excludeRefundId !== null, fn ($q) => $q->whereKeyNot($excludeRefundId))
+            ->sum('amount_minor');
+        if (bccomp(bcadd($allocationRefunded, (string) $amountMinor), $allocated) > 0) {
+            throw ValidationException::withMessages(['amount' => 'Refund exceeds the refundable amount for this payment allocation.']);
+        }
+
+        $paymentRefunded = (string) Refund::withoutTenantScope()
+            ->where('tenant_id', $payment->tenant_id)
+            ->where('payment_id', $payment->id)
+            ->whereIn('status', $statuses)
+            ->when($excludeRefundId !== null, fn ($q) => $q->whereKeyNot($excludeRefundId))
+            ->sum('amount_minor');
+        if (bccomp(bcadd($paymentRefunded, (string) $amountMinor), (string) $payment->amount_minor) > 0) {
+            throw ValidationException::withMessages(['amount' => 'Refund exceeds the refundable amount for this payment.']);
+        }
+    }
+
+    /**
+     * Lock payment -> invoice -> refund for an existing
+     * refund and verify the three rows agree on tenant and
+     * branch. Must run inside a transaction.
+     *
+     * @return array{Payment, Invoice, Refund}
+     */
+    private function lockRefundContext(Refund $refund): array
+    {
+        $pre = Refund::withoutTenantScope()->findOrFail($refund->id);
+        $payment = Payment::withoutTenantScope()->lockForUpdate()->findOrFail($pre->payment_id);
+        $invoice = Invoice::withoutTenantScope()->lockForUpdate()->findOrFail($pre->invoice_id);
+        $locked = Refund::withoutTenantScope()->lockForUpdate()->findOrFail($refund->id);
+        if ((int) $locked->tenant_id !== (int) $payment->tenant_id
+            || (int) $locked->tenant_id !== (int) $invoice->tenant_id
+            || (int) $locked->branch_id !== (int) $payment->branch_id
+            || (int) $locked->branch_id !== (int) $invoice->branch_id) {
+            throw ValidationException::withMessages(['refund' => 'Refund payment and invoice do not belong to the same branch.']);
+        }
+
+        return [$payment, $invoice, $locked];
+    }
+
+    /**
+     * Manager cumulative approval ceiling (plan 11.5: BDT
+     * 2,000 default), tenant-configurable with branch
+     * override, read fresh inside the approval transaction.
+     */
+    private function refundManagerCeilingMinor(int $tenantId, int $branchId): int
+    {
+        $setting = TenantSetting::withoutTenantScope()
+            ->where('tenant_id', $tenantId)
+            ->where('key', 'billing.refund_manager_ceiling_minor')
+            ->where(fn ($q) => $q->whereNull('branch_id')->orWhere('branch_id', $branchId))
+            ->orderByRaw('branch_id IS NULL') // branch-specific first
+            ->first();
+        /** @var mixed $value */
+        $value = $setting?->value;
+        $value = is_array($value) && array_key_exists('v', $value) ? $value['v'] : $value;
+
+        return is_int($value) && $value >= 0 ? $value : 200_000;
     }
 
     // --- internals ---
