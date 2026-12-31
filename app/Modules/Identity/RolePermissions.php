@@ -79,6 +79,12 @@ class RolePermissions
         'billing.refunds.request' => ['owner', 'manager', 'cashier'],
         'billing.refunds.approve' => ['owner', 'manager'],
         'billing.refunds.pay' => ['owner', 'manager', 'cashier'],
+        // Plan 7/10.4: customer credit ledger is owner/manager;
+        // outstanding follow-up reminders are operational
+        // (cashier and above); write-off is owner-only.
+        'billing.credits.manage' => ['owner', 'manager'],
+        'billing.outstanding.manage' => ['owner', 'manager', 'cashier'],
+        'billing.writeoff' => ['owner'],
     ];
 
     public static function allows(?TenantMembership $membership, string $ability): bool
