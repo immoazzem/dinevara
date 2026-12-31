@@ -23,6 +23,8 @@
                 ['Refunded (today)', $money($dashboard['refunded_minor'])],
                 ['Net sales (today)', $money($dashboard['net_minor'])],
                 ['Collected', $money($dashboard['paid_minor'])],
+                ['Credit applied', $money($dashboard['credit_applied_minor'] ?? 0)],
+                ['Written off', $money($dashboard['written_off_minor'] ?? 0)],
                 ['Outstanding', $money($dashboard['balance_minor'])],
                 ['Average ticket', $money($dashboard['average_ticket_minor'])],
                 ['Invoices', $dashboard['invoice_count']],
@@ -49,7 +51,7 @@
         <div class="mt-6 overflow-x-auto rounded-2xl border border-[var(--line)] bg-white">
             <table class="w-full text-left text-sm tabular-nums">
                 <thead><tr class="border-b border-[var(--line)]">
-                    @foreach (['Date', 'Invoices', 'Subtotal', 'Discount', 'Service', 'VAT', 'Delivery', 'Total', 'Refunded', 'Net', 'Paid', 'Balance'] as $h)<th class="whitespace-nowrap px-3 py-2">{{ $h }}</th>@endforeach
+                    @foreach (['Date', 'Invoices', 'Subtotal', 'Discount', 'Service', 'VAT', 'Delivery', 'Total', 'Refunded', 'Net', 'Paid', 'Credit applied', 'Written off', 'Balance'] as $h)<th class="whitespace-nowrap px-3 py-2">{{ $h }}</th>@endforeach
                 </tr></thead>
                 <tbody>
                     @forelse ($financial as $r)
@@ -59,10 +61,10 @@
                             <td class="whitespace-nowrap px-3 py-2">{{ $money($r->service) }}</td><td class="whitespace-nowrap px-3 py-2">{{ $money($r->vat) }}</td>
                             <td class="whitespace-nowrap px-3 py-2">{{ $money($r->delivery) }}</td><td class="whitespace-nowrap px-3 py-2 font-semibold">{{ $money($r->total) }}</td>
                             <td class="whitespace-nowrap px-3 py-2">{{ $money($r->refunded) }}</td><td class="whitespace-nowrap px-3 py-2 font-semibold">{{ $money($r->net_total) }}</td>
-                            <td class="whitespace-nowrap px-3 py-2">{{ $money($r->paid) }}</td><td class="whitespace-nowrap px-3 py-2">{{ $money($r->balance) }}</td>
+                            <td class="whitespace-nowrap px-3 py-2">{{ $money($r->paid) }}</td><td class="whitespace-nowrap px-3 py-2">{{ $money($r->credit_applied ?? 0) }}</td><td class="whitespace-nowrap px-3 py-2">{{ $money($r->written_off ?? 0) }}</td><td class="whitespace-nowrap px-3 py-2">{{ $money($r->balance) }}</td>
                         </tr>
                     @empty
-                        <tr><td class="px-3 py-4 opacity-70" colspan="12">No invoices in this range.</td></tr>
+                        <tr><td class="px-3 py-4 opacity-70" colspan="14">No invoices in this range.</td></tr>
                     @endforelse
                 </tbody>
             </table>
