@@ -1,6 +1,7 @@
 <?php
 
 use App\Modules\Billing\Actions\BillingActions;
+use App\Modules\Billing\Models\Invoice;
 use App\Modules\Floor\Actions\TableSessionActions;
 use App\Modules\Floor\Models\DiningTable;
 use App\Modules\Identity\Models\TenantMembership;
@@ -666,6 +667,160 @@ test('no-recipe revenue and unknown-cost close use the same ex-VAT and completen
         expect(fn () => $service->closePeriod($manager, $branch, '2026-12-31', '2026-12-31'))
             ->toThrow(ValidationException::class);
         expect(CostSnapshot::query()->count())->toBe(0);
+    } finally {
+        Carbon::setTestNow();
+    }
+});
+
+test('split-share refunds allocate the item deduction cost once across shares', function () {
+    [$tenant, $branch, $product, $manager] = foodCostWorld();
+    $recipes = app(RecipeActions::class);
+    $rice = $recipes->createIngredient($manager, ['name_en' => 'Rice', 'canonical_unit' => 'g']);
+    foodCostRecipe($manager, $product, [['ingredient_id' => $rice->id, 'quantity_milli' => 100_000]]);
+    foodCostReceive($manager, $branch, $rice, 2_000_000, 10_000);
+
+    Carbon::setTestNow(Carbon::parse('2026-12-31 12:00:00', 'Asia/Dhaka'));
+    try {
+        $table = DiningTable::create(['tenant_id' => $tenant->id, 'branch_id' => $branch->id, 'name' => 'FC2']);
+        $session = app(TableSessionActions::class)->open($table, 2, $manager);
+        $order = app(PlaceOrder::class)->execute($branch, [
+            ['product_id' => $product->id, 'qty' => 1],
+        ], (string) Str::uuid(), $session);
+        $ticketItem = $order->kitchenTickets->first()->items->first();
+        app(KitchenActions::class)->readyItem($ticketItem);
+        app(KitchenActions::class)->serveItem($ticketItem->fresh());
+
+        $billing = app(BillingActions::class);
+        $shares = $billing->splitEvenly($session, 2);
+        $service = app(FoodCostReportService::class);
+        foreach ($shares as $index => $share) {
+            $payment = $billing->recordPayment(
+                $branch, 'bkash', $share->total_minor,
+                [$share->id => $share->total_minor], (string) Str::uuid(), null, $share->total_minor,
+            );
+            $refund = $billing->requestRefund($payment, $share, $share->total_minor, 'quality', (string) Str::uuid());
+            $billing->payRefund($billing->approveRefund($refund, $manager));
+
+            // The one served item cost 500 paisa to deduct.
+            // Refunding one of two even shares allocates half
+            // of it; refunding both allocates it exactly once,
+            // never once per share.
+            $report = $service->report($manager, $branch, '2026-12-31', '2026-12-31');
+            expect($report['sales']['refunded_food_share_paisa'])->toBe(14_000 * ($index + 1))
+                ->and($report['sales']['refunded_item_cost_allocated_paisa'])
+                ->toBe(250 * ($index + 1));
+        }
+        expect($report['sales']['net_food_sales_paisa'])->toBe(0)
+            ->and($report['costs']['deduction_cost_paisa'])->toBe(500);
+    } finally {
+        Carbon::setTestNow();
+    }
+});
+
+test('period close marker captures an empty ingredient set and rejects partial snapshots', function () {
+    [, $branch, , $manager] = foodCostWorld();
+    $service = app(FoodCostReportService::class);
+
+    Carbon::setTestNow(Carbon::parse('2026-12-31 12:00:00', 'Asia/Dhaka'));
+    try {
+        // No ingredients exist yet: the close still captures
+        // a marker, so the period is closed even though the
+        // snapshot set is legitimately empty.
+        expect($service->closePeriod($manager, $branch, '2026-12-30', '2026-12-30'))->toHaveCount(0)
+            ->and(DB::table('food_cost_period_closes')->count())->toBe(1)
+            ->and($service->report($manager, $branch, '2026-12-30', '2026-12-30')['snapshot']['used'])
+            ->toBeTrue();
+
+        // An ingredient created after the close is not
+        // captured by re-closing: the marker already froze
+        // the (empty) set for this period.
+        app(RecipeActions::class)->createIngredient($manager, [
+            'name_en' => 'Late Rice', 'canonical_unit' => 'g',
+        ]);
+        expect($service->closePeriod($manager, $branch, '2026-12-30', '2026-12-30'))->toHaveCount(0)
+            ->and(CostSnapshot::query()->count())->toBe(0)
+            ->and(DB::table('food_cost_period_closes')->count())->toBe(1);
+
+        // Snapshot rows without a close marker are a partial
+        // capture, never a closed period: the report flags
+        // it and close refuses instead of blessing the
+        // partial set or mixing in later references.
+        $ingredientId = DB::table('ingredients')->value('id');
+        CostSnapshot::create([
+            'tenant_id' => $manager->tenant_id, 'branch_id' => $branch->id,
+            'ingredient_id' => $ingredientId,
+            'period_start' => '2026-12-29', 'period_end' => '2026-12-29',
+            'reference_cost_micro' => 5_000_000,
+            'closing_quantity_milli' => 0, 'closing_value_paisa' => 0,
+            'closed_by_membership_id' => $manager->id, 'computed_at' => now(),
+        ]);
+        $report = $service->report($manager, $branch, '2026-12-29', '2026-12-29');
+        expect($report['snapshot']['used'])->toBeFalse()
+            ->and($report['coverage']['complete'])->toBeFalse()
+            ->and($report['coverage']['incomplete_reasons'])->toContain('incomplete_period_close');
+        expect(fn () => $service->closePeriod($manager, $branch, '2026-12-29', '2026-12-29'))
+            ->toThrow(ValidationException::class);
+        expect(DB::table('food_cost_period_closes')->count())->toBe(1);
+
+        // Rollback refuses on marker evidence alone, even
+        // though the closed period captured no snapshots for
+        // its own ingredient set.
+        $migration = require database_path('migrations/2026_12_31_000037_create_cost_snapshots_table.php');
+        expect(fn () => $migration->down())->toThrow(RuntimeException::class);
+        expect(Schema::hasTable('food_cost_period_closes'))->toBeTrue();
+    } finally {
+        Carbon::setTestNow();
+    }
+});
+
+test('served item without a deduction suppresses the actual percentage', function () {
+    [, $branch, $product, $manager] = foodCostWorld();
+    $recipes = app(RecipeActions::class);
+    $rice = $recipes->createIngredient($manager, ['name_en' => 'Rice', 'canonical_unit' => 'g']);
+    foodCostRecipe($manager, $product, [['ingredient_id' => $rice->id, 'quantity_milli' => 100_000]]);
+    foodCostReceive($manager, $branch, $rice, 2_000_000, 10_000);
+
+    Carbon::setTestNow(Carbon::parse('2026-12-31 12:00:00', 'Asia/Dhaka'));
+    try {
+        // Historical pre-engine serve: the item was served
+        // and sold before the stock engine existed, so no
+        // deduction ever posted and ledger actual cost
+        // understates consumption.
+        $order = app(PlaceOrder::class)->execute($branch, [
+            ['product_id' => $product->id, 'qty' => 1],
+        ], (string) Str::uuid());
+        DB::table('order_items')->where('id', $order->items->sole()->id)->update([
+            'fulfilment_status' => 'served', 'served_at' => now(),
+        ]);
+        app(BillingActions::class)->issueForOrder($order->fresh());
+
+        $report = app(FoodCostReportService::class)
+            ->report($manager, $branch, '2026-12-31', '2026-12-31');
+        expect($report['coverage']['served_without_deduction_count'])->toBe(1)
+            ->and($report['sales']['net_food_sales_paisa'])->toBe(28_000)
+            ->and($report['costs']['theoretical_cost_paisa'])->toBeNull()
+            // Actual % would present the missing consumption
+            // as a real (here zero) food-cost percentage.
+            ->and($report['percentages']['actual'])->toBeNull()
+            ->and($report['percentages']['theoretical'])->toBeNull();
+
+        // Refunding it cannot allocate a known item cost
+        // either: missing deduction is unknown, never zero.
+        $billing = app(BillingActions::class);
+        $invoice = DB::table('invoices')->sole();
+        $payment = $billing->recordPayment(
+            $branch, 'bkash', (int) $invoice->total_minor,
+            [(int) $invoice->id => (int) $invoice->total_minor],
+            (string) Str::uuid(), null, (int) $invoice->total_minor,
+        );
+        $invoiceModel = Invoice::withoutTenantScope()->findOrFail($invoice->id);
+        $refund = $billing->requestRefund(
+            $payment, $invoiceModel, (int) $invoice->total_minor, 'quality', (string) Str::uuid(),
+        );
+        $billing->payRefund($billing->approveRefund($refund, $manager));
+        $report = app(FoodCostReportService::class)
+            ->report($manager, $branch, '2026-12-31', '2026-12-31');
+        expect($report['sales']['refunded_item_cost_allocated_paisa'])->toBeNull();
     } finally {
         Carbon::setTestNow();
     }
