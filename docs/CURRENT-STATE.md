@@ -1,5 +1,71 @@
 # Current State
 
+Updated: 2026-12-31 (PR #51 residual P1, no merge: credit
+reversal is branch-authorised by the entry's source branch
+— damaged grant via its receipt, return grant via its
+return, application via its payable order, reversal via
+the entry it reverses — checked before the replay lookup,
+so a manager pinned to another branch cannot reverse this
+branch's grants/applications or replay a reversal key to
+read it back. Unresolvable source evidence fails closed
+for branch-assigned actors; tenant-wide purchasing staff
+keep tenant-level authority. Sibling sweep: supplier
+create/activate are tenant-wide (no branch on suppliers);
+PO create/order/cancel, receipt, return and application
+already branch-check. Parent uploads PR #51 + Nila
+re-review; MH merge approval still required)
+
+Updated: 2026-12-31 (PR #51 corrective, Nila P1/P2, no
+merge: credit application no longer trusts a caller-declared
+payable — applySupplierCredit takes the purchase order
+itself, only an ordered/partially-received/received order
+is a payable, and the payable amount is derived from its
+immutable line snapshots (gross purchase value, reference
+derived from the supplier invoice or PO id, source pinned
+to the order); cumulative net applications cap at that
+derived amount and at the outstanding credit, branch-
+assigned actors act only on their branch's orders, and an
+order carrying net applied credit cannot be cancelled
+until the application reverses (exact replay still returns
+the original after such a cancellation). Every credit
+ledger entry — damaged/return grant, application, reversal
+— records actor_membership_id as historical attribution
+with no FK (migration 000036; pre-000036 damaged grants
+keep null, their receipt carries it), so deleting the
+membership keeps the recorded ids. Internal credit-grant
+idempotency keys moved into the reserved internal:
+namespace and external callers cannot claim internal:,
+damaged-credit: or supplier-return-credit: prefixes (like
+serve:), so a squatted key cannot collide with a future
+grant insert and roll a receipt/return back. Parent
+uploads PR #51 + Nila re-review; MH merge approval still
+required)
+
+Updated: 2026-12-31 (P3-03b supplier returns & credit
+application/reversal, plan 5.2, no merge: migration 000036
+adds append-only supplier_returns plus payable/reversal/
+actor columns on the credit ledger. A return references one goods
+receipt line — on-hand quantity leaves by a `return`
+movement, consumed quantity (deduction/waste/spoilage/
+shortage-resolution outflows net of earlier consumed
+returns) records a zero-quantity valuation-adjustment cost
+variance, and transferred/count-missing stock rejects
+instead of masquerading as consumed. Credit grants at the
+batch cumulative proportional value; physical movement
+carries the cumulative take cost and variance absorbs the
+rounding paisa, so movements sum to the credit. Credit
+application settles a purchase-order payable derived from
+its immutable line snapshots (never caller-declared),
+cumulative net applications never exceed that payable or
+outstanding credit; reversal (partial allowed) of a grant/application
+is a new entry, grant reversal never below zero balance,
+reversals themselves irreversible. Supplier row lock
+serialises all credit mutations; genuine PG races for
+competing/same-key returns, applications, reversals and
+return-vs-waste. Rollback 000036 refuses with return/
+application/reversal evidence. No UI; food-cost gate next.
+Parent branch/PR/Nila; MH merge approval still required)
+
 Updated: 2026-12-31 (PR #50 residual P1s, no merge: the
 PO-line trigger now locks the parent purchase-order row
 before reading its status, so bulk line insert/delete

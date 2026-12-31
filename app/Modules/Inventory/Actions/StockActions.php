@@ -32,6 +32,7 @@ use App\Modules\Purchasing\Models\PurchaseOrderLine;
 use App\Modules\Purchasing\Models\PurchasePriceHistory;
 use App\Modules\Purchasing\Models\Supplier;
 use App\Modules\Purchasing\Models\SupplierCreditLedgerEntry;
+use App\Modules\Purchasing\Models\SupplierReturn;
 use App\Modules\Tenancy\Models\TenantSetting;
 use App\Modules\Tenancy\TenantContext;
 use App\Support\BusinessDate;
@@ -56,6 +57,8 @@ use Illuminate\Validation\ValidationException;
  * (plan 4.4). P3-02e adds branch transfers (plan 4.5).
  * P3-03a adds suppliers, purchase orders and partial goods
  * receipts with damaged-goods supplier credit (plan 5).
+ * P3-03b adds supplier returns (physical/consumed split) and
+ * credit application/reversal ledger entries.
  * No UI yet — later slices.
  *
  * Permission choice for receipt: creating valued stock is a
@@ -2254,6 +2257,17 @@ class StockActions
                     'purchase_order' => 'Only a draft or ordered purchase order with no receipts can be cancelled.',
                 ]);
             }
+            // Credit applied against this order's payable is
+            // spent against a purchase that must still happen:
+            // cancelling would strand the application on a
+            // payable that no longer exists. Reverse the
+            // application first. The order lock serialises
+            // this check against a concurrent application.
+            if (bccomp($this->netAppliedCreditPaisa($locked), '0') > 0) {
+                throw ValidationException::withMessages([
+                    'purchase_order' => 'Supplier credit is applied against this order; reverse the application before cancelling.',
+                ]);
+            }
             $locked->forceFill([
                 'status' => 'cancelled',
                 'cancelled_by_membership_id' => $actor->id,
@@ -2524,7 +2538,8 @@ class StockActions
                             'amount_paisa' => $plan['damaged_credit'],
                             'source_type' => 'goods_receipt_line',
                             'source_id' => $receiptLine->id,
-                            'idempotency_key' => 'damaged-credit:goods-receipt-line:'.$receiptLine->id,
+                            'actor_membership_id' => $actor->id,
+                            'idempotency_key' => 'internal:damaged-credit:goods-receipt-line:'.$receiptLine->id,
                             'payload_hash' => hash('sha256', json_encode(
                                 [$receiptLine->id, $plan['damaged_credit']], JSON_THROW_ON_ERROR,
                             )),
@@ -2569,6 +2584,493 @@ class StockActions
         }
     }
 
+    /**
+     * Record a supplier return against one goods receipt line
+     * (plan 5.2, P3-03b). The on-hand part of the receipt batch
+     * leaves by a `return` movement; the already-consumed part
+     * (deduction/waste/spoilage/shortage-resolution outflows,
+     * net of earlier consumed returns) records a zero-quantity
+     * valuation-adjustment cost variance instead of touching
+     * consumed allocations. Stock that left another way —
+     * transferred to another branch, count-missing — is not
+     * returnable here: the physical stock is elsewhere or the
+     * variance already stands. The whole return grants supplier
+     * credit at the batch's cumulative proportional value
+     * (cumulative returned quantity against batch value, so
+     * partial returns reconcile to the paisa); the physical
+     * movement carries the batch cumulative take cost and the
+     * variance movement absorbs any rounding difference, so
+     * movement costs always sum to the credit granted.
+     * Idempotent per tenant key.
+     *
+     * Lock order: registry claim -> ingredient gate -> supplier
+     * -> purchase order -> PO line -> batch (the receipt order,
+     * so a return serialises against receipts and consumption).
+     *
+     * @param  array{quantity_milli: int, reason: string, debit_reference?: string|null, idempotency_key: string}  $attrs
+     */
+    public function recordSupplierReturn(TenantMembership $actor, GoodsReceiptLine $receiptLine, array $attrs): SupplierReturn
+    {
+        $receipt = GoodsReceipt::withoutTenantScope()->findOrFail($receiptLine->goods_receipt_id);
+        $po = PurchaseOrder::withoutTenantScope()->findOrFail($receipt->purchase_order_id);
+        $branch = Branch::withoutTenantScope()->findOrFail($po->branch_id);
+        $this->assertPurchasingActor($actor, $branch, 'purchasing.orders.manage');
+        $poLine = PurchaseOrderLine::withoutTenantScope()->findOrFail($receiptLine->purchase_order_line_id);
+        $quantityMilli = (int) $attrs['quantity_milli'];
+        $reason = trim((string) $attrs['reason']);
+        $debitReference = trim((string) ($attrs['debit_reference'] ?? '')) ?: null;
+        if ($quantityMilli <= 0 || $reason === '') {
+            throw ValidationException::withMessages([
+                'quantity_milli' => 'A supplier return needs a positive quantity and a reason.',
+            ]);
+        }
+        if ($receiptLine->batch_id === null || $receiptLine->accepted_milli <= 0) {
+            throw ValidationException::withMessages([
+                'goods_receipt_line' => 'Only accepted stock can be returned; damaged goods already granted credit.',
+            ]);
+        }
+        $this->assertExternalIdempotencyKey($attrs['idempotency_key']);
+        $payloadHash = hash('sha256', json_encode(
+            [$receiptLine->id, $quantityMilli, $reason, $debitReference], JSON_THROW_ON_ERROR,
+        ));
+
+        return DB::transaction(function () use ($actor, $branch, $po, $poLine, $receiptLine, $quantityMilli, $reason, $debitReference, $attrs, $payloadHash) {
+            $this->claimIdempotencyKey($branch->tenant_id, $attrs['idempotency_key'], 'supplier_return', $payloadHash);
+            $this->lockIngredientGates($branch->tenant_id, $branch->id, [$poLine->ingredient_id]);
+            Supplier::withoutTenantScope()->whereKey($po->supplier_id)->lockForUpdate()->firstOrFail();
+            $lockedPo = PurchaseOrder::withoutTenantScope()->whereKey($po->id)->lockForUpdate()->firstOrFail();
+            $lockedLine = PurchaseOrderLine::withoutTenantScope()->whereKey($poLine->id)->lockForUpdate()->firstOrFail();
+
+            $replay = SupplierReturn::withoutTenantScope()
+                ->where('tenant_id', $branch->tenant_id)
+                ->where('idempotency_key', $attrs['idempotency_key'])
+                ->first();
+            if ($replay !== null) {
+                if (! hash_equals((string) $replay->payload_hash, $payloadHash)) {
+                    throw ValidationException::withMessages(['idempotency_key' => 'This key was already used for a different supplier return.']);
+                }
+                $this->evaluateLowStockAlert($branch, $lockedLine->ingredient_id);
+
+                return $replay;
+            }
+
+            $batch = StockBatch::withoutTenantScope()->whereKey($receiptLine->batch_id)->lockForUpdate()->firstOrFail();
+            $priorReturns = SupplierReturn::withoutTenantScope()
+                ->where('goods_receipt_line_id', $receiptLine->id)
+                ->get(['quantity_milli', 'consumed_milli']);
+            $priorReturned = '0';
+            $priorConsumed = '0';
+            foreach ($priorReturns as $prior) {
+                $priorReturned = bcadd($priorReturned, (string) $prior->quantity_milli);
+                $priorConsumed = bcadd($priorConsumed, (string) $prior->consumed_milli);
+            }
+            if (bccomp(bcadd($priorReturned, (string) $quantityMilli), (string) $receiptLine->accepted_milli) > 0) {
+                throw ValidationException::withMessages([
+                    'quantity_milli' => 'Return quantity exceeds the accepted quantity not already returned.',
+                ]);
+            }
+
+            // Consumed = real consumption outflows of this
+            // batch, net of consumed quantity already returned.
+            // Transfers out and count-missing stock are neither
+            // on hand nor consumed, so they cap the return.
+            $consumedOut = '0';
+            $outflows = StockMovement::withoutTenantScope()
+                ->where('batch_id', $batch->id)
+                ->whereIn('type', ['deduction', 'waste', 'spoilage', 'shortage_resolution'])
+                ->get(['quantity_milli']);
+            foreach ($outflows as $outflow) {
+                if ($outflow->quantity_milli < 0) {
+                    $consumedOut = bcadd($consumedOut, bcsub('0', (string) $outflow->quantity_milli));
+                }
+            }
+            $availableConsumed = bcsub($consumedOut, $priorConsumed);
+            if (bccomp($availableConsumed, '0') < 0) {
+                $availableConsumed = '0';
+            }
+            $physicalMilli = min($quantityMilli, $batch->remaining_milli);
+            $consumedMilli = $quantityMilli - $physicalMilli;
+            if (bccomp((string) $consumedMilli, $availableConsumed) > 0) {
+                throw ValidationException::withMessages([
+                    'quantity_milli' => 'Part of this stock is neither on hand nor consumed (transferred or count-missing) and cannot be returned from this branch.',
+                ]);
+            }
+
+            $creditAmount = self::cumulativeValuePaisa($batch, bcadd($priorReturned, (string) $quantityMilli))
+                - self::cumulativeValuePaisa($batch, $priorReturned);
+            $physicalValue = $physicalMilli > 0
+                ? self::cumulativeAllocationCost($batch, $physicalMilli)
+                : 0;
+            $varianceValue = $creditAmount - $physicalValue;
+
+            $return = SupplierReturn::create([
+                'tenant_id' => $branch->tenant_id,
+                'branch_id' => $branch->id,
+                'supplier_id' => $lockedPo->supplier_id,
+                'goods_receipt_line_id' => $receiptLine->id,
+                'purchase_order_line_id' => $lockedLine->id,
+                'batch_id' => $batch->id,
+                'quantity_milli' => $quantityMilli,
+                'physical_milli' => $physicalMilli,
+                'consumed_milli' => $consumedMilli,
+                'credit_amount_paisa' => $creditAmount,
+                'physical_value_paisa' => $physicalValue,
+                'variance_value_paisa' => $varianceValue,
+                'reason' => $reason,
+                'status' => 'credited',
+                'debit_reference' => $debitReference,
+                'recorded_by_membership_id' => $actor->id,
+                'returned_at' => now(),
+                'idempotency_key' => $attrs['idempotency_key'],
+                'payload_hash' => $payloadHash,
+            ]);
+
+            $groupId = (string) Str::uuid();
+            $base = [
+                'tenant_id' => $branch->tenant_id,
+                'branch_id' => $branch->id,
+                'ingredient_id' => $lockedLine->ingredient_id,
+                'batch_id' => $batch->id,
+                'reference_type' => 'supplier_return',
+                'reference_id' => $return->id,
+                'actor_membership_id' => $actor->id,
+                'business_date' => BusinessDate::forBranch($branch),
+                'movement_group_id' => $groupId,
+                'created_at' => now(),
+            ];
+            if ($physicalMilli > 0) {
+                StockMovement::create(array_merge($base, [
+                    'type' => 'return',
+                    'quantity_milli' => -$physicalMilli,
+                    'cost_paisa' => -$physicalValue,
+                    'reason' => $reason,
+                ]));
+                $remaining = $batch->remaining_milli - $physicalMilli;
+                $batch->forceFill([
+                    'remaining_milli' => $remaining,
+                    'allocated_milli' => self::toInt(bcadd((string) $batch->allocated_milli, (string) $physicalMilli)),
+                    'allocated_value_paisa' => self::toInt(bcadd((string) $batch->allocated_value_paisa, (string) $physicalValue)),
+                    'status' => $remaining === 0 ? 'depleted' : $batch->status,
+                    'version' => $batch->version + 1,
+                ])->save();
+            }
+            if ($varianceValue !== 0) {
+                StockMovement::create(array_merge($base, [
+                    'type' => 'valuation_adjustment',
+                    'quantity_milli' => 0,
+                    'cost_paisa' => -$varianceValue,
+                    'reason' => 'supplier_return_consumed',
+                ]));
+            }
+            SupplierCreditLedgerEntry::create([
+                'tenant_id' => $branch->tenant_id,
+                'supplier_id' => $lockedPo->supplier_id,
+                'entry_type' => 'credit_grant',
+                'amount_paisa' => $creditAmount,
+                'source_type' => 'supplier_return',
+                'source_id' => $return->id,
+                'reason' => $reason,
+                'actor_membership_id' => $actor->id,
+                'idempotency_key' => 'internal:supplier-return-credit:'.$return->id,
+                'payload_hash' => hash('sha256', json_encode(
+                    [$return->id, $creditAmount], JSON_THROW_ON_ERROR,
+                )),
+            ]);
+            $lockedLine->forceFill([
+                'returned_milli' => self::toInt(bcadd((string) $lockedLine->returned_milli, (string) $quantityMilli)),
+            ])->save();
+            $lockedPo->forceFill(['version' => $lockedPo->version + 1])->save();
+            $this->evaluateLowStockAlert($branch, $lockedLine->ingredient_id);
+
+            return $return;
+        });
+    }
+
+    /**
+     * Apply supplier credit against a purchase order payable
+     * (plan 5.2). The payable is never caller-declared: it is
+     * an ordered (or partly/fully received) purchase order of
+     * the supplier, and its amount is derived from the order's
+     * immutable line snapshots — the gross purchase value the
+     * credit settles part of. Cumulative net applications
+     * against that order (applications minus their reversals)
+     * can never exceed the derived payable, and no application
+     * can exceed the outstanding credit. The supplier row lock
+     * serialises every credit mutation and the order lock
+     * serialises against cancellation, so concurrent
+     * applications cannot both spend one balance or one
+     * payable, and an order carrying net applied credit cannot
+     * be cancelled out from under it. Idempotent per tenant
+     * key; an exact replay returns the original entry even if
+     * the order has since been cancelled after a reversal.
+     *
+     * @param  array{amount_paisa: int, reason?: string|null, idempotency_key: string}  $attrs
+     */
+    public function applySupplierCredit(TenantMembership $actor, PurchaseOrder $payableOrder, array $attrs): SupplierCreditLedgerEntry
+    {
+        $branch = Branch::withoutTenantScope()->findOrFail($payableOrder->branch_id);
+        $this->assertPurchasingActor($actor, $branch, 'purchasing.orders.manage');
+        $amount = (int) $attrs['amount_paisa'];
+        $reason = trim((string) ($attrs['reason'] ?? '')) ?: null;
+        if ($amount <= 0) {
+            throw ValidationException::withMessages([
+                'amount_paisa' => 'Credit application needs a positive amount.',
+            ]);
+        }
+        $this->assertExternalIdempotencyKey($attrs['idempotency_key']);
+        $payloadHash = hash('sha256', json_encode(
+            [$payableOrder->id, $payableOrder->supplier_id, $amount, $reason], JSON_THROW_ON_ERROR,
+        ));
+
+        return DB::transaction(function () use ($actor, $branch, $payableOrder, $amount, $reason, $attrs, $payloadHash) {
+            $this->claimIdempotencyKey($branch->tenant_id, $attrs['idempotency_key'], 'supplier_credit_apply', $payloadHash);
+            $supplier = Supplier::withoutTenantScope()->whereKey($payableOrder->supplier_id)->lockForUpdate()->firstOrFail();
+            $locked = PurchaseOrder::withoutTenantScope()->whereKey($payableOrder->id)->lockForUpdate()->firstOrFail();
+
+            $replay = SupplierCreditLedgerEntry::withoutTenantScope()
+                ->where('tenant_id', $branch->tenant_id)
+                ->where('idempotency_key', $attrs['idempotency_key'])
+                ->first();
+            if ($replay !== null) {
+                if (! hash_equals((string) $replay->payload_hash, $payloadHash)) {
+                    throw ValidationException::withMessages(['idempotency_key' => 'This key was already used for a different credit application.']);
+                }
+
+                return $replay;
+            }
+            if (! in_array($locked->status, ['ordered', 'partially_received', 'received'], true)) {
+                throw ValidationException::withMessages([
+                    'purchase_order' => 'Only an ordered purchase order is a payable credit can settle.',
+                ]);
+            }
+            if ($amount > $this->supplierCreditBalancePaisa($supplier)) {
+                throw ValidationException::withMessages([
+                    'amount_paisa' => 'Credit application exceeds the outstanding supplier credit.',
+                ]);
+            }
+            $payableAmount = $this->purchaseOrderPayablePaisa($locked);
+            if ($payableAmount <= 0
+                || bccomp(bcadd($this->netAppliedCreditPaisa($locked), (string) $amount), (string) $payableAmount) > 0) {
+                throw ValidationException::withMessages([
+                    'amount_paisa' => 'Credit application exceeds the purchase order payable amount.',
+                ]);
+            }
+
+            return SupplierCreditLedgerEntry::create([
+                'tenant_id' => $branch->tenant_id,
+                'supplier_id' => $locked->supplier_id,
+                'entry_type' => 'credit_applied',
+                'amount_paisa' => $amount,
+                'source_type' => 'purchase_order',
+                'source_id' => $locked->id,
+                'payable_reference' => $locked->supplier_invoice_no ?? 'PO-'.$locked->id,
+                'payable_amount_paisa' => $payableAmount,
+                'reason' => $reason,
+                'actor_membership_id' => $actor->id,
+                'idempotency_key' => $attrs['idempotency_key'],
+                'payload_hash' => $payloadHash,
+            ]);
+        });
+    }
+
+    /** Gross payable of a purchase order: its immutable line snapshot total. */
+    private function purchaseOrderPayablePaisa(PurchaseOrder $po): int
+    {
+        $total = '0';
+        foreach (PurchaseOrderLine::withoutTenantScope()
+            ->where('purchase_order_id', $po->id)->get(['line_value_paisa']) as $line) {
+            $total = bcadd($total, (string) $line->line_value_paisa);
+        }
+
+        return self::toInt($total);
+    }
+
+    /**
+     * Net credit applied against one purchase order payable:
+     * applications sourced to the order minus reversals of
+     * those applications, as a bcmath string.
+     */
+    private function netAppliedCreditPaisa(PurchaseOrder $po): string
+    {
+        $applications = SupplierCreditLedgerEntry::withoutTenantScope()
+            ->where('tenant_id', $po->tenant_id)
+            ->where('supplier_id', $po->supplier_id)
+            ->where('entry_type', 'credit_applied')
+            ->where('source_type', 'purchase_order')
+            ->where('source_id', $po->id)
+            ->get(['id', 'amount_paisa']);
+        $net = '0';
+        foreach ($applications as $application) {
+            $net = bcadd($net, (string) $application->amount_paisa);
+        }
+        if ($applications->isNotEmpty()) {
+            foreach (SupplierCreditLedgerEntry::withoutTenantScope()
+                ->where('entry_type', 'credit_reversed')
+                ->whereIn('reversal_of_id', $applications->pluck('id'))
+                ->get(['amount_paisa']) as $reversal) {
+                $net = bcsub($net, (string) $reversal->amount_paisa);
+            }
+        }
+
+        return $net;
+    }
+
+    /**
+     * Reverse a credit grant or application by a new ledger
+     * entry (plan 5.2) — issued history is never edited.
+     * Partial reversal is allowed up to the unreversed
+     * remainder; amount defaults to that remainder. Reversing
+     * an application restores outstanding credit and payable
+     * capacity; reversing a grant subtracts and can never push
+     * the outstanding balance below zero while part of the
+     * credit is already applied. A reversal cannot itself be
+     * reversed — post a fresh application/grant instead.
+     * Branch-assigned actors act only on entries sourced from
+     * their branch (damaged grant: its receipt, return grant:
+     * its return, application: its payable order), exactly
+     * like applying credit; the check runs before the replay
+     * lookup so another branch cannot replay a reversal key
+     * to read the entry back. Idempotent per tenant key.
+     *
+     * @param  array{amount_paisa?: int|null, reason: string, idempotency_key: string}  $attrs
+     */
+    public function reverseSupplierCredit(TenantMembership $actor, SupplierCreditLedgerEntry $entry, array $attrs): SupplierCreditLedgerEntry
+    {
+        $branch = $this->supplierCreditEntryBranch($entry);
+        if ($branch !== null) {
+            $this->assertPurchasingActor($actor, $branch, 'purchasing.orders.manage');
+        } elseif ($actor->tenant_id !== $entry->tenant_id
+            || $actor->branch_id !== null
+            || ! RolePermissions::allows($actor, 'purchasing.orders.manage')) {
+            // No resolvable source branch (unknown or missing
+            // source evidence): branch-assigned actors fail
+            // closed; tenant-wide purchasing staff keep the
+            // tenant-level authority the balance itself has.
+            throw new AuthorizationException('You cannot reverse supplier credit.');
+        }
+        $requestedAmount = isset($attrs['amount_paisa']) ? (int) $attrs['amount_paisa'] : null;
+        $reason = trim((string) $attrs['reason']);
+        if (($requestedAmount !== null && $requestedAmount <= 0) || $reason === '') {
+            throw ValidationException::withMessages([
+                'amount_paisa' => 'Credit reversal needs a positive amount and a reason.',
+            ]);
+        }
+        $this->assertExternalIdempotencyKey($attrs['idempotency_key']);
+        $payloadHash = hash('sha256', json_encode(
+            [$entry->id, $requestedAmount, $reason], JSON_THROW_ON_ERROR,
+        ));
+
+        return DB::transaction(function () use ($actor, $entry, $requestedAmount, $reason, $attrs, $payloadHash) {
+            $this->claimIdempotencyKey($entry->tenant_id, $attrs['idempotency_key'], 'supplier_credit_reverse', $payloadHash);
+            $supplier = Supplier::withoutTenantScope()->whereKey($entry->supplier_id)->lockForUpdate()->firstOrFail();
+            $locked = SupplierCreditLedgerEntry::withoutTenantScope()->whereKey($entry->id)->lockForUpdate()->firstOrFail();
+
+            $replay = SupplierCreditLedgerEntry::withoutTenantScope()
+                ->where('tenant_id', $entry->tenant_id)
+                ->where('idempotency_key', $attrs['idempotency_key'])
+                ->first();
+            if ($replay !== null) {
+                if (! hash_equals((string) $replay->payload_hash, $payloadHash)) {
+                    throw ValidationException::withMessages(['idempotency_key' => 'This key was already used for a different credit reversal.']);
+                }
+
+                return $replay;
+            }
+            if (! in_array($locked->entry_type, ['credit_grant', 'credit_applied'], true)) {
+                throw ValidationException::withMessages([
+                    'entry' => 'Only a credit grant or application can be reversed.',
+                ]);
+            }
+            $reversed = '0';
+            foreach (SupplierCreditLedgerEntry::withoutTenantScope()
+                ->where('reversal_of_id', $locked->id)->get(['amount_paisa']) as $prior) {
+                $reversed = bcadd($reversed, (string) $prior->amount_paisa);
+            }
+            $remaining = bcsub((string) $locked->amount_paisa, $reversed);
+            $amount = $requestedAmount ?? self::toInt($remaining);
+            if ($amount <= 0 || bccomp((string) $amount, $remaining) > 0) {
+                throw ValidationException::withMessages([
+                    'amount_paisa' => 'Credit reversal exceeds the unreversed remainder of this entry.',
+                ]);
+            }
+            if ($locked->entry_type === 'credit_grant'
+                && $amount > $this->supplierCreditBalancePaisa($supplier)) {
+                throw ValidationException::withMessages([
+                    'amount_paisa' => 'Reversing this grant would push outstanding credit below zero; reverse an application first.',
+                ]);
+            }
+
+            return SupplierCreditLedgerEntry::create([
+                'tenant_id' => $locked->tenant_id,
+                'supplier_id' => $locked->supplier_id,
+                'entry_type' => 'credit_reversed',
+                'amount_paisa' => $amount,
+                'source_type' => 'supplier_credit_ledger',
+                'source_id' => $locked->id,
+                'payable_reference' => $locked->payable_reference,
+                'payable_amount_paisa' => $locked->payable_amount_paisa,
+                'reversal_of_id' => $locked->id,
+                'reason' => $reason,
+                'actor_membership_id' => $actor->id,
+                'idempotency_key' => $attrs['idempotency_key'],
+                'payload_hash' => $payloadHash,
+            ]);
+        });
+    }
+
+    /**
+     * Source branch of a credit ledger entry, for branch
+     * authorisation of reversals: an application belongs to
+     * its payable order's branch, a return grant to its
+     * return's branch, a damaged grant to its receipt's
+     * branch, and a reversal to the entry it reverses.
+     * Null when the source evidence is unknown, missing or
+     * belongs to another tenant — callers fail closed for
+     * branch-assigned actors.
+     */
+    private function supplierCreditEntryBranch(SupplierCreditLedgerEntry $entry): ?Branch
+    {
+        $seen = [];
+        $current = $entry;
+        while ($current->entry_type === 'credit_reversed'
+            && $current->reversal_of_id !== null
+            && ! isset($seen[$current->id])) {
+            $seen[$current->id] = true;
+            $original = SupplierCreditLedgerEntry::withoutTenantScope()
+                ->where('tenant_id', $entry->tenant_id)
+                ->find($current->reversal_of_id);
+            if ($original === null) {
+                return null;
+            }
+            $current = $original;
+        }
+        if ($current->source_id === null) {
+            return null;
+        }
+        $branchId = match ($current->source_type) {
+            'purchase_order' => PurchaseOrder::withoutTenantScope()
+                ->where('tenant_id', $entry->tenant_id)
+                ->whereKey($current->source_id)->value('branch_id'),
+            'supplier_return' => SupplierReturn::withoutTenantScope()
+                ->where('tenant_id', $entry->tenant_id)
+                ->whereKey($current->source_id)->value('branch_id'),
+            'goods_receipt_line' => GoodsReceipt::withoutTenantScope()
+                ->where('tenant_id', $entry->tenant_id)
+                ->whereKey(GoodsReceiptLine::withoutTenantScope()
+                    ->where('tenant_id', $entry->tenant_id)
+                    ->whereKey($current->source_id)->value('goods_receipt_id'))
+                ->value('branch_id'),
+            default => null,
+        };
+        if ($branchId === null) {
+            return null;
+        }
+
+        return Branch::withoutTenantScope()
+            ->where('tenant_id', $entry->tenant_id)
+            ->find($branchId);
+    }
+
     /** Supplier credit balance derivable from the ledger (plan 5.2). */
     public function supplierCreditBalancePaisa(Supplier $supplier): int
     {
@@ -2576,9 +3078,19 @@ class StockActions
         $entries = SupplierCreditLedgerEntry::withoutTenantScope()
             ->where('tenant_id', $supplier->tenant_id)
             ->where('supplier_id', $supplier->id)
-            ->get(['entry_type', 'amount_paisa']);
+            ->get(['id', 'entry_type', 'amount_paisa', 'reversal_of_id']);
+        $typesById = $entries->pluck('entry_type', 'id');
         foreach ($entries as $entry) {
-            $balance = $entry->entry_type === 'credit_applied'
+            // Grant adds, application subtracts, reversal takes
+            // the opposite sign of the entry it reverses (an
+            // orphan reversal with no recorded original is an
+            // application reversal, the pre-P3-03b reading).
+            $sign = match ($entry->entry_type) {
+                'credit_applied' => -1,
+                'credit_reversed' => ($typesById[$entry->reversal_of_id] ?? 'credit_applied') === 'credit_grant' ? -1 : 1,
+                default => 1,
+            };
+            $balance = $sign < 0
                 ? bcsub($balance, (string) $entry->amount_paisa)
                 : bcadd($balance, (string) $entry->amount_paisa);
         }
@@ -3045,13 +3557,24 @@ class StockActions
         return is_int($value) && $value >= 0 ? $value : $default;
     }
 
-    /** Internal serve keys are reserved; external callers cannot claim one. */
+    /**
+     * Internal idempotency keys are reserved; external callers
+     * cannot claim one. Serve deductions and the supplier
+     * credit grants posted as a side effect of a receipt or
+     * return generate their own keys — if a caller could claim
+     * that namespace first, the grant insert would collide and
+     * roll the whole receipt/return back. The pre-namespace
+     * grant prefixes stay reserved too, so keys already issued
+     * under them cannot be squatted either.
+     */
     private function assertExternalIdempotencyKey(string $key): void
     {
-        if (str_starts_with($key, 'serve:')) {
-            throw ValidationException::withMessages([
-                'idempotency_key' => 'This idempotency key prefix is reserved for serve deductions.',
-            ]);
+        foreach (['serve:', 'internal:', 'damaged-credit:', 'supplier-return-credit:'] as $prefix) {
+            if (str_starts_with($key, $prefix)) {
+                throw ValidationException::withMessages([
+                    'idempotency_key' => 'This idempotency key prefix is reserved for internal operations.',
+                ]);
+            }
         }
     }
 
