@@ -119,14 +119,18 @@ class Order extends Model
      * this order — direct order invoices plus session/split
      * invoices linked through their lines (QA round 4 P1-5).
      *
-     * @return array{invoices: int, balance_minor: int, net_paid_minor: int, refunded_minor: int, uncovered_minor: int, status: string}
+     * @return array{invoices: int, balance_minor: int, net_paid_minor: int, credit_applied_minor: int, written_off_minor: int, refunded_minor: int, uncovered_minor: int, status: string}
      */
     public function settlement(): array
     {
         $invoices = $this->liveInvoices();
         $invoiceIds = $invoices->pluck('id');
         $balance = (int) $invoices->sum('balance_minor_cache');
+        // Paid cache is collected cash only; credit/write-off
+        // settlement is reported as its own component.
         $netPaid = (int) $invoices->sum('paid_minor_cache');
+        $creditApplied = (int) $invoices->sum(fn (Invoice $invoice) => $invoice->netCreditAppliedMinor());
+        $writtenOff = (int) $invoices->sum(fn (Invoice $invoice) => $invoice->netWrittenOffMinor());
         $refunded = (int) DB::table('refunds')->whereIn('invoice_id', $invoiceIds)->where('status', 'paid')->sum('amount_minor');
 
         $chargeable = (int) $this->items()->whereNull('voided_at')->where('line_total_minor', '>', 0)->sum('line_total_minor');
@@ -139,10 +143,10 @@ class Order extends Model
 
         $status = match (true) {
             $invoices->isEmpty() => 'unpaid',
-            $balance === 0 && $uncovered === 0 && $refunded > 0 && $netPaid === 0 => 'refunded',
+            $balance === 0 && $uncovered === 0 && $refunded > 0 && $netPaid === 0 && $creditApplied === 0 && $writtenOff === 0 => 'refunded',
             $balance === 0 && $uncovered === 0 && $refunded > 0 => 'partially_paid',
             $balance === 0 && $uncovered === 0 => 'paid',
-            $netPaid > 0 || $refunded > 0 => 'partially_paid',
+            $netPaid > 0 || $creditApplied > 0 || $writtenOff > 0 || $refunded > 0 => 'partially_paid',
             default => 'unpaid',
         };
 
@@ -150,6 +154,8 @@ class Order extends Model
             'invoices' => $invoices->count(),
             'balance_minor' => $balance,
             'net_paid_minor' => $netPaid,
+            'credit_applied_minor' => $creditApplied,
+            'written_off_minor' => $writtenOff,
             'refunded_minor' => $refunded,
             'uncovered_minor' => $uncovered,
             'status' => $status,
