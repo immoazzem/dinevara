@@ -7,14 +7,17 @@ use App\Modules\Billing\Models\Invoice;
 use App\Modules\Billing\Models\OutstandingFollowup;
 use App\Modules\Billing\Models\Payment;
 use App\Modules\Billing\Models\PaymentAllocation;
+use App\Modules\Customers\LoyaltyService;
 use App\Modules\Customers\Models\Customer;
 use App\Modules\Floor\Models\Branch;
 use App\Modules\Identity\Models\TenantMembership;
 use App\Modules\Identity\RolePermissions;
+use App\Modules\Ordering\Models\Order;
 use App\Support\BusinessDate;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Database\QueryException;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 
@@ -24,12 +27,16 @@ use Illuminate\Validation\ValidationException;
  * v1 semantics. Used by BillingActions; $this->outbox is the
  * shared OutboxRecorder.
  *
- * Lock order follows the established hierarchy: payment ->
- * invoice -> customer for credit operations (recordPayment
- * locks invoices, then orders, branch, customers), invoice
- * alone for follow-ups. The customer row serialises every
- * credit balance derivation for that customer; the invoice
- * row serialises write-off against collection.
+ * Lock order follows the established hierarchy exactly:
+ * payment -> invoices ID order -> orders ID order -> branch
+ * -> customer -> ledger/follow-up row. recordPayment locks
+ * cash session -> invoices -> orders -> branch -> customers,
+ * so taking customer (or the ledger insert's branch FK)
+ * before order/branch deadlocked against a sibling-invoice
+ * payment on the same order/customer. The customer row
+ * serialises every credit balance derivation; parent rows
+ * are locked before ledger inserts so implicit FK KEY SHARE
+ * locks never invert the hierarchy.
  */
 trait CreditOutstandingActions
 {
@@ -56,6 +63,7 @@ trait CreditOutstandingActions
         try {
             return DB::transaction(function () use ($actor, $branch, $customer, $amountMinor, $reason, $idempotencyKey, $sourcePayment, $payloadHash) {
                 $lockedPayment = null;
+                $sourceInvoices = collect();
                 if ($sourcePayment !== null) {
                     $lockedPayment = Payment::withoutTenantScope()->lockForUpdate()->findOrFail($sourcePayment->id);
                     if ((int) $lockedPayment->tenant_id !== (int) $branch->tenant_id
@@ -63,7 +71,16 @@ trait CreditOutstandingActions
                         || $lockedPayment->status !== 'captured') {
                         throw ValidationException::withMessages(['payment' => 'Overpayment credit needs a captured payment at this branch.']);
                     }
+                    $sourceInvoiceIds = PaymentAllocation::withoutTenantScope()
+                        ->where('tenant_id', $branch->tenant_id)
+                        ->where('payment_id', $lockedPayment->id)
+                        ->orderBy('invoice_id')->pluck('invoice_id')->unique()->values();
+                    foreach ($sourceInvoiceIds as $sourceInvoiceId) {
+                        $sourceInvoices->push(Invoice::withoutTenantScope()->lockForUpdate()->findOrFail($sourceInvoiceId));
+                    }
+                    $this->lockInvoiceOrders($sourceInvoices);
                 }
+                Branch::withoutTenantScope()->lockForUpdate()->findOrFail($branch->id);
                 $lockedCustomer = Customer::withoutTenantScope()->lockForUpdate()->findOrFail($customer->id);
                 if ((int) $lockedCustomer->tenant_id !== (int) $branch->tenant_id) {
                     throw ValidationException::withMessages(['customer' => 'Customer belongs to another restaurant.']);
@@ -76,6 +93,18 @@ trait CreditOutstandingActions
                 }
 
                 if ($lockedPayment !== null) {
+                    // The recipient is bound to the payment: the
+                    // unallocated remainder belongs to the sole
+                    // customer behind its allocated invoices.
+                    // No allocation, an unknown customer, or
+                    // several customers means no single recipient
+                    // exists and the grant is refused.
+                    $recipientIds = $sourceInvoices
+                        ->map(fn (Invoice $invoice) => $invoice->loyalty_customer_id ?? $invoice->customer()?->id)
+                        ->filter()->unique()->values();
+                    if ($recipientIds->count() !== 1 || (int) $recipientIds->first() !== (int) $lockedCustomer->id) {
+                        throw ValidationException::withMessages(['customer' => 'Overpayment credit can only go to the customer who made this payment.']);
+                    }
                     // Refundable overpayment is exactly the part of
                     // the captured payment never allocated, minus
                     // credit already granted against it (net of
@@ -122,10 +151,10 @@ trait CreditOutstandingActions
 
     /**
      * Apply customer credit to one of that customer's invoices.
-     * Allocation-like: it settles the collectible balance and
-     * the paid cache without minting a cash payment, so gross
-     * payments / net collections stay reconcilable separately
-     * from credits (plan 7).
+     * Allocation-like: it settles the collectible balance
+     * without minting a cash payment or inflating the paid
+     * cache, so gross payments / net collections and loyalty
+     * stay reconcilable separately from credits (plan 7).
      */
     public function applyCustomerCredit(TenantMembership $actor, Customer $customer, Invoice $invoice, int $amountMinor, string $idempotencyKey): CreditLedgerEntry
     {
@@ -142,7 +171,7 @@ trait CreditOutstandingActions
 
         try {
             return DB::transaction(function () use ($actor, $customer, $invoice, $amountMinor, $idempotencyKey, $payloadHash) {
-                $lockedInvoice = Invoice::withoutTenantScope()->lockForUpdate()->findOrFail($invoice->id);
+                $lockedInvoice = $this->lockInvoiceHierarchy($invoice->id);
                 $lockedCustomer = Customer::withoutTenantScope()->lockForUpdate()->findOrFail($customer->id);
                 if ((int) $lockedCustomer->tenant_id !== (int) $lockedInvoice->tenant_id) {
                     throw ValidationException::withMessages(['customer' => 'Customer belongs to another restaurant.']);
@@ -179,6 +208,10 @@ trait CreditOutstandingActions
                     'payload_hash' => $payloadHash,
                 ]);
                 $lockedInvoice->refreshPaymentCache();
+                // Credit completing settlement earns loyalty on
+                // the cash actually collected (paid cache),
+                // never on the credit component.
+                app(LoyaltyService::class)->earnForPaidInvoice($lockedInvoice->fresh());
                 $this->outbox->record('credit.applied', 'credit_ledger_entry', (string) $entry->id, [
                     'customer_id' => $lockedCustomer->id, 'invoice_id' => $lockedInvoice->id, 'amount_minor' => $amountMinor,
                 ], (int) $lockedInvoice->tenant_id);
@@ -218,7 +251,9 @@ trait CreditOutstandingActions
             return DB::transaction(function () use ($actor, $pre, $amountMinor, $reason, $idempotencyKey, $payloadHash) {
                 $lockedInvoice = null;
                 if ($pre->invoice_id !== null) {
-                    $lockedInvoice = Invoice::withoutTenantScope()->lockForUpdate()->findOrFail($pre->invoice_id);
+                    $lockedInvoice = $this->lockInvoiceHierarchy((int) $pre->invoice_id);
+                } else {
+                    Branch::withoutTenantScope()->lockForUpdate()->findOrFail($pre->branch_id);
                 }
                 $lockedCustomer = Customer::withoutTenantScope()->lockForUpdate()->findOrFail($pre->customer_id);
                 $locked = CreditLedgerEntry::withoutTenantScope()->lockForUpdate()->findOrFail($pre->id);
@@ -380,7 +415,7 @@ trait CreditOutstandingActions
 
         try {
             return DB::transaction(function () use ($actor, $pre, $amountMinor, $reason, $idempotencyKey, $payloadHash) {
-                $lockedInvoice = Invoice::withoutTenantScope()->lockForUpdate()->findOrFail($pre->invoice_id);
+                $lockedInvoice = $this->lockInvoiceHierarchy((int) $pre->invoice_id);
                 $locked = OutstandingFollowup::withoutTenantScope()->lockForUpdate()->findOrFail($pre->id);
                 if ((int) $lockedInvoice->tenant_id !== (int) $locked->tenant_id
                     || (int) $lockedInvoice->branch_id !== (int) $locked->branch_id) {
@@ -445,7 +480,7 @@ trait CreditOutstandingActions
 
         try {
             return DB::transaction(function () use ($actor, $invoice, $entryType, $amountMinor, $note, $idempotencyKey, $ability, $payloadHash) {
-                $lockedInvoice = Invoice::withoutTenantScope()->lockForUpdate()->findOrFail($invoice->id);
+                $lockedInvoice = $this->lockInvoiceHierarchy($invoice->id);
                 $freshActor = $this->freshBillingActor($actor, (int) $lockedInvoice->tenant_id, (int) $lockedInvoice->branch_id, $ability);
 
                 $existing = $this->followupReplay((int) $lockedInvoice->tenant_id, $idempotencyKey, $payloadHash);
@@ -472,6 +507,9 @@ trait CreditOutstandingActions
                 ]);
                 if ($entryType === 'writeoff') {
                     $lockedInvoice->refreshPaymentCache();
+                    // Write-off completing settlement earns on
+                    // collected cash only, like credit.
+                    app(LoyaltyService::class)->earnForPaidInvoice($lockedInvoice->fresh());
                 }
                 $this->outbox->record(
                     $entryType === 'writeoff' ? 'outstanding.written_off' : 'outstanding.reminded',
@@ -490,6 +528,32 @@ trait CreditOutstandingActions
             }
 
             return $winner;
+        }
+    }
+
+    /**
+     * Canonical invoice hierarchy: invoice -> its orders ID
+     * order -> branch. Callers then lock customer / ledger
+     * rows, matching recordPayment exactly.
+     */
+    private function lockInvoiceHierarchy(int $invoiceId): Invoice
+    {
+        $lockedInvoice = Invoice::withoutTenantScope()->lockForUpdate()->findOrFail($invoiceId);
+        $this->lockInvoiceOrders(collect([$lockedInvoice]));
+        Branch::withoutTenantScope()->lockForUpdate()->findOrFail($lockedInvoice->branch_id);
+
+        return $lockedInvoice;
+    }
+
+    /** @param  Collection<int, Invoice>  $invoices */
+    private function lockInvoiceOrders($invoices): void
+    {
+        $orderIds = $invoices
+            ->flatMap(fn (Invoice $invoice) => collect([$invoice->order_id])
+                ->merge($invoice->lines()->join('order_items', 'order_items.id', '=', 'invoice_lines.order_item_id')->pluck('order_items.order_id')))
+            ->filter()->unique()->sort()->values();
+        foreach ($orderIds as $orderId) {
+            Order::withoutTenantScope()->lockForUpdate()->find($orderId);
         }
     }
 

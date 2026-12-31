@@ -29,6 +29,7 @@ use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Database\QueryException;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Validation\ValidationException;
 
 /**
@@ -587,9 +588,13 @@ class BillingActions
             // to zero. Voiding it would orphan allocations,
             // refunds and loyalty reversals, so reject before any
             // mutation; history stays byte-identical.
+            // Schema guards keep legacy void working while
+            // migration 000039 is rolled back (tables absent).
             if ($locked->allocations()->exists() || $locked->refunds()->exists()
-                || CreditLedgerEntry::withoutTenantScope()->where('invoice_id', $locked->id)->exists()
-                || OutstandingFollowup::withoutTenantScope()->where('invoice_id', $locked->id)->where('entry_type', '!=', 'reminder')->exists()) {
+                || (Schema::hasTable('credit_ledger_entries')
+                    && CreditLedgerEntry::withoutTenantScope()->where('invoice_id', $locked->id)->exists())
+                || (Schema::hasTable('outstanding_followups')
+                    && OutstandingFollowup::withoutTenantScope()->where('invoice_id', $locked->id)->where('entry_type', '!=', 'reminder')->exists())) {
                 throw ValidationException::withMessages(['invoice' => 'An invoice with payment or refund history cannot be voided.']);
             }
 
