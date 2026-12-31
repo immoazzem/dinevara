@@ -62,12 +62,17 @@ use Illuminate\Validation\ValidationException;
  *    consumption behind the sales in the denominator.
  *  - a refunded item's deduction cost is allocated across
  *    every live invoice covering the item (even-split
- *    shares each carry the item), so refunding every share
- *    allocates the deduction exactly once.
+ *    shares each carry the item), cumulatively per item
+ *    over all refunds, so refunding every share — or one
+ *    invoice in partial refunds across periods — allocates
+ *    the deduction exactly once, odd paisa included.
  *  - a period is closed only by its period-close marker,
- *    captured atomically with the snapshot set; snapshot
- *    rows without a marker are a partial capture and flag
- *    the report incomplete instead of posing as a close.
+ *    captured atomically with the snapshot set in one
+ *    serializable transaction, so a late correction
+ *    committing mid-close cannot tear the capture;
+ *    snapshot rows without a marker are a partial capture
+ *    and flag the report incomplete instead of posing as
+ *    a close.
  *
  * Reference cost is the weighted-average closing-stock cost
  * at period end (price-history as-of fallback when closing
@@ -107,6 +112,17 @@ class FoodCostReportService
      * concurrent closes produce exactly one set (branch row
      * lock plus the period unique index).
      *
+     * The capture runs in one serializable transaction on
+     * PostgreSQL: the coverage report, movement rows,
+     * ingredient set and reference costs all read one
+     * snapshot, so a late correction (price history,
+     * movement, invoice, refund) committing mid-close is
+     * either wholly inside the capture or wholly after it —
+     * never torn across the marker and the snapshot set.
+     * Serialization failures retry the whole capture a
+     * bounded number of times; a concurrent close that won
+     * in the meantime returns its set instead.
+     *
      * @return EloquentCollection<int, CostSnapshot>
      */
     public function closePeriod(TenantMembership $actor, Branch $branch, string $from, string $to): EloquentCollection
@@ -119,97 +135,123 @@ class FoodCostReportService
         }
         [$from, $to] = $this->validateRange($from, $to);
 
-        try {
-            return DB::transaction(function () use ($actor, $branch, $from, $to) {
-                Branch::withoutTenantScope()->whereKey($branch->id)->lockForUpdate()->firstOrFail();
+        // Only a transaction this call owns can be raised to
+        // serializable (and retried); inside a caller's
+        // transaction the capture reads that transaction's
+        // snapshot, exactly like the report read.
+        $ownsTransaction = DB::transactionLevel() === 0;
+        $attempt = 0;
+        while (true) {
+            $attempt++;
+            try {
+                return DB::transaction(function () use ($actor, $branch, $from, $to, $ownsTransaction) {
+                    if ($ownsTransaction && DB::connection()->getDriverName() === 'pgsql') {
+                        // Before the first query: every read
+                        // below then shares one snapshot.
+                        DB::statement('SET TRANSACTION ISOLATION LEVEL SERIALIZABLE');
+                    }
+                    Branch::withoutTenantScope()->whereKey($branch->id)->lockForUpdate()->firstOrFail();
 
+                    if ($this->periodClose($branch, $from, $to) !== null) {
+                        return $this->snapshots($branch, $from, $to);
+                    }
+                    if ($this->snapshots($branch, $from, $to)->isNotEmpty()) {
+                        // Snapshot rows with no close marker are a
+                        // partial capture. Completing the set now
+                        // would mix capture instants, and blessing
+                        // it would freeze missing references.
+                        throw ValidationException::withMessages([
+                            'period' => 'A food-cost period cannot close over a partial cost-snapshot capture with no period-close marker.',
+                        ]);
+                    }
+
+                    if ($to >= BusinessDate::forBranch($branch)) {
+                        throw ValidationException::withMessages([
+                            'period' => 'A food-cost period cannot close before its last business date has ended.',
+                        ]);
+                    }
+                    $report = $this->buildReport($branch, $from, $to);
+                    $incompleteClosing = collect($report['ingredients'])->contains(
+                        fn (array $row) => $row['closing_quantity_milli'] !== 0
+                            && ($row['reference_cost_micro'] === null || $row['closing_value_paisa'] === null),
+                    );
+                    if (! $report['coverage']['complete'] || $incompleteClosing
+                        || $report['reconciliation']['identity_holds'] === false) {
+                        $reasons = $report['coverage']['incomplete_reasons'];
+                        if ($incompleteClosing) {
+                            $reasons[] = 'incomplete_closing_cost';
+                        }
+                        if ($report['reconciliation']['identity_holds'] === false) {
+                            $reasons[] = 'reconciliation_mismatch';
+                        }
+                        throw ValidationException::withMessages([
+                            'period' => 'A food-cost period cannot close with incomplete cost coverage: '
+                                .implode(', ', array_unique($reasons)).'.',
+                        ]);
+                    }
+
+                    $rows = $this->movementRows($branch, $from, $to);
+                    $ingredients = Ingredient::withoutTenantScope()
+                        ->where('tenant_id', $branch->tenant_id)
+                        ->orderBy('id')
+                        ->get();
+
+                    // Capture the marker and the snapshot set in
+                    // this one transaction: the marker is what
+                    // makes the period closed, including when the
+                    // ingredient set (and snapshot set) is empty.
+                    $computedAt = now();
+                    FoodCostPeriodClose::create([
+                        'tenant_id' => $branch->tenant_id,
+                        'branch_id' => $branch->id,
+                        'period_start' => $from,
+                        'period_end' => $to,
+                        'closed_by_membership_id' => $actor->id,
+                        'computed_at' => $computedAt,
+                    ]);
+
+                    $created = new EloquentCollection;
+                    foreach ($ingredients as $ingredient) {
+                        $row = $rows[$ingredient->id] ?? $this->emptyRow($ingredient->id);
+                        $created->push(CostSnapshot::create([
+                            'tenant_id' => $branch->tenant_id,
+                            'branch_id' => $branch->id,
+                            'ingredient_id' => $ingredient->id,
+                            'period_start' => $from,
+                            'period_end' => $to,
+                            'reference_cost_micro' => $this->liveReferenceCostMicro($branch, $to, $row),
+                            'closing_quantity_milli' => $this->toInt($row['closing_quantity_milli']),
+                            'closing_value_paisa' => $row['unknown_movements'] > 0
+                                ? null
+                                : $this->toInt($row['closing_value_paisa']),
+                            'closed_by_membership_id' => $actor->id,
+                            'computed_at' => $computedAt,
+                        ]));
+                    }
+
+                    return $created;
+                });
+            } catch (QueryException $e) {
+                if (! $ownsTransaction) {
+                    throw $e;
+                }
+                // A concurrent close committed first and this
+                // transaction hit a period unique index (or a
+                // serialization conflict against it): the
+                // period is closed, return the winning set.
                 if ($this->periodClose($branch, $from, $to) !== null) {
                     return $this->snapshots($branch, $from, $to);
                 }
-                if ($this->snapshots($branch, $from, $to)->isNotEmpty()) {
-                    // Snapshot rows with no close marker are a
-                    // partial capture. Completing the set now
-                    // would mix capture instants, and blessing
-                    // it would freeze missing references.
-                    throw ValidationException::withMessages([
-                        'period' => 'A food-cost period cannot close over a partial cost-snapshot capture with no period-close marker.',
-                    ]);
+                // Serializable capture lost to a concurrent
+                // late correction: recapture from a fresh
+                // snapshot, bounded so continuous writes fail
+                // loudly instead of spinning.
+                $sqlState = (string) ($e->errorInfo[0] ?? $e->getCode());
+                if ($attempt < 5 && in_array($sqlState, ['40001', '40P01'], true)) {
+                    continue;
                 }
-
-                if ($to >= BusinessDate::forBranch($branch)) {
-                    throw ValidationException::withMessages([
-                        'period' => 'A food-cost period cannot close before its last business date has ended.',
-                    ]);
-                }
-                $report = $this->buildReport($branch, $from, $to);
-                $incompleteClosing = collect($report['ingredients'])->contains(
-                    fn (array $row) => $row['closing_quantity_milli'] !== 0
-                        && ($row['reference_cost_micro'] === null || $row['closing_value_paisa'] === null),
-                );
-                if (! $report['coverage']['complete'] || $incompleteClosing
-                    || $report['reconciliation']['identity_holds'] === false) {
-                    $reasons = $report['coverage']['incomplete_reasons'];
-                    if ($incompleteClosing) {
-                        $reasons[] = 'incomplete_closing_cost';
-                    }
-                    if ($report['reconciliation']['identity_holds'] === false) {
-                        $reasons[] = 'reconciliation_mismatch';
-                    }
-                    throw ValidationException::withMessages([
-                        'period' => 'A food-cost period cannot close with incomplete cost coverage: '
-                            .implode(', ', array_unique($reasons)).'.',
-                    ]);
-                }
-
-                $rows = $this->movementRows($branch, $from, $to);
-                $ingredients = Ingredient::withoutTenantScope()
-                    ->where('tenant_id', $branch->tenant_id)
-                    ->orderBy('id')
-                    ->get();
-
-                // Capture the marker and the snapshot set in
-                // this one transaction: the marker is what
-                // makes the period closed, including when the
-                // ingredient set (and snapshot set) is empty.
-                $computedAt = now();
-                FoodCostPeriodClose::create([
-                    'tenant_id' => $branch->tenant_id,
-                    'branch_id' => $branch->id,
-                    'period_start' => $from,
-                    'period_end' => $to,
-                    'closed_by_membership_id' => $actor->id,
-                    'computed_at' => $computedAt,
-                ]);
-
-                $created = new EloquentCollection;
-                foreach ($ingredients as $ingredient) {
-                    $row = $rows[$ingredient->id] ?? $this->emptyRow($ingredient->id);
-                    $created->push(CostSnapshot::create([
-                        'tenant_id' => $branch->tenant_id,
-                        'branch_id' => $branch->id,
-                        'ingredient_id' => $ingredient->id,
-                        'period_start' => $from,
-                        'period_end' => $to,
-                        'reference_cost_micro' => $this->liveReferenceCostMicro($branch, $to, $row),
-                        'closing_quantity_milli' => $this->toInt($row['closing_quantity_milli']),
-                        'closing_value_paisa' => $row['unknown_movements'] > 0
-                            ? null
-                            : $this->toInt($row['closing_value_paisa']),
-                        'closed_by_membership_id' => $actor->id,
-                        'computed_at' => $computedAt,
-                    ]));
-                }
-
-                return $created;
-            });
-        } catch (QueryException $e) {
-            // A concurrent close committed first and this
-            // transaction hit a period unique index: the
-            // period is closed, return the winning set.
-            if ($this->periodClose($branch, $from, $to) !== null) {
-                return $this->snapshots($branch, $from, $to);
+                throw $e;
             }
-            throw $e;
         }
     }
 
@@ -865,7 +907,12 @@ class FoodCostReportService
      * sales on their refund business date; the food share of
      * a refund is proportional to that ex-VAT food net over
      * invoice total, allocated cumulatively per invoice so a
-     * full refund returns exactly the food net.
+     * full refund returns exactly the food net. Refunded
+     * item cost is allocated cumulatively per item across
+     * every covering invoice and every earlier refund, so
+     * split shares and partial refunds in different periods
+     * sum to the deduction exactly — an odd paisa rounds
+     * once in the cumulative total, never once per period.
      *
      * @param  list<int>  $noRecipeItemIds
      * @return array<string, int|null>
@@ -906,9 +953,18 @@ class FoodCostReportService
             ->keyBy('id');
 
         $refundedFoodShare = 0;
-        $refundedItemCostNumerator = '0'; // paisa x 10^12
+        // Exact cumulative allocated cost per item as a
+        // reduced bcmath fraction [numerator, denominator],
+        // over every refund up to period end. The period
+        // figure is the rounded cumulative at period end
+        // minus the rounded cumulative before the period,
+        // per item — cumulative proportional rounding, like
+        // batch allocations.
+        $itemAllocatedFraction = [];
+        $itemAllocatedBaseline = [];
         $itemDeductionCostCache = [];
         $itemFoodNetCache = [];
+        $invoiceItemFoodCache = [];
         $refundedItemCostKnown = true;
         $cumulativeByInvoice = [];
         foreach ($refunds as $refund) {
@@ -926,19 +982,18 @@ class FoodCostReportService
                 $before + max(0, (int) $refund->amount_minor),
             );
             $cumulativeByInvoice[$invoice->id] = $after;
-            if (! $this->businessDateInRange($branch, $refund->paid_at, $from, $to)) {
-                continue;
+            $inPeriod = $this->businessDateInRange($branch, $refund->paid_at, $from, $to);
+            if ($inPeriod) {
+                $shareBefore = $this->roundHalfUpDivInt(
+                    bcmul((string) $before, (string) $foodNet),
+                    (string) $invoice->total_minor,
+                );
+                $shareAfter = $this->roundHalfUpDivInt(
+                    bcmul((string) $after, (string) $foodNet),
+                    (string) $invoice->total_minor,
+                );
+                $refundedFoodShare += $shareAfter - $shareBefore;
             }
-            $shareBefore = $this->roundHalfUpDivInt(
-                bcmul((string) $before, (string) $foodNet),
-                (string) $invoice->total_minor,
-            );
-            $shareAfter = $this->roundHalfUpDivInt(
-                bcmul((string) $after, (string) $foodNet),
-                (string) $invoice->total_minor,
-            );
-            $share = $shareAfter - $shareBefore;
-            $refundedFoodShare += $share;
 
             // Allocated refunded-item cost (refunds carry no
             // item detail): each item's deduction cost is
@@ -946,19 +1001,39 @@ class FoodCostReportService
             // covering the item — even-split shares each
             // carry the whole item, so the full deduction
             // must land exactly once across shares — then
-            // this refund takes its food-share proportion of
-            // this invoice's allocated part.
-            if ($share > 0 && $foodNet > 0) {
-                $term = $this->refundedItemCostTerm(
-                    $branch, $invoice, $foodNet, $share,
-                    $itemDeductionCostCache, $itemFoodNetCache,
+            // each refund takes its exact proportion of this
+            // invoice's allocated part. Earlier refunds are
+            // processed too: they form the cumulative
+            // baseline this period's rounding subtracts.
+            $refundIncrement = $after - $before;
+            if ($refundIncrement > 0 && $foodNet > 0) {
+                $contributions = $this->refundedItemCostContributions(
+                    $branch, $invoice, $foodNet, $refundIncrement,
+                    $itemDeductionCostCache, $itemFoodNetCache, $invoiceItemFoodCache,
                 );
-                if ($term === null) {
+                if ($inPeriod && $contributions['unknown']) {
                     $refundedItemCostKnown = false;
-                } else {
-                    $refundedItemCostNumerator = bcadd($refundedItemCostNumerator, $term);
+                }
+                foreach ($contributions['items'] as $itemId => $fraction) {
+                    if ($inPeriod && ! array_key_exists($itemId, $itemAllocatedBaseline)) {
+                        $baseline = $itemAllocatedFraction[$itemId] ?? ['0', '1'];
+                        $itemAllocatedBaseline[$itemId] = $this->roundHalfUpDivInt(
+                            $baseline[0],
+                            $baseline[1],
+                        );
+                    }
+                    $itemAllocatedFraction[$itemId] = $this->addFraction(
+                        $itemAllocatedFraction[$itemId] ?? ['0', '1'],
+                        $fraction,
+                    );
                 }
             }
+        }
+        $refundedItemCostAllocated = 0;
+        foreach ($itemAllocatedBaseline as $itemId => $baseline) {
+            $cumulative = $itemAllocatedFraction[$itemId];
+            $refundedItemCostAllocated += $this->roundHalfUpDivInt($cumulative[0], $cumulative[1])
+                - $baseline;
         }
 
         // Complimentary items: every live invoice line for
@@ -1037,49 +1112,65 @@ class FoodCostReportService
             'net_food_sales_paisa' => $gross - $discounts - $inclusiveVatExcluded - $refundedFoodShare,
             'complimentary_item_cost_paisa' => $complimentaryKnown ? $complimentaryCost : null,
             'refunded_item_cost_allocated_paisa' => $refundedItemCostKnown
-                ? $this->roundHalfUpDivInt($refundedItemCostNumerator, '1000000000000')
+                ? $refundedItemCostAllocated
                 : null,
             'no_recipe_revenue_paisa' => $noRecipeRevenue,
         ];
     }
 
     /**
-     * One refund's allocated item cost, scaled by 10^12, or
-     * null when any covered item's deduction cost is unknown
-     * (no deduction row, no recipe, or unknown-cost batches)
-     * — never silently zero.
+     * One refund's exact allocated item-cost contributions
+     * per order item, as reduced bcmath fractions
+     * [numerator, denominator] of paisa. The refund takes
+     * its exact proportion (refund increment over invoice
+     * total) of this invoice's allocated part of each
+     * item's deduction (line food over the item's food
+     * across every live covering invoice), so cumulative
+     * rounding across shares, partial refunds and periods
+     * lands the deduction exactly once. An item whose
+     * deduction cost is unknown (no deduction row, no
+     * recipe, or unknown-cost batches) contributes nothing
+     * and flags unknown — never silently zero — while known
+     * items on the same refund still accumulate.
      *
      * @param  array<int, int|null>  $itemDeductionCostCache
      * @param  array<int, int>  $itemFoodNetCache
+     * @param  array<int, array<int, int>>  $invoiceItemFoodCache
+     * @return array{items: array<int, array{0: string, 1: string}>, unknown: bool}
      */
-    private function refundedItemCostTerm(
+    private function refundedItemCostContributions(
         Branch $branch,
         Invoice $invoice,
         int $foodNet,
-        int $share,
+        int $refundIncrement,
         array &$itemDeductionCostCache,
         array &$itemFoodNetCache,
-    ): ?string {
-        $lines = DB::table('invoice_lines')
-            ->where('invoice_id', $invoice->id)
-            ->orderBy('id')
-            ->get(['order_item_id', 'line_total_minor', 'discount_minor']);
-        $weights = $lines
-            ->map(fn ($line) => max(0, (int) $line->line_total_minor - (int) $line->discount_minor))
-            ->all();
-        $allocated = $this->allocatePaisa($foodNet, $weights);
+        array &$invoiceItemFoodCache,
+    ): array {
+        if (! array_key_exists($invoice->id, $invoiceItemFoodCache)) {
+            $lines = DB::table('invoice_lines')
+                ->where('invoice_id', $invoice->id)
+                ->orderBy('id')
+                ->get(['order_item_id', 'line_total_minor', 'discount_minor']);
+            $weights = $lines
+                ->map(fn ($line) => max(0, (int) $line->line_total_minor - (int) $line->discount_minor))
+                ->all();
+            $allocated = $this->allocatePaisa($foodNet, $weights);
 
-        $lineFoodByItem = [];
-        foreach ($lines->values() as $index => $line) {
-            if ($line->order_item_id === null) {
-                continue;
+            $lineFoodByItem = [];
+            foreach ($lines->values() as $index => $line) {
+                if ($line->order_item_id === null) {
+                    continue;
+                }
+                $itemId = (int) $line->order_item_id;
+                $lineFoodByItem[$itemId] = ($lineFoodByItem[$itemId] ?? 0) + $allocated[$index];
             }
-            $itemId = (int) $line->order_item_id;
-            $lineFoodByItem[$itemId] = ($lineFoodByItem[$itemId] ?? 0) + $allocated[$index];
+            $invoiceItemFoodCache[$invoice->id] = $lineFoodByItem;
         }
 
-        $term = '0';
-        foreach ($lineFoodByItem as $itemId => $lineFood) {
+        $items = [];
+        $unknown = false;
+        foreach ($invoiceItemFoodCache[$invoice->id] as $itemId => $lineFood) {
             if ($lineFood === 0) {
                 continue;
             }
@@ -1097,7 +1188,9 @@ class FoodCostReportService
             }
             $deductionCost = $itemDeductionCostCache[$itemId];
             if ($deductionCost === null) {
-                return null;
+                $unknown = true;
+
+                continue;
             }
             if (! array_key_exists($itemId, $itemFoodNetCache)) {
                 $itemFoodNetCache[$itemId] = $this->itemFoodNetAcrossLiveInvoices($branch, $itemId);
@@ -1105,17 +1198,54 @@ class FoodCostReportService
             // The refunded invoice itself is live, so the
             // denominator covers at least this line's food.
             $totalItemFood = max($lineFood, $itemFoodNetCache[$itemId]);
-            $term = bcadd($term, bcdiv(
+            $items[$itemId] = $this->reduceFraction(
                 bcmul(
-                    bcmul(bcmul((string) $deductionCost, (string) $share), (string) $lineFood),
-                    '1000000000000',
+                    bcmul((string) $deductionCost, (string) $refundIncrement),
+                    (string) $lineFood,
                 ),
-                bcmul((string) $foodNet, (string) $totalItemFood),
-                0,
-            ));
+                bcmul((string) $invoice->total_minor, (string) $totalItemFood),
+            );
         }
 
-        return $term;
+        return ['items' => $items, 'unknown' => $unknown];
+    }
+
+    /**
+     * Exact bcmath fraction addition, reduced, so cumulative
+     * refund allocation never truncates a sub-paisa term.
+     *
+     * @param  array{0: string, 1: string}  $a
+     * @param  array{0: string, 1: string}  $b
+     * @return array{0: string, 1: string}
+     */
+    private function addFraction(array $a, array $b): array
+    {
+        return $this->reduceFraction(
+            bcadd(bcmul($a[0], $b[1]), bcmul($b[0], $a[1])),
+            bcmul($a[1], $b[1]),
+        );
+    }
+
+    /** @return array{0: string, 1: string} */
+    private function reduceFraction(string $numerator, string $denominator): array
+    {
+        if (bccomp($numerator, '0') === 0) {
+            return ['0', '1'];
+        }
+        $gcd = $this->bcGcd($numerator, $denominator);
+
+        return [bcdiv($numerator, $gcd, 0), bcdiv($denominator, $gcd, 0)];
+    }
+
+    private function bcGcd(string $a, string $b): string
+    {
+        $a = bccomp($a, '0') < 0 ? bcsub('0', $a) : $a;
+        $b = bccomp($b, '0') < 0 ? bcsub('0', $b) : $b;
+        while (bccomp($b, '0') !== 0) {
+            [$a, $b] = [$b, bcmod($a, $b)];
+        }
+
+        return $a;
     }
 
     /**
