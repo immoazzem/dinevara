@@ -50,7 +50,7 @@ function qa4Refund($tenant, $branch, Invoice $invoice, int $amountMinor): void
     $manager = hardeningManager($tenant, $branch);
     $refund = $billing->requestRefund($manager, $payment, $invoice->fresh(), $amountMinor, 'guest_complaint', (string) Str::uuid());
     $billing->approveRefund($refund, $manager);
-    $billing->payRefund($refund);
+    $billing->payRefund($manager, $refund);
 }
 
 function qa4PayAmount($branch, Invoice $invoice, int $amountMinor): void

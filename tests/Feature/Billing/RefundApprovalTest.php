@@ -1,6 +1,8 @@
 <?php
 
 use App\Modules\Billing\Actions\BillingActions;
+use App\Modules\Billing\Models\CashRegister;
+use App\Modules\Billing\Models\CashRegisterSession;
 use App\Modules\Billing\Models\Invoice;
 use App\Modules\Billing\Models\Payment;
 use App\Modules\Billing\Models\PaymentAllocation;
@@ -116,7 +118,7 @@ test('fixture D: payment and allocation refund limits both hold and settled invo
         ->toThrow(ValidationException::class);
 
     foreach ([$refund1, $refund3] as $refund) {
-        $billing->payRefund($billing->approveRefund($refund, $members['manager']));
+        $billing->payRefund($members['manager'], $billing->approveRefund($refund, $members['manager']));
     }
 
     // Net collections ৳100, outstanding ৳0, balances never reopen.
@@ -183,7 +185,7 @@ test('refund request and approval are permission and branch checked and rejectio
         ->and($refund->fresh()->rejection_reason)->toBe('No fault found')
         ->and(fn () => $billing->approveRefund($refund->fresh(), $members['manager']))
         ->toThrow(ValidationException::class)
-        ->and(fn () => $billing->payRefund($refund->fresh()))
+        ->and(fn () => $billing->payRefund($members['manager'], $refund->fresh()))
         ->toThrow(ValidationException::class);
 
     $retry = $billing->requestRefund($members['cashier'], $payment, $invoice, 50_000, 'quality', 'perm-3');
@@ -237,7 +239,7 @@ test('payment-level limit holds independently and approval and payment revalidat
         ->and($legacy->fresh()->status)->toBe('requested');
 
     $legacy->forceFill(['status' => 'approved', 'approved_by_membership_id' => $members['owner']->id])->save();
-    expect(fn () => $billing->payRefund($legacy->fresh()))
+    expect(fn () => $billing->payRefund($members['owner'], $legacy->fresh()))
         ->toThrow(ValidationException::class)
         ->and($legacy->fresh()->status)->toBe('approved')
         ->and($invoiceB->fresh()->paid_minor_cache)->toBe(80_000);
@@ -360,7 +362,7 @@ afterEach(function () {
         return;
     }
     DB::commit();
-    foreach (['domain_event_outbox', 'refunds', 'payment_allocations', 'payments', 'invoices', 'tenant_memberships', 'tenant_settings', 'branches'] as $table) {
+    foreach (['domain_event_outbox', 'refunds', 'payment_allocations', 'payments', 'invoices', 'cash_register_sessions', 'cash_registers', 'tenant_memberships', 'tenant_settings', 'branches'] as $table) {
         if (Schema::hasTable($table) && Schema::hasColumn($table, 'tenant_id')) {
             DB::table($table)->where('tenant_id', $tenantId)->delete();
         }
@@ -479,3 +481,133 @@ test('migration 000038 rollback refuses while refund approval evidence exists', 
     $migration->up();
     expect(Schema::hasColumn('refunds', 'requested_by_membership_id'))->toBeTrue();
 });
+
+test('refund payment requires an authorised fresh actor for the refund tenant and branch', function () {
+    [$tenant, $branch, , $members] = refundApprovalWorld();
+    $invoice = refundApprovalInvoice($tenant, $branch, 50_000, 1);
+    $payment = refundApprovalPayment($tenant, $branch, 50_000, [[$invoice, 50_000]]);
+    $payment->forceFill(['method' => 'cash'])->save();
+    $register = CashRegister::create(['tenant_id' => $tenant->id, 'branch_id' => $branch->id, 'name' => 'Counter']);
+    $cashSession = CashRegisterSession::create([
+        'tenant_id' => $tenant->id, 'branch_id' => $branch->id, 'cash_register_id' => $register->id,
+        'business_date' => now('Asia/Dhaka')->toDateString(), 'opened_at' => now(),
+        'opening_float_minor' => 100_000, 'status' => 'open',
+    ]);
+    $billing = app(BillingActions::class);
+    $refund = $billing->requestRefund($members['cashier'], $payment, $invoice, 50_000, 'quality', 'pay-auth-1');
+    $billing->approveRefund($refund, $members['manager']);
+
+    $otherTenant = Tenant::factory()->create();
+    $otherTenantManager = TenantMembership::factory()->create([
+        'tenant_id' => $otherTenant->id, 'role' => 'manager', 'status' => 'active', 'branch_id' => null,
+    ]);
+    $staleCashier = $members['cashier']->fresh();
+    $members['cashier']->forceFill(['status' => 'suspended'])->save();
+
+    foreach ([$members['waiter'], $members['other_manager'], $otherTenantManager, $staleCashier] as $actor) {
+        expect(fn () => $billing->payRefund($actor, $refund->fresh()))
+            ->toThrow(AuthorizationException::class);
+    }
+    expect($refund->fresh()->status)->toBe('approved')
+        ->and($refund->fresh()->paid_at)->toBeNull();
+
+    // A mismatched ambient tenant context fails closed instead
+    // of letting tenant-scoped cache/loyalty reads run against
+    // the wrong tenant. In the refund's own context, a cashier
+    // may execute an already-approved refund.
+    $members['cashier']->forceFill(['status' => 'active'])->save();
+    app(TenantContext::class)->set($otherTenant);
+    expect(fn () => $billing->payRefund($members['cashier'], $refund->fresh()))
+        ->toThrow(AuthorizationException::class);
+    app(TenantContext::class)->set($tenant);
+    $paid = $billing->payRefund($members['cashier'], $refund->fresh());
+    expect($paid->status)->toBe('paid')
+        ->and($paid->paid_by_membership_id)->toBe($members['cashier']->id)
+        ->and($paid->cash_register_session_id)->toBe($cashSession->id)
+        ->and($invoice->fresh()->paid_minor_cache)->toBe(0);
+});
+
+test('approver attribution survives membership deletion and blocks unsafe migration rollback', function () {
+    [$tenant, $branch, , $members] = refundApprovalWorld();
+    $invoice = refundApprovalInvoice($tenant, $branch, 50_000, 1);
+    $payment = refundApprovalPayment($tenant, $branch, 50_000, [[$invoice, 50_000]]);
+    $billing = app(BillingActions::class);
+    $refund = $billing->requestRefund($members['cashier'], $payment, $invoice, 10_000, 'quality', 'approver-history-1');
+    $billing->approveRefund($refund, $members['manager']);
+    $approverId = $members['manager']->id;
+
+    $members['manager']->delete();
+    expect($refund->fresh()->approved_by_membership_id)->toBe($approverId);
+
+    // A legacy-shaped row whose only evidence is an orphaned
+    // approver id must not roll back into an FK that would fail
+    // or rewrite the attribution to null.
+    $refund->delete();
+    $legacy = Refund::create([
+        'tenant_id' => $tenant->id, 'branch_id' => $branch->id,
+        'payment_id' => $payment->id, 'invoice_id' => $invoice->id,
+        'amount_minor' => 10_000, 'reason_code' => 'legacy', 'status' => 'approved',
+        'approved_by_membership_id' => $approverId,
+        'idempotency_key' => 'approver-history-legacy',
+        'original_payment_amount_snapshot' => 50_000,
+        'original_invoice_total_snapshot' => 50_000,
+    ]);
+    $migration = require database_path('migrations/2026_12_31_000038_refund_approval_depth.php');
+    expect(fn () => $migration->down())->toThrow(RuntimeException::class)
+        ->and(Schema::hasColumn('refunds', 'requested_by_membership_id'))->toBeTrue()
+        ->and($legacy->fresh()->approved_by_membership_id)->toBe($approverId);
+
+    $legacy->delete();
+    $migration->down();
+    expect(Schema::hasColumn('refunds', 'requested_by_membership_id'))->toBeFalse();
+    $migration->up();
+    expect(Schema::hasColumn('refunds', 'requested_by_membership_id'))->toBeTrue();
+});
+
+test('duplicate approval racing refund payment serialises without deadlock', function () {
+    if (DB::connection()->getDriverName() !== 'pgsql' || ! function_exists('pcntl_fork')) {
+        $this->markTestSkipped('PostgreSQL + pcntl required.');
+    }
+    [$tenant, $branch, , $members] = refundApprovalWorld();
+    $GLOBALS['refund_race_tenant_id'] = $tenant->id;
+    $invoice = refundApprovalInvoice($tenant, $branch, 50_000, 1);
+    $payment = refundApprovalPayment($tenant, $branch, 50_000, [[$invoice, 50_000]]);
+    $payment->forceFill(['method' => 'cash'])->save();
+    $register = CashRegister::create(['tenant_id' => $tenant->id, 'branch_id' => $branch->id, 'name' => 'Counter']);
+    CashRegisterSession::create([
+        'tenant_id' => $tenant->id, 'branch_id' => $branch->id, 'cash_register_id' => $register->id,
+        'business_date' => now('Asia/Dhaka')->toDateString(), 'opened_at' => now(),
+        'opening_float_minor' => 100_000, 'status' => 'open',
+    ]);
+    $billing = app(BillingActions::class);
+    $refund = $billing->requestRefund($members['cashier'], $payment, $invoice, 50_000, 'quality', 'race-approve-pay');
+    $billing->approveRefund($refund, $members['manager']);
+    $managerId = $members['manager']->id;
+    $cashierId = $members['cashier']->id;
+
+    // Canonical order is cash session -> payment -> invoice ->
+    // refund. The payment-row holder proves both workers contend
+    // before release; neither may surface a deadlock.
+    [$results, $blocked] = refundRaceRun($payment->id, [
+        fn () => refundRaceApprove($tenant->id, $managerId, $refund->id),
+        fn () => refundRacePay($tenant->id, $cashierId, $refund->id),
+    ]);
+    sort($results);
+    expect($blocked)->toBe([true, true])
+        ->and($results[0])->toBe('done')
+        ->and($results[1])->toStartWith('error:')
+        ->and($results[1])->not->toContain('deadlock')
+        ->and($refund->fresh()->status)->toBe('paid')
+        ->and($refund->fresh()->paid_by_membership_id)->toBe($cashierId);
+});
+
+function refundRacePay(int $tenantId, int $cashierId, int $refundId): string
+{
+    refundRaceContext($tenantId);
+    app(BillingActions::class)->payRefund(
+        TenantMembership::withoutTenantScope()->findOrFail($cashierId),
+        Refund::withoutTenantScope()->findOrFail($refundId),
+    );
+
+    return 'done';
+}

@@ -139,7 +139,7 @@ test('fully refunded invoice cannot be voided and history is unchanged', functio
     $manager = hardeningManager($tenant, $branch);
     $refund = $billing->requestRefund($manager, $payment, $invoice, $invoice->total_minor, 'guest_complaint', (string) Str::uuid());
     $billing->approveRefund($refund, $manager);
-    $billing->payRefund($refund);
+    $billing->payRefund($manager, $refund);
 
     $invoice = $invoice->fresh();
     expect($invoice->status)->toBe('refunded')
@@ -189,7 +189,7 @@ test('invoice with a requested refund or partial allocation history cannot be vo
     $manager = hardeningManager($tenant, $branch);
     $refund = $billing->requestRefund($manager, $payment, $invoice, 10000, 'guest_complaint', (string) Str::uuid());
     $billing->approveRefund($refund, $manager);
-    $billing->payRefund($refund);
+    $billing->payRefund($manager, $refund);
 
     // Paid cache is back to zero, but allocation + refund
     // history exists: void must still be rejected.

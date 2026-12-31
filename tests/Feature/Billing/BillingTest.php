@@ -180,7 +180,7 @@ test('cash reconciliation counts payments and refunds exactly once', function ()
         'status' => 'active',
     ]);
     app(BillingActions::class)->approveRefund($refund, $manager);
-    app(BillingActions::class)->payRefund($refund);
+    app(BillingActions::class)->payRefund($manager, $refund);
 
     // refund counted once: 128000 - 8000 = 120000. A refund
     // returns money to the customer; it never reopens the
