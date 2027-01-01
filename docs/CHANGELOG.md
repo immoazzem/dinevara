@@ -1,5 +1,27 @@
 # Changelog
 
+## 2027-01-01 — PR #56 residual: backdated clock-in before a recorded session (no merge)
+
+- A clock-in opens an open-ended interval, so clocking in
+  backdated before a recorded session overlapped it until
+  some later clock-out. It is now rejected like clocking in
+  inside it: any recorded session ending after the clock-in,
+  or a partial session with no recorded end, blocks it;
+  touching a recorded end remains allowed. Historical
+  sessions before recorded ones belong to the
+  correction/adjustment flow.
+- Sibling: a directly recorded partial-open session before
+  a closed interval still cannot clock out across into it
+  (touching its start allowed), and the closing-interval
+  overlap check covers end-less partial sessions too.
+- Red-first on PostgreSQL: the backdated-before clock-in
+  was accepted before the fix and is rejected after, with
+  no session or clock event written.
+- Local evidence: PostgreSQL 558 passed / 3,422 assertions;
+  SQLite 479 passed / 2,962 assertions, 79 skipped
+  (479 + 79 = 558); Pint and Larastan clean; security audit
+  passed with only the MH-approved OpenSpout exception.
+
 ## 2027-01-01 — PR #56 corrective: attendance overlap + staff clock key identity (no merge)
 
 - Attendance sessions cannot overlap a closed session: a

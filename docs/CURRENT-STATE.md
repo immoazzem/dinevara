@@ -1,3 +1,26 @@
+Updated: 2027-01-01 (PR #56 residual, Nila partial-open /
+backdated, no merge: a clock-in opens an open-ended
+interval, so a backdated clock-in before a recorded
+session — not only inside it — is rejected, since the open
+session would overlap the recorded interval until some
+later clock-out; any recorded session ending after the
+clock-in, or a partial session with no recorded end,
+blocks it, while touching a recorded end stays allowed.
+Historical sessions before recorded ones belong to the
+correction/adjustment flow, not self clock-in. Sibling:
+clock-out of a directly recorded partial-open session
+before a closed interval still cannot cross into it
+(touching its start allowed), and the closing-interval
+check now also covers end-less partial sessions. Red-first
+on PostgreSQL: the backdated-before clock-in was accepted
+before, rejected after with no session/event written.
+Local evidence: PostgreSQL 558 passed / 3,422 assertions;
+SQLite 479 passed / 2,962 assertions, 79 PostgreSQL-only
+skipped (479 + 79 = 558); Pint/Larastan clean; security
+audit passed with only the MH-approved OpenSpout
+exception. Parent uploads PR #56 + Nila bounded
+re-review; MH merge approval still required)
+
 Updated: 2027-01-01 (PR #56 corrective, Nila P1/P2, no merge:
 attendance sessions can no longer overlap a closed session —
 a backdated clock-in inside a recorded interval is rejected,
