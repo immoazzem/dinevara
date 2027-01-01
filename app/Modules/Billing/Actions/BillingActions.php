@@ -40,6 +40,7 @@ use Illuminate\Validation\ValidationException;
 class BillingActions
 {
     use CreditOutstandingActions;
+    use MultiTenderActions;
 
     public function __construct(
         private readonly BillingSettings $settings,
