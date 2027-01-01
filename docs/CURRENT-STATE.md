@@ -1,3 +1,30 @@
+Updated: 2027-01-01 (PR #56 corrective, Nila P1/P2, no merge:
+attendance sessions can no longer overlap a closed session —
+a backdated clock-in inside a recorded interval is rejected,
+and a session opened before a recorded interval cannot clock
+out across into it (touching boundaries are allowed, session
+stays open on rejection). One tenant staff idempotency key now
+names ONE operation across shift create, clock-in and clock-out:
+every keyed entry point takes the canonical staff identity
+advisory gate before membership/shift/session locks and checks
+the key against shifts, both attendance key columns and clock
+events, so reusing a shift key to clock in or the clock-in key
+to clock out is a clean identity conflict instead of a second
+identity or a clock_events unique-key failure; same-key rivals
+for different members serialise on the gate (genuine PostgreSQL
+race, holder gate + pg_blocking_pids) and replay/conflict from
+the committed winner, authorisation still precedes replay and
+is rechecked under lock, and a direct/orphan unique-key squat
+rereads after rollback and replays/conflicts after
+reauthorising. Red-first: overlap and cross-operation key tests
+failed before (no rejection), same-key race workers did not
+block before; all pass after. Local evidence: PostgreSQL 558
+passed / 3,419 assertions; SQLite 479 passed / 2,959
+assertions, 79 PostgreSQL-only skipped (479 + 79 = 558);
+Pint/Larastan clean; security audit passed with only the
+MH-approved OpenSpout exception. Parent uploads PR #56 + Nila
+bounded re-review; MH merge approval still required)
+
 Updated: 2027-01-01 (P3-05a staff shifts + attendance core,
 plan 9, after PR #55 accepted head 8d689b0: new Staff module
 — planned shifts, attendance sessions (one clock-in/out

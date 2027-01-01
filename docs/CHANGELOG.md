@@ -1,5 +1,33 @@
 # Changelog
 
+## 2027-01-01 — PR #56 corrective: attendance overlap + staff clock key identity (no merge)
+
+- Attendance sessions cannot overlap a closed session: a
+  backdated clock-in inside a recorded interval is rejected,
+  and clocking out across into a later recorded interval is
+  rejected with the session left open; touching boundaries
+  remain allowed.
+- One tenant staff idempotency key names one operation across
+  shift create, clock-in and clock-out. The canonical staff
+  identity advisory gate is taken before membership/shift/
+  session locks, and the key is checked against shifts, both
+  attendance key columns and clock events — reusing a shift
+  key to clock in or the clock-in key to clock out conflicts
+  cleanly instead of minting a second identity or failing on
+  the clock-events unique index. Same-key rivals for different
+  members serialise on the gate and replay/conflict from the
+  committed winner; authorisation precedes replay and is
+  rechecked under lock; direct/orphan unique-key squats reread
+  after rollback and replay/conflict after reauthorising.
+- Red-first: overlap and cross-operation key tests failed
+  before, and the genuine PostgreSQL same-key race (holder
+  gate, `pg_blocking_pids`) showed workers unblocked before;
+  all pass after.
+- Local evidence: PostgreSQL 558 passed / 3,419 assertions;
+  SQLite 479 passed / 2,959 assertions, 79 skipped
+  (479 + 79 = 558); Pint and Larastan clean; security audit
+  passed with only the MH-approved OpenSpout exception.
+
 ## 2027-01-01 — P3-05a staff shifts + attendance core (no merge)
 
 - New Staff module (plan section 9): planned `shifts`,
