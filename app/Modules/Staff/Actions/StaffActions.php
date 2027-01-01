@@ -221,15 +221,19 @@ class StaffActions
                 if ($open) {
                     throw ValidationException::withMessages(['attendance' => 'You are already clocked in.']);
                 }
-                // A backdated clock-in inside a closed session
-                // overlaps it even though nothing is open now.
-                // Clocking in before a closed session is allowed;
-                // clock-out then may not cross into it (below).
+                // A clock-in opens an open-ended interval, so
+                // it overlaps any recorded session that ends
+                // after it — inside it or backdated before it —
+                // and any partial session with no recorded end.
+                // Touching a recorded end is not an overlap.
+                // Historical sessions before recorded ones are
+                // corrections (adjustment flow), not clock-ins.
                 $overlapsClosed = AttendanceSession::withoutTenantScope()
                     ->where('membership_id', $member->id)
-                    ->where('status', 'closed')
-                    ->where('clocked_in_at', '<=', $at->utc())
-                    ->where('clocked_out_at', '>', $at->utc())
+                    ->where(function ($query) use ($at) {
+                        $query->where('clocked_out_at', '>', $at->utc())
+                            ->orWhereNull('clocked_out_at');
+                    })
                     ->exists();
                 if ($overlapsClosed) {
                     throw ValidationException::withMessages(['attendance' => 'This clock-in overlaps a recorded attendance session.']);
@@ -339,13 +343,19 @@ class StaffActions
                 if ($at->utc() <= $session->clocked_in_at) {
                     throw ValidationException::withMessages(['at' => 'Clock-out must be after clock-in.']);
                 }
-                // The closed interval may not cross into a
-                // later recorded session (touching is allowed).
+                // The closing interval may not cross into a
+                // later recorded (or partial, end-less) session;
+                // touching its start is allowed. This also
+                // guards a directly recorded partial-open
+                // session that predates a closed interval.
                 $overlapsClosed = AttendanceSession::withoutTenantScope()
                     ->where('membership_id', $member->id)
-                    ->where('status', 'closed')
+                    ->whereKeyNot($session->id)
                     ->where('clocked_in_at', '<', $at->utc())
-                    ->where('clocked_out_at', '>', $session->clocked_in_at)
+                    ->where(function ($query) use ($session) {
+                        $query->where('clocked_out_at', '>', $session->clocked_in_at)
+                            ->orWhereNull('clocked_out_at');
+                    })
                     ->exists();
                 if ($overlapsClosed) {
                     throw ValidationException::withMessages(['at' => 'This clock-out overlaps a recorded attendance session.']);
