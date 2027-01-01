@@ -85,6 +85,10 @@ class RolePermissions
         'billing.credits.manage' => ['owner', 'manager'],
         'billing.outstanding.manage' => ['owner', 'manager', 'cashier'],
         'billing.writeoff' => ['owner'],
+        // Plan 9/10.4 staff operations: shift scheduling is
+        // owner/manager; clock-in/out is self-service for any
+        // active member and needs no ability row.
+        'staff.shifts.manage' => ['owner', 'manager'],
     ];
 
     public static function allows(?TenantMembership $membership, string $ability): bool
