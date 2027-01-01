@@ -20,7 +20,9 @@ use Illuminate\Validation\ValidationException;
  * - Redemption spends only whole blocks whose value the bill can
  *   actually absorb after other discounts; unabsorbed points stay
  *   in the customer's balance.
- * - Earn is once per invoice, enforced by a partial unique index.
+ * - First earn is once per invoice (partial unique index);
+ *   resettlement with more collected cash tops up by delta
+ *   ('earn_adjustment') at the snapshotted rate, replay-safe.
  * - Points attach to the invoice's explicit loyalty customer
  *   (shared tables never attribute points arbitrarily).
  * - Paid refunds reconcile earn to a net-spend target and
@@ -133,7 +135,9 @@ class LoyaltyService
     }
 
     /**
-     * Award points for a fully paid invoice, once (DB-enforced).
+     * Award points for a settled invoice to the cumulative
+     * collected-cash target (first earn DB-unique; resettlement
+     * after credit/write-off reversal or refund tops up by delta).
      * Lock order (QA round 3): invoice row, then customer row,
      * then journal/cache — the customer lock serializes cache
      * writes across different invoices of one customer so
@@ -162,43 +166,55 @@ class LoyaltyService
                 if ($lockedInvoice->loyalty_customer_id === null) {
                     $lockedInvoice->forceFill(['loyalty_customer_id' => $customer->id])->save();
                 }
+                $lockedCustomer = Customer::query()->lockForUpdate()->findOrFail($customer->id);
+                $earnRow = LoyaltyTransaction::query()
+                    ->where('invoice_id', $lockedInvoice->id)
+                    ->where('reason', 'earn')
+                    ->lockForUpdate()
+                    ->first();
                 // Read the award rate ONCE (QA round 7): the
                 // same value computes the points and is
                 // snapshotted on the earn row, so a concurrent
                 // settings change between two reads can never
                 // leave points granted at one rate reconciled
-                // later at another.
-                $awardRate = $this->pointsPer100();
-                $points = intdiv($lockedInvoice->paid_minor_cache, 10000) * $awardRate;
-                if ($points < 1) {
-                    return;
-                }
-                $lockedCustomer = Customer::query()->lockForUpdate()->findOrFail($customer->id);
-                $already = LoyaltyTransaction::query()
+                // later at another. On resettlement the
+                // snapshotted rate governs the whole invoice:
+                // a later settings change never reprices it.
+                $awardRate = $earnRow === null || $earnRow->award_rate_snapshot === null
+                    ? $this->pointsPer100()
+                    : (int) $earnRow->award_rate_snapshot;
+                // Cumulative collected-cash target. A settled
+                // invoice can reopen (credit/write-off reversal,
+                // refund) and resettle with more cash collected;
+                // earn reconciles to the target by delta instead
+                // of stopping at the first earn. Net earn so far
+                // is earn + adjustments + earn reversals.
+                $target = intdiv($lockedInvoice->paid_minor_cache, 10000) * $awardRate;
+                $netEarned = (int) LoyaltyTransaction::query()
                     ->where('invoice_id', $lockedInvoice->id)
-                    ->where('reason', 'earn')
-                    ->lockForUpdate()
-                    ->exists();
-                if ($already) {
-                    // Still refresh the cache under the lock: a
-                    // concurrent writer may have left it stale.
-                    $lockedCustomer->forceFill(['loyalty_points_cache' => $this->balance($lockedCustomer)])->save();
-
-                    return;
+                    ->whereIn('reason', ['earn', 'earn_adjustment', 'earn_reversal'])
+                    ->sum('points_delta');
+                $delta = $target - $netEarned;
+                if ($delta > 0) {
+                    LoyaltyTransaction::create([
+                        'tenant_id' => $lockedInvoice->tenant_id,
+                        'customer_id' => $lockedCustomer->id,
+                        'order_id' => $lockedInvoice->order_id,
+                        'invoice_id' => $lockedInvoice->id,
+                        'points_delta' => $delta,
+                        // Snapshot the award rate so later refund
+                        // reconciliation recomputes the net-spend
+                        // target under the rate actually granted,
+                        // even if settings change in between.
+                        'award_rate_snapshot' => $awardRate,
+                        // First earn keeps the unique-indexed
+                        // 'earn' reason; resettlement top-ups are
+                        // adjustments so replay stays a no-op.
+                        'reason' => $earnRow === null ? 'earn' : 'earn_adjustment',
+                    ]);
                 }
-                LoyaltyTransaction::create([
-                    'tenant_id' => $lockedInvoice->tenant_id,
-                    'customer_id' => $lockedCustomer->id,
-                    'order_id' => $lockedInvoice->order_id,
-                    'invoice_id' => $lockedInvoice->id,
-                    'points_delta' => $points,
-                    // Snapshot the award rate so later refund
-                    // reconciliation recomputes the net-spend
-                    // target under the rate actually granted,
-                    // even if settings change in between.
-                    'award_rate_snapshot' => $awardRate,
-                    'reason' => 'earn',
-                ]);
+                // Always refresh the cache under the lock: a
+                // concurrent writer may have left it stale.
                 $lockedCustomer->forceFill(['loyalty_points_cache' => $this->balance($lockedCustomer)])->save();
             });
         } catch (QueryException) {
@@ -251,7 +267,10 @@ class LoyaltyService
 
             $earnRow = LoyaltyTransaction::query()
                 ->where('invoice_id', $lockedInvoice->id)->where('reason', 'earn')->first();
-            $earned = $earnRow === null ? 0 : (int) $earnRow->points_delta;
+            $earned = (int) LoyaltyTransaction::query()
+                ->where('invoice_id', $lockedInvoice->id)
+                ->whereIn('reason', ['earn', 'earn_adjustment'])
+                ->sum('points_delta');
             $redeemed = -(int) LoyaltyTransaction::query()
                 ->where('invoice_id', $lockedInvoice->id)->where('reason', 'redeem')->sum('points_delta');
 
