@@ -1,5 +1,26 @@
 # Changelog
 
+## 2027-01-01 — PR #55 residual: no pre-gate settlement replay (no merge)
+
+- `settleInvoiceMultiTender` dropped its pre-gate replay
+  shortcut: a same-key retry now takes the billing identity
+  gate first and reads the committed winner back only after
+  the fresh-actor recheck under the gate, so an actor
+  suspended while the retry queued behind a same-key rival
+  cannot receive the settlement readback.
+- Sibling sweep: payment, credit, refund, follow-up and
+  `collectCashForOrder` already replay only inside the
+  gate/locks or on the post-gate error path; multi-tender
+  was the only pre-gate replay.
+- Red-first: a genuine PostgreSQL race (holder advisory
+  gate, `pg_blocking_pids` queue proof, cashier suspended
+  while queued) returned the winner unblocked before the
+  fix and is denied after it.
+- Local evidence: PostgreSQL 550 passed / 3,344 assertions;
+  SQLite 473 passed / 2,898 assertions, 77 skipped
+  (473 + 77 = 550); Pint and Larastan clean; security audit
+  passed with only the MH-approved OpenSpout exception.
+
 ## 2027-01-01 — PR #55 residual: billing identity gate, no key squatting (no merge)
 
 - One tenant billing idempotency key names one operation

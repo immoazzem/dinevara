@@ -1,3 +1,24 @@
+Updated: 2027-01-01 (PR #55 residual, Nila pre-gate replay,
+no merge: settleInvoiceMultiTender no longer replays a
+committed settlement through a pre-gate shortcut. Every
+same-key retry now takes the billing identity gate first
+and reads the winner back only after the fresh-actor
+recheck under the gate, so a retry queued behind a
+same-key rival cannot return the settlement to an actor
+suspended while it waited. Sibling sweep: payment, credit,
+refund, follow-up and collectCashForOrder already replay
+only inside the gate/locks or on the post-gate error path.
+Red-first genuine PostgreSQL race (holder advisory gate,
+pg_blocking_pids: retry blocked, cashier suspended while
+queued, readback denied) failed before — the pre-gate
+replay returned the winner unblocked — passes after.
+Local evidence: PostgreSQL 550 passed / 3,344 assertions;
+SQLite 473 passed / 2,898 assertions, 77 PostgreSQL-only
+skipped (473 + 77 = 550); Pint/Larastan clean; security
+audit passed with only the MH-approved OpenSpout
+exception. Parent uploads PR #55 + Nila bounded
+re-review; MH merge approval still required)
+
 Updated: 2027-01-01 (PR #55 residual, Nila identity reread /
 squatting, no merge: one tenant billing idempotency key now
 names ONE operation across payment, credit, multi-tender
