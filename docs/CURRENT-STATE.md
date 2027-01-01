@@ -1,5 +1,16 @@
 # Current State
 
+Updated: 2027-01-01 (PR #54 residual corrective, Nila
+CHANGES on head 68c4ab4, no merge: overpayment grant
+refuses mixed known/unknown recipient allocations; loyalty
+earn tops up by delta to the cumulative collected-cash
+target on resettlement after credit/write-off reversal or
+refund + reversal, at the snapshotted rate, replay-safe.
+Local evidence: PostgreSQL 539/3,183; SQLite 466/2,787 +
+73 skipped; Pint/Larastan clean; audit passed with only
+the MH-approved OpenSpout exception. Parent uploads +
+Nila bounded re-review; MH merge approval still required)
+
 Updated: 2027-01-01 (PR #54 CI reports corrective, no merge:
 CI head 8103f62 failed only on undefined
 credit_applied_minor because the updated ReportsService was

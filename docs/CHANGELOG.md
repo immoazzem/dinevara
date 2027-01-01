@@ -1,5 +1,25 @@
 # Changelog
 
+## 2027-01-01 — PR #54 residual corrective: unknown recipient, loyalty delta (no merge)
+
+- Overpayment credit grant now refuses a mixed allocation
+  where any allocated invoice's customer is unknown; nulls
+  are no longer filtered out before the sole-recipient check,
+  so a known customer cannot absorb an unknown guest's
+  unallocated remainder.
+- Loyalty earn reconciles to the cumulative collected-cash
+  target by delta: an invoice settled by credit/write-off,
+  reopened by reversal (or refund + reversal) and resettled
+  with more cash collected tops up via `earn_adjustment` at
+  the snapshotted award rate; replay is a no-op and refund
+  reconciliation counts earn + adjustments.
+- Red-first: 3 new tests failed before the fix (mixed
+  unknown recipient granted; earn stuck at 6 instead of 10).
+- Local evidence: PostgreSQL 539 passed / 3,183 assertions;
+  SQLite 466 passed / 2,787 assertions, 73 skipped
+  (466 + 73 = 539); Pint and Larastan clean; security audit
+  passed with only the MH-approved OpenSpout exception.
+
 ## 2027-01-01 — PR #54 CI reports corrective: canonical ReportsService path (no merge)
 
 - Root cause: the updated `ReportsService` was uploaded to
