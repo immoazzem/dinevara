@@ -6,6 +6,7 @@ use App\Modules\Tenancy\BelongsToTenant;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Validation\ValidationException;
 
 /**
  * @property string $status
@@ -63,19 +64,29 @@ class CashRegisterSession extends Model
      */
     public function expectedCashMinor(): int
     {
-        $cashIn = (int) $this->payments()
-            ->where('method', 'cash')
-            ->where('status', 'captured')
-            ->get()
-            ->sum(fn (Payment $p) => $p->cashKeptMinor());
+        // Exact bcmath throughout: native int addition or a DB
+        // SUM cast would wrap/round to float at signed-64 scale
+        // and close the drawer on a fabricated variance.
+        $expected = (string) $this->opening_float_minor;
+        foreach ($this->payments()->where('method', 'cash')->where('status', 'captured')->get() as $payment) {
+            $kept = bcsub(
+                (string) ($payment->tendered_minor ?? $payment->amount_minor),
+                (string) ($payment->change_minor ?? 0),
+            );
+            $expected = bcadd($expected, $kept);
+        }
+        foreach ($this->refunds()->where('status', 'paid')->pluck('amount_minor') as $amount) {
+            $expected = bcsub($expected, (string) $amount);
+        }
+        foreach ($this->movements()->get() as $movement) {
+            $expected = $movement->type === 'in'
+                ? bcadd($expected, (string) $movement->amount_minor)
+                : bcsub($expected, (string) $movement->amount_minor);
+        }
+        if (bccomp($expected, (string) PHP_INT_MAX) > 0 || bccomp($expected, (string) PHP_INT_MIN) < 0) {
+            throw ValidationException::withMessages(['cash' => 'Expected drawer cash exceeds the supported money range.']);
+        }
 
-        $refundsOut = (int) $this->refunds()
-            ->where('status', 'paid')
-            ->sum('amount_minor');
-
-        $movementsIn = (int) $this->movements()->where('type', 'in')->sum('amount_minor');
-        $movementsOut = (int) $this->movements()->whereIn('type', ['out', 'drop', 'payout'])->sum('amount_minor');
-
-        return $this->opening_float_minor + $cashIn - $refundsOut + $movementsIn - $movementsOut;
+        return (int) $expected;
     }
 }
