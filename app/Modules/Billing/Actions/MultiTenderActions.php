@@ -87,6 +87,24 @@ trait MultiTenderActions
 
         try {
             return DB::transaction(function () use ($actor, $pre, $tenders, $idempotencyKey, $payloadHash, $applied, $change) {
+                // Identity gate before the cash-session and
+                // invoice locks: a same-key winner still in
+                // flight — including a non-cash settlement
+                // that never touches this drawer, so a register
+                // close can commit ahead of it — is waited out,
+                // then replayed/conflicted from the committed
+                // identity. The error-path reread alone cannot
+                // see an uncommitted winner.
+                $this->lockBillingIdentityGate((int) $pre->tenant_id, $idempotencyKey);
+                $this->freshBillingActor($actor, (int) $pre->tenant_id, (int) $pre->branch_id, 'billing.charge');
+                if (collect($tenders)->contains(fn (array $t) => $t['method'] === 'credit')) {
+                    $this->freshBillingActor($actor, (int) $pre->tenant_id, (int) $pre->branch_id, 'billing.credits.manage');
+                }
+                $winner = $this->multiTenderReplay($pre, $tenders, $idempotencyKey, $payloadHash);
+                if ($winner !== null) {
+                    return $winner;
+                }
+
                 $branch = Branch::withoutTenantScope()->findOrFail($pre->branch_id);
                 if (collect($tenders)->contains(fn (array $t) => $t['method'] === 'cash')) {
                     $this->openCashSessionFor($branch);
@@ -95,11 +113,6 @@ trait MultiTenderActions
                 $freshActor = $this->freshBillingActor($actor, (int) $locked->tenant_id, (int) $locked->branch_id, 'billing.charge');
                 if (collect($tenders)->contains(fn (array $t) => $t['method'] === 'credit')) {
                     $this->freshBillingActor($actor, (int) $locked->tenant_id, (int) $locked->branch_id, 'billing.credits.manage');
-                }
-
-                $winner = $this->multiTenderReplay($locked, $tenders, $idempotencyKey, $payloadHash);
-                if ($winner !== null) {
-                    return $winner;
                 }
 
                 if ($locked->status === 'voided' || $locked->balance_minor_cache < 1) {
@@ -291,6 +304,9 @@ trait MultiTenderActions
             ->where('idempotency_key', $idempotencyKey)
             ->first();
         if ($settlement === null) {
+            // The exact key itself may not be squatted by a
+            // sibling billing operation either.
+            $this->assertBillingIdentityFree((int) $invoice->tenant_id, $idempotencyKey, 'settlement');
             foreach ($tenders as $i => $tender) {
                 $derivedKey = $this->multiTenderDerivedKey((int) $invoice->tenant_id, $idempotencyKey, $i);
                 $squatted = Payment::withoutTenantScope()

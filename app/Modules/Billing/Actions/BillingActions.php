@@ -338,15 +338,28 @@ class BillingActions
      */
     public function collectCashForOrder(Branch $branch, Order $order, ?TenantMembership $actor = null, ?string $idempotencyKey = null): int
     {
-        $idempotencyKey ??= 'online-cash:'.$order->id.':'.bin2hex(random_bytes(16));
-
-        $existing = Payment::query()->where('idempotency_key', $idempotencyKey)->first();
-        if ($existing) {
-            return (int) $existing->amount_minor;
-        }
+        $idempotencyKey = trim($idempotencyKey ?? 'online-cash:'.$order->id.':'.bin2hex(random_bytes(16)));
+        $this->assertExternalBillingKey($idempotencyKey);
 
         try {
-            return $this->collectCashForOrderLocked($branch, $order, $actor, $idempotencyKey);
+            return DB::transaction(function () use ($branch, $order, $actor, $idempotencyKey) {
+                // Identity gate FIRST, before the cash-session
+                // lock: a same-key winner still in flight (even
+                // a non-cash settlement on another branch) is
+                // waited out, then replayed/conflicted from its
+                // committed identity instead of a one-shot
+                // reread racing drawer timing.
+                $this->lockBillingIdentityGate((int) $branch->tenant_id, $idempotencyKey);
+                $this->assertBillingIdentityFree((int) $branch->tenant_id, $idempotencyKey, 'payment');
+                $existing = Payment::withoutTenantScope()
+                    ->where('tenant_id', $branch->tenant_id)
+                    ->where('idempotency_key', $idempotencyKey)->first();
+                if ($existing) {
+                    return $this->assertCollectCashReplay($existing, $branch, $order);
+                }
+
+                return $this->collectCashForOrderLocked($branch, $order, $actor, $idempotencyKey);
+            });
         } catch (ValidationException $e) {
             // Concurrent replay timing, sibling of the
             // multi-tender fix: a same-key retry queued on
@@ -354,17 +367,51 @@ class BillingActions
             // register close sees no open session only after
             // the winner committed. Return the winner's
             // collected amount; no winner means the cash
-            // error stands.
+            // error stands. The winner is validated against
+            // this branch/order, so a squatted key conflicts
+            // instead of posing as this collection.
             if (! array_key_exists('cash', $e->errors())) {
                 throw $e;
             }
-            $winner = Payment::query()->where('idempotency_key', $idempotencyKey)->first();
+            $winner = Payment::withoutTenantScope()
+                ->where('tenant_id', $branch->tenant_id)
+                ->where('idempotency_key', $idempotencyKey)->first();
             if (! $winner) {
                 throw $e;
             }
 
-            return (int) $winner->amount_minor;
+            return $this->assertCollectCashReplay($winner, $branch, $order);
         }
+    }
+
+    /**
+     * A collect key replays only its own collection: cash at
+     * this branch, fully allocated to invoices covering this
+     * order, tendered exactly. Anything else squatting the
+     * key is a conflict, never this order's collected amount.
+     */
+    private function assertCollectCashReplay(Payment $existing, Branch $branch, Order $order): int
+    {
+        $allocations = $existing->allocations()->get();
+        $allocated = (int) $allocations->sum('amount_minor');
+        $orderInvoiceIds = Invoice::withoutTenantScope()
+            ->where('tenant_id', $branch->tenant_id)
+            ->where(function ($q) use ($order) {
+                $q->where('order_id', $order->id)
+                    ->orWhereHas('lines', fn ($l) => $l->whereIn('order_item_id', $order->items()->select('id')));
+            })
+            ->pluck('id')->map(fn ($id) => (int) $id)->all();
+        if ((int) $existing->tenant_id !== (int) $branch->tenant_id
+            || (int) $existing->branch_id !== (int) $branch->id
+            || $existing->method !== 'cash'
+            || (int) $existing->amount_minor !== $allocated
+            || (int) $existing->tendered_minor !== (int) $existing->amount_minor
+            || $allocations->isEmpty()
+            || $allocations->contains(fn ($a) => ! in_array((int) $a->invoice_id, $orderInvoiceIds, true))) {
+            throw ValidationException::withMessages(['idempotency_key' => 'This idempotency key was already used for a different billing operation.']);
+        }
+
+        return (int) $existing->amount_minor;
     }
 
     private function collectCashForOrderLocked(Branch $branch, Order $order, ?TenantMembership $actor, string $idempotencyKey): int
@@ -378,9 +425,11 @@ class BillingActions
             // the pre-transaction check, blocked here until the
             // winner committed, and must return the winner's
             // collected amount — not 0 from the settled balance.
-            $winner = Payment::query()->where('idempotency_key', $idempotencyKey)->first();
+            $winner = Payment::withoutTenantScope()
+                ->where('tenant_id', $branch->tenant_id)
+                ->where('idempotency_key', $idempotencyKey)->first();
             if ($winner) {
-                return (int) $winner->amount_minor;
+                return $this->assertCollectCashReplay($winner, $branch, $order);
             }
 
             $invoiceIds = $order->liveInvoices()->pluck('id')->all();
@@ -441,9 +490,15 @@ class BillingActions
         ?int $tenderedMinor = null,
         ?string $reference = null,
     ): Payment {
+        $idempotencyKey = trim($idempotencyKey);
         $this->assertExternalBillingKey($idempotencyKey);
 
-        return $this->recordPaymentInternal($branch, $method, $amountMinor, $allocations, $idempotencyKey, $actor, $tenderedMinor, $reference);
+        return DB::transaction(function () use ($branch, $method, $amountMinor, $allocations, $idempotencyKey, $actor, $tenderedMinor, $reference) {
+            $this->lockBillingIdentityGate((int) $branch->tenant_id, $idempotencyKey);
+            $this->assertBillingIdentityFree((int) $branch->tenant_id, $idempotencyKey, 'payment');
+
+            return $this->recordPaymentInternal($branch, $method, $amountMinor, $allocations, $idempotencyKey, $actor, $tenderedMinor, $reference);
+        });
     }
 
     /**
@@ -660,6 +715,59 @@ class BillingActions
         }
     }
 
+    /**
+     * Canonical billing identity gate (Nila residual): one
+     * tenant idempotency key names ONE billing operation —
+     * payment, credit, settlement, refund or follow-up.
+     * Every external entry point takes this advisory gate
+     * before any session/invoice/payment lock and holds it
+     * to commit, so a same-key rival (even a non-cash
+     * settlement whose winner never touches this branch's
+     * drawer) is waited out and then replayed/conflicted
+     * from the committed identity. A one-shot identity
+     * reread on an error path cannot see an uncommitted
+     * winner and loses the replay to timing. PostgreSQL
+     * advisory xact lock; SQLite serialises writers.
+     */
+    private function lockBillingIdentityGate(int $tenantId, string $idempotencyKey): void
+    {
+        if (DB::connection()->getDriverName() !== 'pgsql') {
+            return;
+        }
+        DB::select(
+            'SELECT pg_advisory_xact_lock(hashtextextended(?, 0))',
+            ["dinevara-billing-identity:{$tenantId}:{$idempotencyKey}"],
+        );
+    }
+
+    /**
+     * Squatting guard: the key must not already name a
+     * different billing operation (or a payment allocation)
+     * in this tenant. Callers hold the identity gate, so
+     * the check cannot race a concurrent claim.
+     */
+    private function assertBillingIdentityFree(int $tenantId, string $idempotencyKey, string $except): void
+    {
+        $tables = [
+            'payment' => 'payments',
+            'credit' => 'credit_ledger_entries',
+            'settlement' => 'multi_tender_settlements',
+            'refund' => 'refunds',
+            'followup' => 'outstanding_followups',
+        ];
+        foreach ($tables as $kind => $table) {
+            if ($kind === $except || ! Schema::hasTable($table)) {
+                continue;
+            }
+            if (DB::table($table)->where('tenant_id', $tenantId)->where('idempotency_key', $idempotencyKey)->exists()) {
+                throw ValidationException::withMessages(['idempotency_key' => 'This idempotency key was already used for a different billing operation.']);
+            }
+        }
+        if (DB::table('payment_allocations')->where('tenant_id', $tenantId)->where('idempotency_key', $idempotencyKey)->exists()) {
+            throw ValidationException::withMessages(['idempotency_key' => 'This idempotency key was already used for a different billing operation.']);
+        }
+    }
+
     /** Canonical tender method; aliases never mint a second identity. */
     private function canonicalPaymentMethod(string $method): string
     {
@@ -778,6 +886,7 @@ class BillingActions
     {
         $reasonCode = trim($reasonCode);
         $idempotencyKey = trim($idempotencyKey);
+        $this->assertExternalBillingKey($idempotencyKey);
         if ($amountMinor < 1 || $reasonCode === '' || $idempotencyKey === '') {
             throw ValidationException::withMessages(['amount' => 'A refund needs a positive amount, a reason and an idempotency key.']);
         }
@@ -790,6 +899,8 @@ class BillingActions
 
         try {
             return DB::transaction(function () use ($actor, $payment, $invoice, $amountMinor, $reasonCode, $idempotencyKey, $payloadHash) {
+                $this->lockBillingIdentityGate((int) $payment->tenant_id, $idempotencyKey);
+                $this->assertBillingIdentityFree((int) $payment->tenant_id, $idempotencyKey, 'refund');
                 $lockedPayment = Payment::withoutTenantScope()->lockForUpdate()->findOrFail($payment->id);
                 $lockedInvoice = Invoice::withoutTenantScope()->lockForUpdate()->findOrFail($invoice->id);
                 if ((int) $lockedPayment->tenant_id !== (int) $lockedInvoice->tenant_id
