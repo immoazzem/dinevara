@@ -1,3 +1,23 @@
+Updated: 2027-01-01 (PR #55 residual, Nila concurrent replay
+timing, no merge: a same-key cash retry queued on the
+cash-session row behind the winner settlement AND a register
+close reached the session check only after the winner
+committed and the session closed, losing the replay to a
+"no open session" error. Multi-tender settlement, direct
+cash payment and collectCashForOrder now recheck the
+settlement/payment identity on that cash error and
+replay/conflict from the winner; no identity means the cash
+error stands. Red-first genuine PostgreSQL race (holder
+invoice lock, pg_blocking_pids queue proof: winner, close,
+retry) failed with the cash error before, passes after;
+different payload queued the same way gets the identity
+conflict. Local evidence: PostgreSQL 547 passed / 3,295
+assertions; SQLite 472 passed / 2,869 assertions, 75
+PostgreSQL-only skipped (472 + 75 = 547); Pint/Larastan
+clean; security audit passed with only the MH-approved
+OpenSpout exception. Parent uploads PR #55 + Nila bounded
+re-review; MH merge approval still required)
+
 Updated: 2027-01-01 (PR #55 corrective, Nila P1/P2, no merge:
 multi-tender settlement identity is now a durable append-only
 row (migration 000040 multi_tender_settlements, model + PG

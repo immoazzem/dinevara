@@ -1,5 +1,26 @@
 # Changelog
 
+## 2027-01-01 — PR #55 residual: concurrent replay survives register close timing (no merge)
+
+- A same-key cash retry queued on the cash-session row
+  behind the winner settlement and a register close reached
+  the session check only after the winner committed and the
+  session closed, and lost the replay to a "no open session"
+  error. Multi-tender settlement, direct cash payment and
+  `collectCashForOrder` now recheck the settlement/payment
+  identity on that cash error and replay/conflict from the
+  winner; with no identity the cash error stands unchanged.
+- Red-first: a genuine PostgreSQL race (holder invoice
+  lock, `pg_blocking_pids` queue proof — winner, close,
+  retry) failed with the cash error before the fix and
+  replays the winner after; a different payload queued the
+  same way receives the identity conflict, and the direct
+  cash payment sibling replays its winner payment.
+- Local evidence: PostgreSQL 547 passed / 3,295 assertions;
+  SQLite 472 passed / 2,869 assertions, 75 skipped
+  (472 + 75 = 547); Pint and Larastan clean; security audit
+  passed with only the MH-approved OpenSpout exception.
+
 ## 2027-01-01 — PR #55 corrective: settlement identity, alias replay, drawer overflow, QR disposition (no merge)
 
 - Migration 000040: append-only `multi_tender_settlements`
