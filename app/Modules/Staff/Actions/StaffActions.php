@@ -13,20 +13,27 @@ use App\Support\BusinessDate;
 use App\Support\OutboxRecorder;
 use Carbon\CarbonImmutable;
 use Illuminate\Auth\Access\AuthorizationException;
+use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Validation\ValidationException;
 
 /**
  * Staff operations core (P3-05a, plan section 9): planned
  * shifts and self clock-in/out.
  *
- * Concurrency contract: every write locks the subject
- * membership row first, so concurrent shift creation cannot
- * overlap and concurrent clock-ins cannot open two sessions;
- * the partial unique index on open sessions is the final
- * database guard. Authorisation always precedes idempotency
- * replay, and a replayed key with a different payload
- * conflicts instead of silently returning another operation.
+ * Concurrency contract: every keyed write first takes the
+ * canonical staff identity gate for its tenant idempotency
+ * key, then locks the subject membership row, so one key
+ * names one staff operation across shifts and clock in/out
+ * (even for different members), concurrent shift creation
+ * cannot overlap, attendance sessions cannot overlap a
+ * closed session, and concurrent clock-ins cannot open two
+ * sessions; the partial unique index on open sessions is
+ * the final database guard. Authorisation always precedes
+ * idempotency replay, and a replayed key with a different
+ * payload conflicts instead of silently returning another
+ * operation.
  *
  * Corrections/adjustments, staff sales attribution and
  * payroll exports are later P3-05 slices.
@@ -57,53 +64,82 @@ class StaffActions
             'start' => $plannedStart->utc()->toIso8601String(), 'end' => $plannedEnd->utc()->toIso8601String(),
         ]);
 
-        return DB::transaction(function () use ($actor, $branch, $member, $plannedStart, $plannedEnd, $idempotencyKey, $hash) {
-            // Lock actor + subject memberships in id order and
-            // recheck the actor under the lock: a manager
-            // suspended while queued cannot create or replay.
-            $locked = $this->lockMemberships([$actor->id, $member->id]);
-            $actor = $this->reauthorizeLocked($locked[$actor->id], $branch, 'staff.shifts.manage');
-            $member = $this->validateLockedMember($locked[$member->id], $branch);
+        try {
+            return DB::transaction(function () use ($actor, $branch, $member, $plannedStart, $plannedEnd, $idempotencyKey, $hash) {
+                $this->lockStaffIdentityGate($branch->tenant_id, $idempotencyKey);
+                // Lock actor + subject memberships in id order and
+                // recheck the actor under the lock: a manager
+                // suspended while queued cannot create or replay.
+                $locked = $this->lockMemberships([$actor->id, $member->id]);
+                $actor = $this->reauthorizeLocked($locked[$actor->id], $branch, 'staff.shifts.manage');
+                $member = $this->validateLockedMember($locked[$member->id], $branch);
+                $existing = Shift::withoutTenantScope()
+                    ->where('tenant_id', $branch->tenant_id)
+                    ->where('idempotency_key', $idempotencyKey)
+                    ->first();
+                if ($existing !== null) {
+                    if (! hash_equals($existing->payload_hash, $hash)) {
+                        throw ValidationException::withMessages(['idempotency_key' => 'This key was already used for a different shift.']);
+                    }
+
+                    return $existing;
+                }
+                $this->assertStaffIdentityFree($branch->tenant_id, $idempotencyKey, 'shift');
+                $overlap = Shift::withoutTenantScope()
+                    ->where('tenant_id', $branch->tenant_id)
+                    ->where('membership_id', $member->id)
+                    ->where('status', 'scheduled')
+                    ->where('planned_start_at', '<', $plannedEnd->utc())
+                    ->where('planned_end_at', '>', $plannedStart->utc())
+                    ->exists();
+                if ($overlap) {
+                    throw ValidationException::withMessages(['planned_start_at' => 'This member already has an overlapping shift.']);
+                }
+                $shift = Shift::create([
+                    'tenant_id' => $branch->tenant_id,
+                    'branch_id' => $branch->id,
+                    'membership_id' => $member->id,
+                    'business_date' => BusinessDate::forBranch($branch, $plannedStart),
+                    'planned_start_at' => $plannedStart->utc(),
+                    'planned_end_at' => $plannedEnd->utc(),
+                    'status' => 'scheduled',
+                    'created_by_membership_id' => $actor->id,
+                    'idempotency_key' => $idempotencyKey,
+                    'payload_hash' => $hash,
+                ]);
+                $this->outbox->record('shift.scheduled', 'shift', $shift->id, [
+                    'branch_id' => $branch->id, 'membership_id' => $member->id,
+                    'business_date' => $shift->business_date->toDateString(),
+                ], $branch->tenant_id);
+
+                return $shift;
+            });
+        } catch (QueryException $e) {
+            if (! $this->isUniqueViolation($e)) {
+                throw $e;
+            }
+            // A direct/orphan row can squat the key without
+            // taking the gate: reread the committed identity
+            // after rollback and replay/conflict cleanly,
+            // reauthorising first so a member suspended while
+            // queued on the unique index gets no readback.
+            $this->authorize($actor, $branch, 'staff.shifts.manage');
+            $this->validateLockedMember(
+                TenantMembership::withoutTenantScope()->findOrFail($member->id),
+                $branch,
+            );
             $existing = Shift::withoutTenantScope()
                 ->where('tenant_id', $branch->tenant_id)
                 ->where('idempotency_key', $idempotencyKey)
                 ->first();
-            if ($existing !== null) {
-                if (! hash_equals($existing->payload_hash, $hash)) {
-                    throw ValidationException::withMessages(['idempotency_key' => 'This key was already used for a different shift.']);
-                }
-
+            if ($existing !== null && hash_equals($existing->payload_hash, $hash)) {
                 return $existing;
             }
-            $overlap = Shift::withoutTenantScope()
-                ->where('tenant_id', $branch->tenant_id)
-                ->where('membership_id', $member->id)
-                ->where('status', 'scheduled')
-                ->where('planned_start_at', '<', $plannedEnd->utc())
-                ->where('planned_end_at', '>', $plannedStart->utc())
-                ->exists();
-            if ($overlap) {
-                throw ValidationException::withMessages(['planned_start_at' => 'This member already has an overlapping shift.']);
+            if ($this->staffIdentityExists($branch->tenant_id, $idempotencyKey)) {
+                throw ValidationException::withMessages(['idempotency_key' => 'This idempotency key was already used for a different staff operation.']);
             }
-            $shift = Shift::create([
-                'tenant_id' => $branch->tenant_id,
-                'branch_id' => $branch->id,
-                'membership_id' => $member->id,
-                'business_date' => BusinessDate::forBranch($branch, $plannedStart),
-                'planned_start_at' => $plannedStart->utc(),
-                'planned_end_at' => $plannedEnd->utc(),
-                'status' => 'scheduled',
-                'created_by_membership_id' => $actor->id,
-                'idempotency_key' => $idempotencyKey,
-                'payload_hash' => $hash,
-            ]);
-            $this->outbox->record('shift.scheduled', 'shift', $shift->id, [
-                'branch_id' => $branch->id, 'membership_id' => $member->id,
-                'business_date' => $shift->business_date->toDateString(),
-            ], $branch->tenant_id);
-
-            return $shift;
-        });
+            throw $e;
+        }
     }
 
     public function cancelShift(TenantMembership $actor, Shift $shift, ?string $reason = null): Shift
@@ -152,65 +188,101 @@ class StaffActions
             'shift_id' => $shift?->id, 'at' => $at->utc()->toIso8601String(),
         ]);
 
-        return DB::transaction(function () use ($actor, $branch, $shift, $at, $idempotencyKey, $hash) {
-            $locked = $this->lockMemberships([$actor->id]);
-            $member = $this->reauthorizeLocked($locked[$actor->id], $branch, null);
+        try {
+            return DB::transaction(function () use ($actor, $branch, $shift, $at, $idempotencyKey, $hash) {
+                $this->lockStaffIdentityGate($branch->tenant_id, $idempotencyKey);
+                $locked = $this->lockMemberships([$actor->id]);
+                $member = $this->reauthorizeLocked($locked[$actor->id], $branch, null);
+                $existing = AttendanceSession::withoutTenantScope()
+                    ->where('tenant_id', $branch->tenant_id)
+                    ->where('clock_in_idempotency_key', $idempotencyKey)
+                    ->first();
+                if ($existing !== null) {
+                    if (! hash_equals($existing->clock_in_payload_hash, $hash)) {
+                        throw ValidationException::withMessages(['idempotency_key' => 'This key was already used for a different clock-in.']);
+                    }
+
+                    return $existing;
+                }
+                $this->assertStaffIdentityFree($branch->tenant_id, $idempotencyKey, 'clock_in');
+                if ($shift !== null) {
+                    $shift = Shift::withoutTenantScope()->whereKey($shift->id)->lockForUpdate()->firstOrFail();
+                    if ($shift->tenant_id !== $branch->tenant_id
+                        || $shift->branch_id !== $branch->id
+                        || $shift->membership_id !== $member->id
+                        || $shift->status !== 'scheduled') {
+                        throw ValidationException::withMessages(['shift_id' => 'This shift does not belong to you at this branch.']);
+                    }
+                }
+                $open = AttendanceSession::withoutTenantScope()
+                    ->where('membership_id', $member->id)
+                    ->where('status', 'open')
+                    ->exists();
+                if ($open) {
+                    throw ValidationException::withMessages(['attendance' => 'You are already clocked in.']);
+                }
+                // A backdated clock-in inside a closed session
+                // overlaps it even though nothing is open now.
+                // Clocking in before a closed session is allowed;
+                // clock-out then may not cross into it (below).
+                $overlapsClosed = AttendanceSession::withoutTenantScope()
+                    ->where('membership_id', $member->id)
+                    ->where('status', 'closed')
+                    ->where('clocked_in_at', '<=', $at->utc())
+                    ->where('clocked_out_at', '>', $at->utc())
+                    ->exists();
+                if ($overlapsClosed) {
+                    throw ValidationException::withMessages(['attendance' => 'This clock-in overlaps a recorded attendance session.']);
+                }
+                $session = AttendanceSession::create([
+                    'tenant_id' => $branch->tenant_id,
+                    'branch_id' => $branch->id,
+                    'membership_id' => $member->id,
+                    'shift_id' => $shift?->id,
+                    'business_date' => BusinessDate::forBranch($branch, $at),
+                    'status' => 'open',
+                    'clocked_in_at' => $at->utc(),
+                    'clock_in_idempotency_key' => $idempotencyKey,
+                    'clock_in_payload_hash' => $hash,
+                ]);
+                ClockEvent::create([
+                    'tenant_id' => $branch->tenant_id,
+                    'branch_id' => $branch->id,
+                    'membership_id' => $member->id,
+                    'attendance_session_id' => $session->id,
+                    'event_type' => 'in',
+                    'occurred_at' => $at->utc(),
+                    'recorded_by_membership_id' => $member->id,
+                    'idempotency_key' => $idempotencyKey,
+                    'payload_hash' => $hash,
+                ]);
+                $this->outbox->record('attendance.clocked_in', 'attendance_session', $session->id, [
+                    'branch_id' => $branch->id, 'membership_id' => $member->id,
+                    'business_date' => $session->business_date->toDateString(),
+                ], $branch->tenant_id);
+
+                return $session;
+            });
+        } catch (QueryException $e) {
+            if (! $this->isUniqueViolation($e)) {
+                throw $e;
+            }
+            $this->authorize($actor, $branch, null);
             $existing = AttendanceSession::withoutTenantScope()
                 ->where('tenant_id', $branch->tenant_id)
                 ->where('clock_in_idempotency_key', $idempotencyKey)
                 ->first();
-            if ($existing !== null) {
-                if (! hash_equals($existing->clock_in_payload_hash, $hash)) {
-                    throw ValidationException::withMessages(['idempotency_key' => 'This key was already used for a different clock-in.']);
-                }
-
+            if ($existing !== null && hash_equals($existing->clock_in_payload_hash, $hash)) {
                 return $existing;
             }
-            if ($shift !== null) {
-                $shift = Shift::withoutTenantScope()->whereKey($shift->id)->lockForUpdate()->firstOrFail();
-                if ($shift->tenant_id !== $branch->tenant_id
-                    || $shift->branch_id !== $branch->id
-                    || $shift->membership_id !== $member->id
-                    || $shift->status !== 'scheduled') {
-                    throw ValidationException::withMessages(['shift_id' => 'This shift does not belong to you at this branch.']);
-                }
+            if ($this->staffIdentityExists($branch->tenant_id, $idempotencyKey)) {
+                throw ValidationException::withMessages(['idempotency_key' => 'This idempotency key was already used for a different staff operation.']);
             }
-            $open = AttendanceSession::withoutTenantScope()
-                ->where('membership_id', $member->id)
-                ->where('status', 'open')
-                ->exists();
-            if ($open) {
+            if (AttendanceSession::withoutTenantScope()->where('membership_id', $actor->id)->where('status', 'open')->exists()) {
                 throw ValidationException::withMessages(['attendance' => 'You are already clocked in.']);
             }
-            $session = AttendanceSession::create([
-                'tenant_id' => $branch->tenant_id,
-                'branch_id' => $branch->id,
-                'membership_id' => $member->id,
-                'shift_id' => $shift?->id,
-                'business_date' => BusinessDate::forBranch($branch, $at),
-                'status' => 'open',
-                'clocked_in_at' => $at->utc(),
-                'clock_in_idempotency_key' => $idempotencyKey,
-                'clock_in_payload_hash' => $hash,
-            ]);
-            ClockEvent::create([
-                'tenant_id' => $branch->tenant_id,
-                'branch_id' => $branch->id,
-                'membership_id' => $member->id,
-                'attendance_session_id' => $session->id,
-                'event_type' => 'in',
-                'occurred_at' => $at->utc(),
-                'recorded_by_membership_id' => $member->id,
-                'idempotency_key' => $idempotencyKey,
-                'payload_hash' => $hash,
-            ]);
-            $this->outbox->record('attendance.clocked_in', 'attendance_session', $session->id, [
-                'branch_id' => $branch->id, 'membership_id' => $member->id,
-                'business_date' => $session->business_date->toDateString(),
-            ], $branch->tenant_id);
-
-            return $session;
-        });
+            throw $e;
+        }
     }
 
     public function clockOut(
@@ -219,67 +291,111 @@ class StaffActions
         string $idempotencyKey,
     ): AttendanceSession {
         $this->assertKey($idempotencyKey);
+        // Fresh-actor authorisation before the identity gate,
+        // so a suspended member cannot replay a clock-out.
+        $fresh = TenantMembership::withoutTenantScope()->findOrFail($actor->id);
+        $this->assertTenantContext($fresh->tenant_id);
+        if (! $fresh->isActive()) {
+            throw new AuthorizationException('Your membership is not active.');
+        }
+        $hash = $this->hash([
+            'op' => 'attendance.clock_out', 'membership_id' => $fresh->id,
+            'at' => $at->utc()->toIso8601String(),
+        ]);
 
-        return DB::transaction(function () use ($actor, $at, $idempotencyKey) {
-            // Lock the membership row first (canonical order);
-            // authorisation is rechecked on the fresh row, so a
-            // member suspended while queued cannot clock out.
-            $member = TenantMembership::withoutTenantScope()->whereKey($actor->id)->lockForUpdate()->firstOrFail();
+        try {
+            return DB::transaction(function () use ($actor, $at, $idempotencyKey, $hash) {
+                $member = TenantMembership::withoutTenantScope()->findOrFail($actor->id);
+                $this->lockStaffIdentityGate($member->tenant_id, $idempotencyKey);
+                // Lock the membership row after the gate
+                // (canonical order); authorisation is rechecked
+                // on the fresh row, so a member suspended while
+                // queued cannot clock out or replay.
+                $member = TenantMembership::withoutTenantScope()->whereKey($actor->id)->lockForUpdate()->firstOrFail();
+                $this->assertTenantContext($member->tenant_id);
+                if (! $member->isActive()) {
+                    throw new AuthorizationException('Your membership is not active.');
+                }
+                $existing = AttendanceSession::withoutTenantScope()
+                    ->where('tenant_id', $member->tenant_id)
+                    ->where('clock_out_idempotency_key', $idempotencyKey)
+                    ->first();
+                if ($existing !== null) {
+                    if (! hash_equals((string) $existing->clock_out_payload_hash, $hash)) {
+                        throw ValidationException::withMessages(['idempotency_key' => 'This key was already used for a different clock-out.']);
+                    }
+
+                    return $existing;
+                }
+                $this->assertStaffIdentityFree($member->tenant_id, $idempotencyKey, 'clock_out');
+                $session = AttendanceSession::withoutTenantScope()
+                    ->where('membership_id', $member->id)
+                    ->where('status', 'open')
+                    ->lockForUpdate()
+                    ->first();
+                if ($session === null) {
+                    throw ValidationException::withMessages(['attendance' => 'You are not clocked in.']);
+                }
+                if ($at->utc() <= $session->clocked_in_at) {
+                    throw ValidationException::withMessages(['at' => 'Clock-out must be after clock-in.']);
+                }
+                // The closed interval may not cross into a
+                // later recorded session (touching is allowed).
+                $overlapsClosed = AttendanceSession::withoutTenantScope()
+                    ->where('membership_id', $member->id)
+                    ->where('status', 'closed')
+                    ->where('clocked_in_at', '<', $at->utc())
+                    ->where('clocked_out_at', '>', $session->clocked_in_at)
+                    ->exists();
+                if ($overlapsClosed) {
+                    throw ValidationException::withMessages(['at' => 'This clock-out overlaps a recorded attendance session.']);
+                }
+                $session->update([
+                    'status' => 'closed',
+                    'clocked_out_at' => $at->utc(),
+                    'clock_out_idempotency_key' => $idempotencyKey,
+                    'clock_out_payload_hash' => $hash,
+                ]);
+                ClockEvent::create([
+                    'tenant_id' => $session->tenant_id,
+                    'branch_id' => $session->branch_id,
+                    'membership_id' => $member->id,
+                    'attendance_session_id' => $session->id,
+                    'event_type' => 'out',
+                    'occurred_at' => $at->utc(),
+                    'recorded_by_membership_id' => $member->id,
+                    'idempotency_key' => $idempotencyKey,
+                    'payload_hash' => $hash,
+                ]);
+                $this->outbox->record('attendance.clocked_out', 'attendance_session', $session->id, [
+                    'branch_id' => $session->branch_id, 'membership_id' => $member->id,
+                    'business_date' => $session->business_date->toDateString(),
+                    'worked_minutes' => $session->workedMinutes(),
+                ], $session->tenant_id);
+
+                return $session;
+            });
+        } catch (QueryException $e) {
+            if (! $this->isUniqueViolation($e)) {
+                throw $e;
+            }
+            $member = TenantMembership::withoutTenantScope()->findOrFail($actor->id);
             $this->assertTenantContext($member->tenant_id);
             if (! $member->isActive()) {
                 throw new AuthorizationException('Your membership is not active.');
             }
-            $hash = $this->hash([
-                'op' => 'attendance.clock_out', 'membership_id' => $member->id,
-                'at' => $at->utc()->toIso8601String(),
-            ]);
             $existing = AttendanceSession::withoutTenantScope()
                 ->where('tenant_id', $member->tenant_id)
                 ->where('clock_out_idempotency_key', $idempotencyKey)
                 ->first();
-            if ($existing !== null) {
-                if (! hash_equals((string) $existing->clock_out_payload_hash, $hash)) {
-                    throw ValidationException::withMessages(['idempotency_key' => 'This key was already used for a different clock-out.']);
-                }
-
+            if ($existing !== null && hash_equals((string) $existing->clock_out_payload_hash, $hash)) {
                 return $existing;
             }
-            $session = AttendanceSession::withoutTenantScope()
-                ->where('membership_id', $member->id)
-                ->where('status', 'open')
-                ->lockForUpdate()
-                ->first();
-            if ($session === null) {
-                throw ValidationException::withMessages(['attendance' => 'You are not clocked in.']);
+            if ($this->staffIdentityExists($member->tenant_id, $idempotencyKey)) {
+                throw ValidationException::withMessages(['idempotency_key' => 'This idempotency key was already used for a different staff operation.']);
             }
-            if ($at->utc() <= $session->clocked_in_at) {
-                throw ValidationException::withMessages(['at' => 'Clock-out must be after clock-in.']);
-            }
-            $session->update([
-                'status' => 'closed',
-                'clocked_out_at' => $at->utc(),
-                'clock_out_idempotency_key' => $idempotencyKey,
-                'clock_out_payload_hash' => $hash,
-            ]);
-            ClockEvent::create([
-                'tenant_id' => $session->tenant_id,
-                'branch_id' => $session->branch_id,
-                'membership_id' => $member->id,
-                'attendance_session_id' => $session->id,
-                'event_type' => 'out',
-                'occurred_at' => $at->utc(),
-                'recorded_by_membership_id' => $member->id,
-                'idempotency_key' => $idempotencyKey,
-                'payload_hash' => $hash,
-            ]);
-            $this->outbox->record('attendance.clocked_out', 'attendance_session', $session->id, [
-                'branch_id' => $session->branch_id, 'membership_id' => $member->id,
-                'business_date' => $session->business_date->toDateString(),
-                'worked_minutes' => $session->workedMinutes(),
-            ], $session->tenant_id);
-
-            return $session;
-        });
+            throw $e;
+        }
     }
 
     private function freshBranch(Branch $branch): Branch
@@ -366,6 +482,79 @@ class StaffActions
         }
 
         return $locked;
+    }
+
+    /**
+     * Canonical staff identity gate: one tenant idempotency
+     * key names ONE staff operation — shift create, clock-in
+     * or clock-out. Every keyed entry point takes this
+     * advisory gate before any membership/shift/session lock
+     * and holds it to commit, so a same-key rival (including
+     * another member, whose membership lock would not
+     * serialise) is waited out and then replayed/conflicted
+     * from the committed identity instead of colliding on a
+     * unique index. PostgreSQL advisory xact lock; SQLite
+     * serialises writers.
+     */
+    private function lockStaffIdentityGate(int $tenantId, string $idempotencyKey): void
+    {
+        if (DB::connection()->getDriverName() !== 'pgsql') {
+            return;
+        }
+        DB::select(
+            'SELECT pg_advisory_xact_lock(hashtextextended(?, 0))',
+            ["dinevara-staff-identity:{$tenantId}:{$idempotencyKey}"],
+        );
+    }
+
+    /**
+     * Squatting guard: the key must not already name a
+     * different staff operation in this tenant. Callers hold
+     * the identity gate, so the check cannot race a
+     * concurrent claim through these actions.
+     */
+    private function assertStaffIdentityFree(int $tenantId, string $idempotencyKey, string $except): void
+    {
+        foreach (['shift', 'clock_in', 'clock_out', 'clock_event'] as $kind) {
+            if ($kind !== $except && $this->staffIdentityKindExists($tenantId, $idempotencyKey, $kind)) {
+                throw ValidationException::withMessages(['idempotency_key' => 'This idempotency key was already used for a different staff operation.']);
+            }
+        }
+    }
+
+    private function staffIdentityExists(int $tenantId, string $idempotencyKey): bool
+    {
+        foreach (['shift', 'clock_in', 'clock_out', 'clock_event'] as $kind) {
+            if ($this->staffIdentityKindExists($tenantId, $idempotencyKey, $kind)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private function staffIdentityKindExists(int $tenantId, string $idempotencyKey, string $kind): bool
+    {
+        [$table, $column] = match ($kind) {
+            'shift' => ['shifts', 'idempotency_key'],
+            'clock_in' => ['attendance_sessions', 'clock_in_idempotency_key'],
+            'clock_out' => ['attendance_sessions', 'clock_out_idempotency_key'],
+            default => ['clock_events', 'idempotency_key'],
+        };
+        if (! Schema::hasTable($table)) {
+            return false;
+        }
+
+        return DB::table($table)
+            ->where('tenant_id', $tenantId)
+            ->where($column, $idempotencyKey)
+            ->exists();
+    }
+
+    private function isUniqueViolation(QueryException $e): bool
+    {
+        return in_array((string) $e->getCode(), ['23505', '23000'], true)
+            || str_contains($e->getMessage(), 'UNIQUE constraint failed');
     }
 
     private function assertKey(string $key): void
