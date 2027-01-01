@@ -1,5 +1,101 @@
 # Current State
 
+Updated: 2027-01-01 (PR #54 residual corrective, Nila
+CHANGES on head 68c4ab4, no merge: overpayment grant
+refuses mixed known/unknown recipient allocations; loyalty
+earn tops up by delta to the cumulative collected-cash
+target on resettlement after credit/write-off reversal or
+refund + reversal, at the snapshotted rate, replay-safe.
+Local evidence: PostgreSQL 539/3,183; SQLite 466/2,787 +
+73 skipped; Pint/Larastan clean; audit passed with only
+the MH-approved OpenSpout exception. Parent uploads +
+Nila bounded re-review; MH merge approval still required)
+
+Updated: 2027-01-01 (PR #54 CI reports corrective, no merge:
+CI head 8103f62 failed only on undefined
+credit_applied_minor because the updated ReportsService was
+uploaded to app/Modules/Platform/Services/ReportsService.php
+instead of its canonical app/Modules/Platform/ReportsService.php,
+leaving the pre-credit service at the autoloaded path and a
+duplicate class at the wrong path. Parent must upload the
+local ReportsService to app/Modules/Platform/ and delete
+app/Modules/Platform/Services/ReportsService.php from the PR
+branch. Dashboard/financial settlement components are now
+integer-cast with one shared zero default; ReportsTest pins
+credit_applied_minor/written_off_minor dashboard keys,
+credit_applied/written_off financial properties, the
+dashboard/financial UI labels and the financial CSV columns.
+Local evidence: PostgreSQL 536 passed / 3,167 assertions;
+SQLite 463 passed / 2,772 assertions with 73 PostgreSQL-only
+skipped (463 + 73 = 536); Pint clean; Larastan clean;
+security audit passed with only the MH-approved OpenSpout
+exception. Parent uploads PR #54 + Nila re-review; MH merge
+approval still required)
+
+Updated: 2027-01-01 (PR #54 corrective, Nila P1/P2, no merge:
+canonical credit/follow-up lock hierarchy is now payment ->
+invoices ID order -> orders ID order -> branch -> customer ->
+ledger/follow-up row, matching recordPayment, so credit
+application/grant and write-off no longer deadlock sibling-
+invoice payments on the same order/customer through customer
+or ledger-insert branch-FK inversion (genuine PG races,
+pg_blocking_pids, sequential blocked starts; red deadlock
+before). Paid cache is collected cash only (allocations -
+paid refunds): credit/write-off settle balance as separate
+components (Invoice netCreditAppliedMinor/netWrittenOffMinor,
+order settlement, dashboard/financial reports + CSV, receipt,
+tracking), loyalty earns on collected cash when credit or
+write-off completes settlement, and credit/write-off-settled
+invoices block item void/order cancellation like paid ones.
+Source-payment grants are bound to the sole customer behind
+the allocated invoices (wrong/ambiguous/no recipient refused).
+voidInvoice and reports are Schema-guarded and migration
+000039 down/up are table-guarded, so legacy void works with
+the tables rolled back and repeated down/up is safe. Local evidence: PostgreSQL 536
+passed / 3,144 assertions; SQLite 463 passed / 2,749
+assertions with 73 PostgreSQL-only skipped (463 + 73 =
+536); Pint clean; Larastan clean; security audit passed
+with only the MH-approved OpenSpout exception. Parent
+uploads PR #54 + Nila re-review; MH merge approval still
+required)
+
+Updated: 2026-12-31 (P3-04b customer credit ledger +
+outstanding follow-ups/write-off, plan 7, after PR #53
+merged at 0203520: migration 000039 adds append-only
+credit_ledger_entries and outstanding_followups (model
+guards + PostgreSQL triggers; rollback refuses while
+evidence exists). Refundable credits are a derived-balance
+ledger — grant (credit note, or overpayment capped at the
+captured payment's unallocated remainder net of prior
+grants), allocation-like application to that customer's own
+invoice (settles paid/balance caches without minting a
+payment, so gross payments and net collections stay
+separate from credits), and partial reversals of grants/
+applications by new entries; reversals are irreversible and
+a grant reversal never takes the balance below zero.
+billing.credits.manage is owner/manager, branch-pinned,
+fresh-membership checked before any idempotency replay;
+every operation is tenant-key idempotent with payload-hash
+conflict. Aged outstanding list per branch (0-7/8-30/31-60/
+61+ buckets, customer/session, derived open/reminded state;
+settled/written-off leave the list), reminders by cashier
+and above, write-off owner-only capped at the collectible
+balance (written-off part is no longer collectible, invoice
+status written_off at zero balance), owner write-off
+reversal reopens exactly that part. Invoice cache derives
+from allocations, paid refunds, net credit applications and
+net write-offs; voiding an invoice with credit/write-off
+history is refused. Genuine PG races with pg_blocking_pids:
+competing credit applications exactly one lands, owner
+write-off racing collection exactly one settles. No UI or
+multi-tender polish yet — later P3-04 slices. Local
+evidence: PostgreSQL 534 passed / 3,117 assertions; SQLite
+462 passed / 2,733 assertions with 72 PostgreSQL-only
+skipped (462 + 72 = 534); Pint clean; Larastan clean across
+198 files; security audit passed with only the MH-approved
+OpenSpout exception. Parent branch/PR/Nila; MH merge
+approval still required)
+
 Updated: 2026-12-31 (PR #53 corrective, Nila P1s, no merge:
 payRefund now takes an explicit actor holding the new
 billing.refunds.pay ability (owner/manager/cashier), checked

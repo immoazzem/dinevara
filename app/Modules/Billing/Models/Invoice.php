@@ -10,6 +10,8 @@ use App\Modules\Tenancy\BelongsToTenant;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\Relations\BelongsTo;
 use Illuminate\Database\Eloquent\Relations\HasMany;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 
 /**
  * @property string $status
@@ -111,36 +113,91 @@ class Invoice extends Model
         return $this->hasMany(PaymentAllocation::class);
     }
 
+    /** @return HasMany<CreditLedgerEntry, $this> */
+    public function creditEntries(): HasMany
+    {
+        return $this->hasMany(CreditLedgerEntry::class);
+    }
+
+    /** @return HasMany<OutstandingFollowup, $this> */
+    public function outstandingFollowups(): HasMany
+    {
+        return $this->hasMany(OutstandingFollowup::class);
+    }
+
     /** @return HasMany<Refund, $this> */
     public function refunds(): HasMany
     {
         return $this->hasMany(Refund::class);
     }
 
+    /** Net customer credit applied to this invoice (separate from cash paid). */
+    public function netCreditAppliedMinor(): int
+    {
+        if (! Schema::hasTable('credit_ledger_entries')) {
+            return 0;
+        }
+        $applied = (int) DB::table('credit_ledger_entries')
+            ->where('tenant_id', $this->tenant_id)
+            ->where('invoice_id', $this->id)->where('entry_type', 'credit_applied')->sum('amount_minor');
+        $reversed = (int) DB::table('credit_ledger_entries')
+            ->join('credit_ledger_entries as original', 'original.id', '=', 'credit_ledger_entries.reversal_of_id')
+            ->where('credit_ledger_entries.tenant_id', $this->tenant_id)
+            ->where('credit_ledger_entries.invoice_id', $this->id)
+            ->where('credit_ledger_entries.entry_type', 'credit_reversed')
+            ->where('original.entry_type', 'credit_applied')
+            ->sum('credit_ledger_entries.amount_minor');
+
+        return $applied - $reversed;
+    }
+
+    /** Net owner write-off against this invoice (separate from cash paid). */
+    public function netWrittenOffMinor(): int
+    {
+        if (! Schema::hasTable('outstanding_followups')) {
+            return 0;
+        }
+
+        return (int) DB::table('outstanding_followups')
+            ->where('tenant_id', $this->tenant_id)
+            ->where('invoice_id', $this->id)->where('entry_type', 'writeoff')->sum('amount_minor')
+            - (int) DB::table('outstanding_followups')
+                ->where('tenant_id', $this->tenant_id)
+                ->where('invoice_id', $this->id)->where('entry_type', 'writeoff_reversal')->sum('amount_minor');
+    }
+
     /**
-     * Paid cache is net collected (allocations minus paid refunds).
-     * Balance is what remains collectible: refunds return money
-     * already received, they do not reopen the bill, so balance
-     * derives from gross allocations (spec 8.5, corrective pass).
+     * Paid cache is net money actually collected (allocations
+     * minus paid refunds) ONLY. Customer credit and write-offs
+     * settle the collectible balance, but they are not cash:
+     * counting them as paid would inflate collected reports and
+     * loyalty earn, so they stay separate ledger components.
+     * Balance derives from gross allocations plus those
+     * components; refunds return money already received and do
+     * not reopen the bill (spec 8.5, corrective pass).
      */
     public function refreshPaymentCache(): void
     {
         $allocated = (int) $this->allocations()->sum('amount_minor');
         $refunded = (int) $this->refunds()->where('status', 'paid')->sum('amount_minor');
+        $creditApplied = $this->netCreditAppliedMinor();
+        $writtenOff = $this->netWrittenOffMinor();
         $paid = max(0, $allocated - $refunded);
-        $balance = max(0, $this->total_minor - $allocated);
+        $balance = max(0, $this->total_minor - $allocated - $creditApplied - $writtenOff);
 
         $status = $this->status;
         if (! in_array($status, ['voided'], true)) {
             $status = match (true) {
-                // Refunded means nothing collectible remains: a
-                // partial collection refunded in full (100 paid
-                // 40, refunded 40) still has 60 outstanding and
-                // must stay visible/collectable (QA round 4 P1-1).
-                $refunded > 0 && $paid === 0 && $balance === 0 => 'refunded',
+                // Refunded means nothing remains settled by any
+                // component: a partial collection refunded in
+                // full (100 paid 40, refunded 40) still has 60
+                // outstanding, and credit/write-off settlement
+                // after a refund is not a full refund.
+                $refunded > 0 && $paid === 0 && $creditApplied === 0 && $writtenOff === 0 && $balance === 0 => 'refunded',
                 $refunded > 0 => 'partially_refunded',
+                $balance === 0 && $writtenOff > 0 && $creditApplied === 0 => 'written_off',
                 $balance === 0 => 'paid',
-                $paid > 0 => 'partially_paid',
+                $paid > 0 || $creditApplied > 0 || $writtenOff > 0 => 'partially_paid',
                 default => 'issued',
             };
         }

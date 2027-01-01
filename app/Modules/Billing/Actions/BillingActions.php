@@ -3,8 +3,10 @@
 namespace App\Modules\Billing\Actions;
 
 use App\Modules\Billing\Models\CashRegisterSession;
+use App\Modules\Billing\Models\CreditLedgerEntry;
 use App\Modules\Billing\Models\Invoice;
 use App\Modules\Billing\Models\InvoiceLine;
+use App\Modules\Billing\Models\OutstandingFollowup;
 use App\Modules\Billing\Models\Payment;
 use App\Modules\Billing\Models\PaymentAllocation;
 use App\Modules\Billing\Models\Refund;
@@ -27,6 +29,7 @@ use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Database\QueryException;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use Illuminate\Validation\ValidationException;
 
 /**
@@ -36,6 +39,8 @@ use Illuminate\Validation\ValidationException;
  */
 class BillingActions
 {
+    use CreditOutstandingActions;
+
     public function __construct(
         private readonly BillingSettings $settings,
         private readonly OutboxRecorder $outbox,
@@ -583,7 +588,13 @@ class BillingActions
             // to zero. Voiding it would orphan allocations,
             // refunds and loyalty reversals, so reject before any
             // mutation; history stays byte-identical.
-            if ($locked->allocations()->exists() || $locked->refunds()->exists()) {
+            // Schema guards keep legacy void working while
+            // migration 000039 is rolled back (tables absent).
+            if ($locked->allocations()->exists() || $locked->refunds()->exists()
+                || (Schema::hasTable('credit_ledger_entries')
+                    && CreditLedgerEntry::withoutTenantScope()->where('invoice_id', $locked->id)->exists())
+                || (Schema::hasTable('outstanding_followups')
+                    && OutstandingFollowup::withoutTenantScope()->where('invoice_id', $locked->id)->where('entry_type', '!=', 'reminder')->exists())) {
                 throw ValidationException::withMessages(['invoice' => 'An invoice with payment or refund history cannot be voided.']);
             }
 

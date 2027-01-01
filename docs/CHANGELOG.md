@@ -1,5 +1,93 @@
 # Changelog
 
+## 2027-01-01 — PR #54 residual corrective: unknown recipient, loyalty delta (no merge)
+
+- Overpayment credit grant now refuses a mixed allocation
+  where any allocated invoice's customer is unknown; nulls
+  are no longer filtered out before the sole-recipient check,
+  so a known customer cannot absorb an unknown guest's
+  unallocated remainder.
+- Loyalty earn reconciles to the cumulative collected-cash
+  target by delta: an invoice settled by credit/write-off,
+  reopened by reversal (or refund + reversal) and resettled
+  with more cash collected tops up via `earn_adjustment` at
+  the snapshotted award rate; replay is a no-op and refund
+  reconciliation counts earn + adjustments.
+- Red-first: 3 new tests failed before the fix (mixed
+  unknown recipient granted; earn stuck at 6 instead of 10).
+- Local evidence: PostgreSQL 539 passed / 3,183 assertions;
+  SQLite 466 passed / 2,787 assertions, 73 skipped
+  (466 + 73 = 539); Pint and Larastan clean; security audit
+  passed with only the MH-approved OpenSpout exception.
+
+## 2027-01-01 — PR #54 CI reports corrective: canonical ReportsService path (no merge)
+
+- Root cause: the updated `ReportsService` was uploaded to
+  `app/Modules/Platform/Services/ReportsService.php`, so CI
+  still autoloaded the pre-credit service from
+  `app/Modules/Platform/ReportsService.php` and failed on
+  undefined `credit_applied_minor`. Parent uploads the local
+  file to `app/Modules/Platform/` and deletes the wrong-path
+  duplicate from the PR branch.
+- Dashboard/financial credit-applied and written-off
+  settlement components are integer-cast with shared zero
+  defaults. Regression coverage pins the dashboard keys,
+  financial properties, dashboard/financial UI labels and
+  financial CSV columns.
+- Local evidence: PostgreSQL 536 passed / 3,167 assertions;
+  SQLite 463 passed / 2,772 assertions, 73 skipped
+  (463 + 73 = 536); Pint and Larastan clean; security audit
+  passed with only the MH-approved OpenSpout exception.
+
+## 2027-01-01 — PR #54 corrective: lock hierarchy, cash/credit separation, grant recipient, rollback guards (no merge)
+
+- Credit/follow-up actions take the canonical hierarchy
+  (payment -> invoices -> orders -> branch -> customer ->
+  ledger row); sibling-invoice credit/grant/write-off versus
+  payment races no longer deadlock on PostgreSQL.
+- `paid_minor_cache` is collected cash only. Credit applied
+  and written off are separate settlement components in
+  invoice/order/report/receipt/tracking surfaces; loyalty
+  earns on collected cash when credit/write-off completes
+  settlement.
+- Overpayment credit grants bind to the sole customer behind
+  the source payment's allocated invoices.
+- `voidInvoice`/reports tolerate migration 000039 rollback;
+  000039 down/up are repeat-safe with tables absent/present.
+
+## 2026-12-31 — P3-04b customer credit ledger, outstanding follow-ups and write-off (no merge)
+
+- Migration 000039: append-only `credit_ledger_entries`
+  and `outstanding_followups` (Eloquent guards plus
+  PostgreSQL update/delete triggers); rollback refuses
+  while any evidence exists. Actor ids are historical
+  attribution with no foreign key.
+- Customer credit (plan 7): balance always derived from
+  entries. Grants are credit notes or overpayments capped
+  at the source payment's unallocated remainder net of
+  prior grants; application settles that customer's own
+  invoice balance/paid caches without minting a payment;
+  grant/application reversal is a new entry, partial,
+  irreversible, and a grant reversal cannot take the
+  balance below zero. `billing.credits.manage`
+  owner/manager, branch-pinned, fresh-actor checked before
+  replay; tenant idempotency keys with payload hashes.
+- Outstanding: aged per-branch list with buckets and
+  derived open/reminded state; reminders cashier-and-above
+  (`billing.outstanding.manage`); write-off owner-only
+  (`billing.writeoff`), capped at the collectible balance,
+  no longer collectible afterwards, invoice status
+  `written_off` at zero balance; owner reversal reopens
+  exactly the reversed part. Void refuses invoices with
+  credit/write-off history.
+- Genuine PostgreSQL races (`pg_blocking_pids` proof):
+  competing credit applications — exactly one lands;
+  owner write-off racing collection — exactly one settles.
+- Local evidence: PostgreSQL 534 passed / 3,117 assertions;
+  SQLite 462 passed / 2,733 assertions, 72 skipped
+  (462 + 72 = 534); Pint and Larastan clean; security audit
+  passed with only the MH-approved OpenSpout exception.
+
 ## 2026-12-31 — PR #53 corrective: refund payment authorisation, lock order, approver attribution (no merge)
 
 - `payRefund()` takes an explicit actor with the new
