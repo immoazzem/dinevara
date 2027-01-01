@@ -1,3 +1,37 @@
+Updated: 2027-01-01 (P3-05a staff shifts + attendance core,
+plan 9, after PR #55 accepted head 8d689b0: new Staff module
+— planned shifts, attendance sessions (one clock-in/out
+pair) and immutable clock events, migration 000041.
+staff.shifts.manage (owner/manager, fresh branch-pinned
+actor rechecked under lock) schedules/cancels shifts;
+overlap for the same member is rejected inside a
+transaction locking the membership rows in id order, and
+cancelling frees the slot but is refused once attendance
+exists. A shift belongs to the business date of its planned
+start (branch cutoff), so overnight shifts stay on one
+business date. Clock-in/out is self-service for any active
+member; at most one open session per membership is enforced
+by a partial unique index plus the membership lock, an
+after-midnight clock-out closes the same session, and
+worked minutes derive from the session. Clock events are
+append-only (model guard + PostgreSQL trigger); corrections
+are adjustment records in a later slice, as are staff sales
+attribution and payroll CSV exports. Tenant-scoped
+idempotency keys with payload hashes on shift create and
+clock in/out; authorisation precedes replay. Red-first:
+3 failed before (no Staff module), pass after; genuine
+PostgreSQL races (holder membership lock, pg_blocking_pids)
+prove concurrent clock-ins yield one open session and
+concurrent overlapping shifts yield one shift; migration
+rollback refuses with evidence and down/up repeat safely.
+Local evidence: PostgreSQL 555 passed / 3,396 assertions
+(first full run had 1 failure whose name was lost to output
+truncation; identical rerun green — watch CI); SQLite 477
+passed / 2,941 assertions, 78 PostgreSQL-only skipped
+(477 + 78 = 555); Pint/Larastan clean; security audit
+passed with only the MH-approved OpenSpout exception.
+Parent branch/PR/Nila; MH merge approval still required)
+
 Updated: 2027-01-01 (PR #55 residual, Nila pre-gate replay,
 no merge: settleInvoiceMultiTender no longer replays a
 committed settlement through a pre-gate shortcut. Every

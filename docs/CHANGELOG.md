@@ -1,5 +1,33 @@
 # Changelog
 
+## 2027-01-01 — P3-05a staff shifts + attendance core (no merge)
+
+- New Staff module (plan section 9): planned `shifts`,
+  `attendance_sessions` (one clock-in/out pair) and
+  immutable `clock_events`, migration 000041 with a partial
+  unique index enforcing one open session per membership in
+  the database and an append-only trigger on clock events.
+- `staff.shifts.manage` (owner/manager) schedules and
+  cancels shifts; same-member overlap is rejected under the
+  membership-row lock, cancelling frees the slot and is
+  refused once attendance exists. Shifts belong to the
+  business date of their planned start, so overnight shifts
+  and after-midnight clock-outs stay on one business date.
+- Self clock-in/out for any active member, tenant-scoped
+  idempotency keys with payload hashes, authorisation
+  before replay, fresh actor rechecked under lock.
+- Corrections/adjustments, staff sales attribution and
+  payroll exports remain later P3-05 slices.
+- Red-first: 3 failed before, pass after; genuine
+  PostgreSQL races prove one open session and one shift
+  under concurrency; rollback refuses with evidence.
+- Local evidence: PostgreSQL 555 passed / 3,396 assertions
+  (first full run 1 failure, name lost to truncation;
+  identical rerun green); SQLite 477 passed / 2,941
+  assertions, 78 skipped (477 + 78 = 555); Pint and
+  Larastan clean; security audit passed with only the
+  MH-approved OpenSpout exception.
+
 ## 2027-01-01 — PR #55 residual: no pre-gate settlement replay (no merge)
 
 - `settleInvoiceMultiTender` dropped its pre-gate replay
