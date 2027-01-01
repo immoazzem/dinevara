@@ -152,16 +152,34 @@ test('attendance sessions cannot overlap a closed session', function () {
         ->and(AttendanceSession::query()->count())->toBe(1)
         ->and(ClockEvent::query()->count())->toBe(2);
 
-    // Clocking in before that interval is allowed only while
-    // the new session ends no later than the closed one starts:
-    // crossing into it on clock-out is rejected and stays open,
-    // while touching at the boundary is not an overlap.
-    $earlier = $staff->clockIn($members['waiter'], $branch, null, dhaka('2027-01-02 08:00'), 'overlap-in-c');
-    expect(fn () => $staff->clockOut($members['waiter'], dhaka('2027-01-02 09:30'), 'overlap-out-c'))
+    // A backdated clock-in before that interval would create
+    // an open-ended session overlapping the recorded interval
+    // until some later clock-out, so it is rejected outright;
+    // historical corrections belong to the adjustment flow.
+    // Touching at the closed interval's end is not an overlap.
+    expect(fn () => $staff->clockIn($members['waiter'], $branch, null, dhaka('2027-01-02 08:00'), 'overlap-in-c'))
         ->toThrow(ValidationException::class)
-        ->and($earlier->fresh()->status)->toBe('open')
-        ->and($staff->clockOut($members['waiter'], dhaka('2027-01-02 09:00'), 'overlap-out-c')->status)->toBe('closed')
+        ->and(AttendanceSession::query()->count())->toBe(1)
+        ->and(ClockEvent::query()->count())->toBe(2)
         ->and($staff->clockIn($members['waiter'], $branch, null, dhaka('2027-01-02 10:00'), 'overlap-in-d')->status)->toBe('open');
+
+    // A directly recorded partial-open session before a closed
+    // interval still cannot clock out across into it; touching
+    // the recorded start remains allowed.
+    $staff->clockIn($members['kitchen'], $branch, null, dhaka('2027-01-02 09:00'), 'overlap-in-e');
+    $staff->clockOut($members['kitchen'], dhaka('2027-01-02 10:00'), 'overlap-out-e');
+    $partial = AttendanceSession::create([
+        'tenant_id' => $tenant->id, 'branch_id' => $branch->id,
+        'membership_id' => $members['kitchen']->id, 'shift_id' => null,
+        'business_date' => '2027-01-02', 'status' => 'open',
+        'clocked_in_at' => dhaka('2027-01-02 08:00')->utc(), 'clocked_out_at' => null,
+        'clock_in_idempotency_key' => 'overlap-direct-in',
+        'clock_in_payload_hash' => str_repeat('a', 64),
+    ]);
+    expect(fn () => $staff->clockOut($members['kitchen'], dhaka('2027-01-02 09:30'), 'overlap-out-f'))
+        ->toThrow(ValidationException::class)
+        ->and($partial->fresh()->status)->toBe('open')
+        ->and($staff->clockOut($members['kitchen'], dhaka('2027-01-02 09:00'), 'overlap-out-f')->status)->toBe('closed');
 });
 
 test('one staff idempotency key names one operation across shifts and clock events', function () {
