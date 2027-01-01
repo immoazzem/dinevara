@@ -345,6 +345,30 @@ class BillingActions
             return (int) $existing->amount_minor;
         }
 
+        try {
+            return $this->collectCashForOrderLocked($branch, $order, $actor, $idempotencyKey);
+        } catch (ValidationException $e) {
+            // Concurrent replay timing, sibling of the
+            // multi-tender fix: a same-key retry queued on
+            // the session row behind the winner and a
+            // register close sees no open session only after
+            // the winner committed. Return the winner's
+            // collected amount; no winner means the cash
+            // error stands.
+            if (! array_key_exists('cash', $e->errors())) {
+                throw $e;
+            }
+            $winner = Payment::query()->where('idempotency_key', $idempotencyKey)->first();
+            if (! $winner) {
+                throw $e;
+            }
+
+            return (int) $winner->amount_minor;
+        }
+    }
+
+    private function collectCashForOrderLocked(Branch $branch, Order $order, ?TenantMembership $actor, string $idempotencyKey): int
+    {
         return DB::transaction(function () use ($branch, $order, $actor, $idempotencyKey) {
             // Cash session FIRST — before any invoice/order lock.
             $this->openCashSessionFor($branch);
@@ -596,6 +620,23 @@ class BillingActions
 
                 return $payment->fresh('allocations');
             });
+        } catch (ValidationException $e) {
+            // Concurrent replay timing, sibling of the
+            // multi-tender fix: a same-key cash retry queued
+            // on the session row behind the winner and a
+            // register close sees no open session only after
+            // the winner committed. Replay/conflict from the
+            // winner payment instead of the cash error; no
+            // winner means the cash error stands.
+            if (! array_key_exists('cash', $e->errors())) {
+                throw $e;
+            }
+            $winner = Payment::query()->where('idempotency_key', $idempotencyKey)->first();
+            if (! $winner) {
+                throw $e;
+            }
+
+            return $this->assertPaymentReplay($winner, $branch, $method, $amountMinor, $allocations, $tenderedMinor, $reference);
         } catch (QueryException $e) {
             $winner = Payment::query()->where('idempotency_key', $idempotencyKey)->first();
             if ($winner) {

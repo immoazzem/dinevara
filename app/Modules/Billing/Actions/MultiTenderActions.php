@@ -165,6 +165,25 @@ trait MultiTenderActions
                     'balance_minor' => $balance,
                 ];
             });
+        } catch (ValidationException $e) {
+            // Concurrent replay timing (Nila residual): a
+            // same-key retry queued on the cash-session row
+            // behind the winner AND a register close reaches
+            // the session check only after the winner committed
+            // and the session closed. The settlement identity
+            // exists by then, so replay/conflict from it
+            // instead of failing "no open session" — a retry
+            // must never lose the original result to drawer
+            // timing. No identity means the cash error stands.
+            if (! array_key_exists('cash', $e->errors())) {
+                throw $e;
+            }
+            $winner = $this->multiTenderReplay($pre, $tenders, $idempotencyKey, $payloadHash);
+            if ($winner === null) {
+                throw $e;
+            }
+
+            return $winner;
         } catch (QueryException $e) {
             $winner = $this->multiTenderReplay($pre, $tenders, $idempotencyKey, $payloadHash);
             if ($winner === null) {
