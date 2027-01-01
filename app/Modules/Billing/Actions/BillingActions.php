@@ -417,19 +417,59 @@ class BillingActions
         ?int $tenderedMinor = null,
         ?string $reference = null,
     ): Payment {
-        if (! in_array($method, Payment::METHODS, true)) {
-            throw ValidationException::withMessages(['method' => 'Unknown payment method.']);
+        $this->assertExternalBillingKey($idempotencyKey);
+
+        return $this->recordPaymentInternal($branch, $method, $amountMinor, $allocations, $idempotencyKey, $actor, $tenderedMinor, $reference);
+    }
+
+    /**
+     * Internal payment path for derived multi-tender keys, which
+     * live in the reserved namespace external callers cannot use.
+     * Allocation shapes are validated at runtime, hence mixed.
+     *
+     * @param  array<mixed>  $allocations  invoice_id => amount_minor
+     */
+    private function recordPaymentInternal(
+        Branch $branch,
+        string $method,
+        int $amountMinor,
+        array $allocations,
+        string $idempotencyKey,
+        ?TenantMembership $actor = null,
+        ?int $tenderedMinor = null,
+        ?string $reference = null,
+    ): Payment {
+        $method = $this->canonicalPaymentMethod($method);
+        if ($method === 'credit') {
+            throw ValidationException::withMessages(['method' => 'Customer credit is a ledger application, not a payment method.']);
         }
+        $reference = $reference !== null ? trim($reference) : null;
+        $reference = $reference === '' ? null : $reference;
         if ($amountMinor < 1 || $allocations === []) {
             throw ValidationException::withMessages(['amount' => 'Payment needs an amount and at least one allocation.']);
         }
-        if (array_sum($allocations) > $amountMinor) {
+        $allocationSum = '0';
+        foreach ($allocations as $invoiceId => $allocAmount) {
+            if (! is_int($invoiceId) || $invoiceId < 1 || ! is_int($allocAmount) || $allocAmount < 1) {
+                throw ValidationException::withMessages(['allocations' => 'Allocations need positive integer amounts.']);
+            }
+            $allocationSum = bcadd($allocationSum, (string) $allocAmount);
+        }
+        if (bccomp($allocationSum, (string) $amountMinor) > 0) {
             throw ValidationException::withMessages(['allocations' => 'Allocations exceed the payment amount.']);
+        }
+        if ($method === 'cash') {
+            $tenderedMinor ??= $amountMinor;
+            if ($tenderedMinor < $amountMinor) {
+                throw ValidationException::withMessages(['tendered' => 'Tendered amount is less than the payment amount.']);
+            }
+        } elseif ($tenderedMinor !== null && $tenderedMinor !== $amountMinor) {
+            throw ValidationException::withMessages(['tendered' => 'Non-cash tenders are exact; change is cash-only.']);
         }
 
         $existing = Payment::query()->where('idempotency_key', $idempotencyKey)->first();
         if ($existing) {
-            return $existing;
+            return $this->assertPaymentReplay($existing, $branch, $method, $amountMinor, $allocations, $tenderedMinor, $reference);
         }
 
         try {
@@ -470,7 +510,7 @@ class BillingActions
                 // validation against the now-settled invoice.
                 $winner = Payment::query()->where('idempotency_key', $idempotencyKey)->first();
                 if ($winner) {
-                    return $winner->fresh('allocations');
+                    return $this->assertPaymentReplay($winner, $branch, $method, $amountMinor, $allocations, $tenderedMinor, $reference);
                 }
                 foreach ($allocations as $invoiceId => $allocAmount) {
                     $invoice = $invoices[(int) $invoiceId];
@@ -559,10 +599,79 @@ class BillingActions
         } catch (QueryException $e) {
             $winner = Payment::query()->where('idempotency_key', $idempotencyKey)->first();
             if ($winner) {
-                return $winner;
+                return $this->assertPaymentReplay($winner, $branch, $method, $amountMinor, $allocations, $tenderedMinor, $reference);
             }
             throw $e;
         }
+    }
+
+    /**
+     * Derived multi-tender keys are internal evidence, never a
+     * caller-chosen key: external payment/credit keys may not
+     * squat the reserved namespace (or the pre-identity derived
+     * shape), or a direct row could pose as a settlement tender.
+     */
+    private function assertExternalBillingKey(string $idempotencyKey): void
+    {
+        $key = trim($idempotencyKey);
+        if ($key === '' || str_starts_with($key, 'internal:') || preg_match('/:tender:\d+$/', $key) === 1) {
+            throw ValidationException::withMessages(['idempotency_key' => 'This idempotency key is reserved for internal settlement operations.']);
+        }
+    }
+
+    /** Canonical tender method; aliases never mint a second identity. */
+    private function canonicalPaymentMethod(string $method): string
+    {
+        $normalized = strtolower(trim($method));
+        $normalized = str_replace([' ', '-'], '_', $normalized);
+        if (in_array($normalized, ['qr', 'bangla_qr', 'qr_payment', 'qr_pay'], true)) {
+            throw ValidationException::withMessages(['method' => 'QR is a payment channel, not a tender method; record the underlying bkash, nagad, card or bank payment with its transaction reference.']);
+        }
+        $aliases = [
+            'b_kash' => 'bkash',
+            'credit_card' => 'card',
+            'debit_card' => 'card',
+            'bank_transfer' => 'bank',
+            'customer_credit' => 'credit',
+        ];
+        $canonical = $aliases[$normalized] ?? $normalized;
+        if (! in_array($canonical, [...Payment::METHODS, 'credit'], true)) {
+            throw ValidationException::withMessages(['method' => 'Unknown payment method.']);
+        }
+
+        return $canonical;
+    }
+
+    /**
+     * A payment key replays only its own payload (plan 10.5):
+     * same key with a different branch/method/amount/allocation/
+     * tendered/reference is a conflict, never a silent alias.
+     *
+     * @param  array<int, int>  $allocations
+     */
+    private function assertPaymentReplay(Payment $existing, Branch $branch, string $method, int $amountMinor, array $allocations, ?int $tenderedMinor, ?string $reference): Payment
+    {
+        $existingAllocations = $existing->allocations()
+            ->orderBy('invoice_id')
+            ->pluck('amount_minor', 'invoice_id')
+            ->map(fn ($amount) => (int) $amount)
+            ->all();
+        $expectedAllocations = $allocations;
+        ksort($expectedAllocations);
+        $tenderedMatches = $method === 'cash'
+            ? (int) $existing->tendered_minor === ($tenderedMinor ?? $amountMinor)
+            : $existing->tendered_minor === null;
+        if ((int) $existing->tenant_id !== (int) $branch->tenant_id
+            || (int) $existing->branch_id !== (int) $branch->id
+            || $existing->method !== $method
+            || (int) $existing->amount_minor !== $amountMinor
+            || $existingAllocations !== $expectedAllocations
+            || ! $tenderedMatches
+            || ($existing->reference !== null ? trim((string) $existing->reference) : null) !== $reference) {
+            throw ValidationException::withMessages(['idempotency_key' => 'This idempotency key was already used for a different payment.']);
+        }
+
+        return $existing->fresh('allocations');
     }
 
     public function voidInvoice(Invoice $invoice, string $reason, TenantMembership $actor): Invoice

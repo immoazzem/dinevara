@@ -50,6 +50,7 @@ trait CreditOutstandingActions
     {
         $reason = trim($reason);
         $idempotencyKey = trim($idempotencyKey);
+        $this->assertExternalBillingKey($idempotencyKey);
         if ($amountMinor < 1 || $reason === '' || $idempotencyKey === '') {
             throw ValidationException::withMessages(['amount' => 'A credit grant needs a positive amount, a reason and an idempotency key.']);
         }
@@ -162,6 +163,14 @@ trait CreditOutstandingActions
      */
     public function applyCustomerCredit(TenantMembership $actor, Customer $customer, Invoice $invoice, int $amountMinor, string $idempotencyKey): CreditLedgerEntry
     {
+        $this->assertExternalBillingKey(trim($idempotencyKey));
+
+        return $this->applyCustomerCreditInternal($actor, $customer, $invoice, $amountMinor, $idempotencyKey);
+    }
+
+    /** Internal credit path for reserved multi-tender derived keys. */
+    private function applyCustomerCreditInternal(TenantMembership $actor, Customer $customer, Invoice $invoice, int $amountMinor, string $idempotencyKey): CreditLedgerEntry
+    {
         $idempotencyKey = trim($idempotencyKey);
         if ($amountMinor < 1 || $idempotencyKey === '') {
             throw ValidationException::withMessages(['amount' => 'A credit application needs a positive amount and an idempotency key.']);
@@ -243,6 +252,7 @@ trait CreditOutstandingActions
     {
         $reason = trim($reason);
         $idempotencyKey = trim($idempotencyKey);
+        $this->assertExternalBillingKey($idempotencyKey);
         if ($amountMinor < 1 || $reason === '' || $idempotencyKey === '') {
             throw ValidationException::withMessages(['amount' => 'A credit reversal needs a positive amount, a reason and an idempotency key.']);
         }

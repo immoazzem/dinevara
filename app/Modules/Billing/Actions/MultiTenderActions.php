@@ -4,10 +4,12 @@ namespace App\Modules\Billing\Actions;
 
 use App\Modules\Billing\Models\CreditLedgerEntry;
 use App\Modules\Billing\Models\Invoice;
+use App\Modules\Billing\Models\MultiTenderSettlement;
 use App\Modules\Billing\Models\Payment;
 use App\Modules\Customers\Models\Customer;
 use App\Modules\Floor\Models\Branch;
 use App\Modules\Identity\Models\TenantMembership;
+use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 
@@ -16,9 +18,27 @@ use Illuminate\Validation\ValidationException;
  * several tenders (cash + bkash + credit) in ONE transaction,
  * with per-tender change rules. Used by BillingActions.
  *
+ * Settlement identity (Nila P1): the settlement is a durable
+ * append-only row binding the tenant idempotency key to a
+ * canonical payload hash and the exact payment/credit rows it
+ * created. Tenders are canonicalised (method aliases/case,
+ * reference whitespace, exact non-cash tendered, tender order)
+ * before hashing, so equivalent aliases replay the original
+ * while a subset/superset or any different payload conflicts.
+ * Derived tender keys live in the reserved internal namespace
+ * external payment/credit callers cannot squat, and a derived
+ * row without a settlement identity is never adopted.
+ *
+ * QR disposition: QR is a payment channel, not a tender
+ * method. A QR collection is recorded as its underlying
+ * bkash/nagad/card/bank payment with the transaction
+ * reference; method 'qr' is rejected, never silently mapped
+ * (the same QR can settle through different providers).
+ *
  * Per-tender rules:
  * - cash: tendered may exceed the applied amount; the excess is
  *   that tender's change (tendered below amount is refused).
+ *   Cash carries no transaction reference.
  * - bkash/nagad/card/bank: exact only — tendered, when given,
  *   must equal the amount (no change on non-cash), and a
  *   reference (transaction id) is required.
@@ -26,12 +46,11 @@ use Illuminate\Validation\ValidationException;
  *   balance (billing.credits.manage, owner/manager) as an
  *   allocation-like ledger entry, never a minted payment.
  *
- * The applied sum may be partial but never exceeds the
+ * Applied/change totals are checked signed-64 arithmetic:
+ * overflow rejects before any lock or row, never wraps to
+ * float. The applied sum may be partial but never exceeds the
  * collectible balance. Any tender failing rolls back every
- * earlier tender — settlement is all-or-nothing. Idempotency:
- * each tender derives its own key from the settlement key;
- * same key + same payload replays the original rows, same key
- * + different payload conflicts and changes nothing.
+ * earlier tender — settlement is all-or-nothing.
  *
  * Lock order matches recordPayment / credit application:
  * cash session (when a cash tender is present) -> invoice ->
@@ -42,115 +61,123 @@ trait MultiTenderActions
 {
     /**
      * @param  list<array{method: string, amount_minor: int, tendered_minor?: int|null, reference?: string|null}>  $tenders
-     * @return array{payments: list<Payment>, credit_entries: list<CreditLedgerEntry>, applied_minor: int, change_minor: int, balance_minor: int}
+     * @return array{settlement_id: int, payments: list<Payment>, credit_entries: list<CreditLedgerEntry>, applied_minor: int, change_minor: int, balance_minor: int}
      */
     public function settleInvoiceMultiTender(TenantMembership $actor, Invoice $invoice, array $tenders, string $idempotencyKey): array
     {
         $idempotencyKey = trim($idempotencyKey);
-        $tenders = $this->normalizeTenders($tenders);
-        if ($idempotencyKey === '') {
-            throw ValidationException::withMessages(['idempotency_key' => 'A multi-tender settlement needs an idempotency key.']);
+        $this->assertExternalBillingKey($idempotencyKey);
+        if (strlen($idempotencyKey) > 255) {
+            throw ValidationException::withMessages(['idempotency_key' => 'This idempotency key is too long.']);
         }
+        [$tenders, $applied, $change] = $this->normalizeTenders($tenders);
 
         $pre = Invoice::withoutTenantScope()->findOrFail($invoice->id);
         $this->assertRefundTenantContext((int) $pre->tenant_id);
-        // Authorisation before any replay lookup: an unauthorised
-        // actor cannot use another actor's key to read back a
-        // settlement. A credit tender additionally needs
-        // billing.credits.manage (owner/manager).
         $this->freshBillingActor($actor, (int) $pre->tenant_id, (int) $pre->branch_id, 'billing.charge');
         if (collect($tenders)->contains(fn (array $t) => $t['method'] === 'credit')) {
             $this->freshBillingActor($actor, (int) $pre->tenant_id, (int) $pre->branch_id, 'billing.credits.manage');
         }
+        $payloadHash = $this->multiTenderPayloadHash($pre, $tenders);
 
-        $existing = $this->multiTenderReplay($pre, $tenders, $idempotencyKey);
+        $existing = $this->multiTenderReplay($pre, $tenders, $idempotencyKey, $payloadHash);
         if ($existing !== null) {
             return $existing;
         }
 
-        return DB::transaction(function () use ($actor, $pre, $tenders, $idempotencyKey) {
-            $branch = Branch::withoutTenantScope()->findOrFail($pre->branch_id);
-            // Cash session FIRST when cash is tendered, exactly
-            // like recordPayment, before any invoice lock.
-            if (collect($tenders)->contains(fn (array $t) => $t['method'] === 'cash')) {
-                $this->openCashSessionFor($branch);
-            }
-            $locked = $this->lockInvoiceHierarchy((int) $pre->id);
-            $freshActor = $this->freshBillingActor($actor, (int) $locked->tenant_id, (int) $locked->branch_id, 'billing.charge');
-            if (collect($tenders)->contains(fn (array $t) => $t['method'] === 'credit')) {
-                $this->freshBillingActor($actor, (int) $locked->tenant_id, (int) $locked->branch_id, 'billing.credits.manage');
-            }
+        try {
+            return DB::transaction(function () use ($actor, $pre, $tenders, $idempotencyKey, $payloadHash, $applied, $change) {
+                $branch = Branch::withoutTenantScope()->findOrFail($pre->branch_id);
+                if (collect($tenders)->contains(fn (array $t) => $t['method'] === 'cash')) {
+                    $this->openCashSessionFor($branch);
+                }
+                $locked = $this->lockInvoiceHierarchy((int) $pre->id);
+                $freshActor = $this->freshBillingActor($actor, (int) $locked->tenant_id, (int) $locked->branch_id, 'billing.charge');
+                if (collect($tenders)->contains(fn (array $t) => $t['method'] === 'credit')) {
+                    $this->freshBillingActor($actor, (int) $locked->tenant_id, (int) $locked->branch_id, 'billing.credits.manage');
+                }
 
-            // Replay recheck under the locks: a concurrent
-            // same-key retry blocked here until the winner
-            // committed and must return the winner's rows.
-            $winner = $this->multiTenderReplay($locked, $tenders, $idempotencyKey);
-            if ($winner !== null) {
-                return $winner;
-            }
+                $winner = $this->multiTenderReplay($locked, $tenders, $idempotencyKey, $payloadHash);
+                if ($winner !== null) {
+                    return $winner;
+                }
 
-            $applied = (int) array_sum(array_column($tenders, 'amount_minor'));
-            if ($locked->status === 'voided' || $locked->balance_minor_cache < 1) {
-                throw ValidationException::withMessages(['invoice' => 'This invoice has no collectible balance.']);
-            }
-            if ($applied > $locked->balance_minor_cache) {
-                throw ValidationException::withMessages(['tenders' => 'Tenders exceed the invoice balance.']);
-            }
+                if ($locked->status === 'voided' || $locked->balance_minor_cache < 1) {
+                    throw ValidationException::withMessages(['invoice' => 'This invoice has no collectible balance.']);
+                }
+                if ($applied > $locked->balance_minor_cache) {
+                    throw ValidationException::withMessages(['tenders' => 'Tenders exceed the invoice balance.']);
+                }
 
-            $payments = [];
-            $creditEntries = [];
-            $change = 0;
-            foreach ($tenders as $i => $tender) {
-                $tenderKey = $idempotencyKey.':tender:'.$i;
-                if ($tender['method'] === 'credit') {
-                    $customerId = $locked->loyalty_customer_id ?? $locked->customer()?->id;
-                    if ($customerId === null) {
-                        throw ValidationException::withMessages(['tenders' => 'Credit can only settle an invoice belonging to a customer.']);
-                    }
-                    $customer = Customer::withoutTenantScope()->findOrFail($customerId);
-                    $creditEntries[] = $this->applyCustomerCredit($actor, $customer, $locked, $tender['amount_minor'], $tenderKey);
-                } else {
-                    $payments[] = $this->recordPayment(
-                        $branch,
-                        $tender['method'],
-                        $tender['amount_minor'],
-                        [$locked->id => $tender['amount_minor']],
-                        $tenderKey,
-                        $freshActor,
-                        $tender['tendered_minor'],
-                        $tender['reference'],
-                    );
-                    if ($tender['method'] === 'cash') {
-                        $change += ($tender['tendered_minor'] ?? $tender['amount_minor']) - $tender['amount_minor'];
+                $payments = [];
+                $creditEntries = [];
+                foreach ($tenders as $i => $tender) {
+                    $tenderKey = $this->multiTenderDerivedKey((int) $locked->tenant_id, $idempotencyKey, $i);
+                    if ($tender['method'] === 'credit') {
+                        $customerId = $locked->loyalty_customer_id ?? $locked->customer()?->id;
+                        if ($customerId === null) {
+                            throw ValidationException::withMessages(['tenders' => 'Credit can only settle an invoice belonging to a customer.']);
+                        }
+                        $customer = Customer::withoutTenantScope()->findOrFail($customerId);
+                        $creditEntries[] = $this->applyCustomerCreditInternal($actor, $customer, $locked, $tender['amount_minor'], $tenderKey);
+                    } else {
+                        $payments[] = $this->recordPaymentInternal(
+                            $branch,
+                            $tender['method'],
+                            $tender['amount_minor'],
+                            [$locked->id => $tender['amount_minor']],
+                            $tenderKey,
+                            $freshActor,
+                            $tender['tendered_minor'],
+                            $tender['reference'],
+                        );
                     }
                 }
+
+                $balance = (int) $locked->fresh()->balance_minor_cache;
+                $settlement = MultiTenderSettlement::create([
+                    'tenant_id' => $locked->tenant_id,
+                    'branch_id' => $locked->branch_id,
+                    'invoice_id' => $locked->id,
+                    'actor_membership_id' => $freshActor->id,
+                    'idempotency_key' => $idempotencyKey,
+                    'payload_hash' => $payloadHash,
+                    'applied_minor' => $applied,
+                    'change_minor' => $change,
+                    'balance_after_minor' => $balance,
+                    'payment_ids' => collect($payments)->pluck('id')->map(fn ($id) => (int) $id)->all(),
+                    'credit_entry_ids' => collect($creditEntries)->pluck('id')->map(fn ($id) => (int) $id)->all(),
+                ]);
+                $this->outbox->record('invoice.multi_tender_settled', 'invoice', (string) $locked->id, [
+                    'settlement_id' => $settlement->id,
+                    'applied_minor' => $applied,
+                    'change_minor' => $change,
+                    'balance_minor' => $balance,
+                    'methods' => array_column($tenders, 'method'),
+                ], (int) $locked->tenant_id);
+
+                return [
+                    'settlement_id' => (int) $settlement->id,
+                    'payments' => $payments,
+                    'credit_entries' => $creditEntries,
+                    'applied_minor' => $applied,
+                    'change_minor' => $change,
+                    'balance_minor' => $balance,
+                ];
+            });
+        } catch (QueryException $e) {
+            $winner = $this->multiTenderReplay($pre, $tenders, $idempotencyKey, $payloadHash);
+            if ($winner === null) {
+                throw $e;
             }
 
-            $balance = (int) $locked->fresh()->balance_minor_cache;
-            $this->outbox->record('invoice.multi_tender_settled', 'invoice', (string) $locked->id, [
-                'applied_minor' => $applied,
-                'change_minor' => $change,
-                'balance_minor' => $balance,
-                'methods' => array_column($tenders, 'method'),
-            ], (int) $locked->tenant_id);
-
-            return [
-                'payments' => $payments,
-                'credit_entries' => $creditEntries,
-                'applied_minor' => $applied,
-                'change_minor' => $change,
-                'balance_minor' => $balance,
-            ];
-        });
+            return $winner;
+        }
     }
 
     /**
-     * Validate and normalise tender shapes before any lock or
-     * replay lookup, so a malformed payload can never replay or
-     * partially settle.
-     *
      * @param  array<int, mixed>  $tenders
-     * @return list<array{method: string, amount_minor: int, tendered_minor: int|null, reference: string|null}>
+     * @return array{list<array{method: string, amount_minor: int, tendered_minor: int|null, reference: string|null}>, int, int}
      */
     private function normalizeTenders(array $tenders): array
     {
@@ -159,31 +186,37 @@ trait MultiTenderActions
         }
         $normalized = [];
         $references = [];
+        $applied = '0';
+        $change = '0';
         foreach (array_values($tenders) as $tender) {
             if (! is_array($tender)) {
                 throw ValidationException::withMessages(['tenders' => 'Each tender needs a method and an amount.']);
             }
-            $method = (string) ($tender['method'] ?? '');
+            $method = $this->canonicalPaymentMethod((string) ($tender['method'] ?? ''));
             $amount = $tender['amount_minor'] ?? null;
             $tendered = $tender['tendered_minor'] ?? null;
             $reference = isset($tender['reference']) ? trim((string) $tender['reference']) : null;
-            if (! in_array($method, [...Payment::METHODS, 'credit'], true) || ! is_int($amount) || $amount < 1) {
+            $reference = $reference === '' ? null : $reference;
+            if (! is_int($amount) || $amount < 1 || ($reference !== null && strlen($reference) > 255)) {
                 throw ValidationException::withMessages(['tenders' => 'Each tender needs a known method and a positive amount.']);
             }
             if ($method === 'cash') {
+                if ($reference !== null) {
+                    throw ValidationException::withMessages(['tenders' => 'Cash tenders carry no transaction reference.']);
+                }
                 if ($tendered !== null && (! is_int($tendered) || $tendered < $amount)) {
                     throw ValidationException::withMessages(['tenders' => 'Cash tendered is less than the cash amount.']);
                 }
+                $change = bcadd($change, (string) (($tendered ?? $amount) - $amount));
             } elseif ($method === 'credit') {
-                if ($tendered !== null) {
-                    throw ValidationException::withMessages(['tenders' => 'Credit tenders have no tendered amount or change.']);
+                if ($tendered !== null || $reference !== null) {
+                    throw ValidationException::withMessages(['tenders' => 'Credit tenders have no tendered amount, change or reference.']);
                 }
             } else {
-                // Non-cash is exact: no change is ever given.
                 if ($tendered !== null && $tendered !== $amount) {
                     throw ValidationException::withMessages(['tenders' => 'Non-cash tenders are exact; change is cash-only.']);
                 }
-                if ($reference === null || $reference === '') {
+                if ($reference === null) {
                     throw ValidationException::withMessages(['tenders' => 'Non-cash tenders need a transaction reference.']);
                 }
                 if (in_array($method.':'.$reference, $references, true)) {
@@ -191,91 +224,103 @@ trait MultiTenderActions
                 }
                 $references[] = $method.':'.$reference;
             }
+            $applied = bcadd($applied, (string) $amount);
             $normalized[] = [
                 'method' => $method,
                 'amount_minor' => $amount,
                 'tendered_minor' => $method === 'cash' ? ($tendered ?? $amount) : null,
-                'reference' => $reference === '' ? null : $reference,
+                'reference' => $method === 'cash' || $method === 'credit' ? null : $reference,
             ];
         }
+        if (bccomp($applied, (string) PHP_INT_MAX) > 0 || bccomp($change, (string) PHP_INT_MAX) > 0) {
+            throw ValidationException::withMessages(['tenders' => 'Settlement totals exceed the supported money range.']);
+        }
+        usort($normalized, fn (array $a, array $b) => strcmp(
+            json_encode($a, JSON_THROW_ON_ERROR),
+            json_encode($b, JSON_THROW_ON_ERROR),
+        ));
 
-        return $normalized;
+        return [$normalized, (int) $applied, (int) $change];
+    }
+
+    /** @param list<array{method: string, amount_minor: int, tendered_minor: int|null, reference: string|null}> $tenders */
+    private function multiTenderPayloadHash(Invoice $invoice, array $tenders): string
+    {
+        return hash('sha256', json_encode([
+            'multi_tender_settlement',
+            (int) $invoice->tenant_id,
+            (int) $invoice->branch_id,
+            (int) $invoice->id,
+            $invoice->loyalty_customer_id !== null ? (int) $invoice->loyalty_customer_id : $invoice->customer()?->id,
+            $tenders,
+        ], JSON_THROW_ON_ERROR));
+    }
+
+    private function multiTenderDerivedKey(int $tenantId, string $idempotencyKey, int $index): string
+    {
+        return 'internal:multi-tender:'.hash('sha256', $tenantId.':'.$idempotencyKey).':tender:'.$index;
     }
 
     /**
-     * Return the original settlement when every derived tender
-     * key exists with an identical payload; conflict when any
-     * derived key exists with a different payload (or only some
-     * exist, which the atomic settlement can never produce).
-     *
      * @param  list<array{method: string, amount_minor: int, tendered_minor: int|null, reference: string|null}>  $tenders
-     * @return array{payments: list<Payment>, credit_entries: list<CreditLedgerEntry>, applied_minor: int, change_minor: int, balance_minor: int}|null
+     * @return array{settlement_id: int, payments: list<Payment>, credit_entries: list<CreditLedgerEntry>, applied_minor: int, change_minor: int, balance_minor: int}|null
      */
-    private function multiTenderReplay(Invoice $invoice, array $tenders, string $idempotencyKey): ?array
+    private function multiTenderReplay(Invoice $invoice, array $tenders, string $idempotencyKey, string $payloadHash): ?array
     {
-        $payments = [];
-        $creditEntries = [];
-        $found = 0;
-        foreach ($tenders as $i => $tender) {
-            $tenderKey = $idempotencyKey.':tender:'.$i;
-            if ($tender['method'] === 'credit') {
-                $entry = CreditLedgerEntry::withoutTenantScope()
+        $settlement = MultiTenderSettlement::withoutTenantScope()
+            ->where('tenant_id', $invoice->tenant_id)
+            ->where('idempotency_key', $idempotencyKey)
+            ->first();
+        if ($settlement === null) {
+            foreach ($tenders as $i => $tender) {
+                $derivedKey = $this->multiTenderDerivedKey((int) $invoice->tenant_id, $idempotencyKey, $i);
+                $squatted = Payment::withoutTenantScope()
                     ->where('tenant_id', $invoice->tenant_id)
-                    ->where('idempotency_key', $tenderKey)
-                    ->first();
-                if ($entry !== null) {
-                    $found++;
-                    if ($entry->entry_type !== 'credit_applied'
-                        || (int) $entry->invoice_id !== (int) $invoice->id
-                        || (int) $entry->amount_minor !== $tender['amount_minor']) {
-                        throw ValidationException::withMessages(['idempotency_key' => 'This idempotency key was already used for a different settlement.']);
-                    }
-                    $creditEntries[] = $entry;
-                }
-            } else {
-                $payment = Payment::withoutTenantScope()
-                    ->where('tenant_id', $invoice->tenant_id)
-                    ->where('idempotency_key', $tenderKey)
-                    ->first();
-                if ($payment !== null) {
-                    $found++;
-                    $allocated = (int) $payment->allocations()
-                        ->where('invoice_id', $invoice->id)
-                        ->sum('amount_minor');
-                    if ($payment->method !== $tender['method']
-                        || (int) $payment->amount_minor !== $tender['amount_minor']
-                        || (int) $payment->branch_id !== (int) $invoice->branch_id
-                        || $allocated !== $tender['amount_minor']
-                        || ($tender['method'] === 'cash'
-                            && (int) $payment->tendered_minor !== $tender['tendered_minor'])
-                        || ($tender['method'] !== 'cash'
-                            && (string) $payment->reference !== (string) $tender['reference'])) {
-                        throw ValidationException::withMessages(['idempotency_key' => 'This idempotency key was already used for a different settlement.']);
-                    }
-                    $payments[] = $payment;
+                    ->where('idempotency_key', $derivedKey)
+                    ->exists()
+                    || CreditLedgerEntry::withoutTenantScope()
+                        ->where('tenant_id', $invoice->tenant_id)
+                        ->where('idempotency_key', $derivedKey)
+                        ->exists();
+                if ($squatted) {
+                    throw ValidationException::withMessages(['idempotency_key' => 'This idempotency key was already used for a different settlement.']);
                 }
             }
-        }
-        if ($found === 0) {
+
             return null;
         }
-        if ($found !== count($tenders)) {
+        if (! hash_equals((string) $settlement->payload_hash, $payloadHash)
+            || (int) $settlement->branch_id !== (int) $invoice->branch_id
+            || (int) $settlement->invoice_id !== (int) $invoice->id) {
             throw ValidationException::withMessages(['idempotency_key' => 'This idempotency key was already used for a different settlement.']);
         }
 
-        $change = 0;
-        foreach ($tenders as $tender) {
-            if ($tender['method'] === 'cash') {
-                $change += ($tender['tendered_minor'] ?? $tender['amount_minor']) - $tender['amount_minor'];
-            }
+        $payments = collect($settlement->payment_ids ?? [])
+            ->map(fn ($id) => Payment::withoutTenantScope()
+                ->where('tenant_id', $invoice->tenant_id)
+                ->where('branch_id', $invoice->branch_id)
+                ->findOrFail((int) $id))
+            ->all();
+        $creditEntries = collect($settlement->credit_entry_ids ?? [])
+            ->map(fn ($id) => CreditLedgerEntry::withoutTenantScope()
+                ->where('tenant_id', $invoice->tenant_id)
+                ->where('branch_id', $invoice->branch_id)
+                ->where('invoice_id', $invoice->id)
+                ->findOrFail((int) $id))
+            ->all();
+        $expectedPayments = collect($tenders)->where('method', '!=', 'credit')->count();
+        $expectedCredit = collect($tenders)->where('method', 'credit')->count();
+        if (count($payments) !== $expectedPayments || count($creditEntries) !== $expectedCredit) {
+            throw ValidationException::withMessages(['idempotency_key' => 'This settlement identity does not match its tender rows.']);
         }
 
         return [
+            'settlement_id' => (int) $settlement->id,
             'payments' => $payments,
             'credit_entries' => $creditEntries,
-            'applied_minor' => (int) array_sum(array_column($tenders, 'amount_minor')),
-            'change_minor' => $change,
-            'balance_minor' => (int) $invoice->fresh()->balance_minor_cache,
+            'applied_minor' => (int) $settlement->applied_minor,
+            'change_minor' => (int) $settlement->change_minor,
+            'balance_minor' => (int) $settlement->balance_after_minor,
         ];
     }
 }

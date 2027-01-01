@@ -37,6 +37,9 @@ class CashActions
     public function openRegister(CashRegister $register, int $openingFloatMinor, ?TenantMembership $actor): CashRegisterSession
     {
         $this->authorize($actor, 'cash.open', (int) $register->branch_id);
+        if ($openingFloatMinor < 0) {
+            throw ValidationException::withMessages(['opening_float' => 'Opening float cannot be negative.']);
+        }
 
         return DB::transaction(function () use ($register, $openingFloatMinor, $actor) {
             $locked = CashRegister::query()->lockForUpdate()->findOrFail($register->id);
@@ -65,6 +68,9 @@ class CashActions
         if (! in_array($type, ['in', 'out', 'drop', 'payout'], true)) {
             throw ValidationException::withMessages(['type' => 'Unknown cash movement type.']);
         }
+        if ($amountMinor < 1) {
+            throw ValidationException::withMessages(['amount' => 'Cash movement needs a positive amount.']);
+        }
 
         return DB::transaction(function () use ($session, $type, $amountMinor, $reason, $actor) {
             $locked = CashRegisterSession::query()->lockForUpdate()->findOrFail($session->id);
@@ -91,6 +97,9 @@ class CashActions
     public function recordCount(CashRegisterSession $session, int $countedCashMinor, ?TenantMembership $actor): CashRegisterSession
     {
         $this->authorize($actor, 'cash.count', (int) $session->branch_id);
+        if ($countedCashMinor < 0) {
+            throw ValidationException::withMessages(['counted_cash' => 'Counted cash cannot be negative.']);
+        }
 
         return DB::transaction(function () use ($session, $countedCashMinor, $actor) {
             $locked = CashRegisterSession::query()->lockForUpdate()->findOrFail($session->id);
@@ -112,6 +121,9 @@ class CashActions
     public function closeRegister(CashRegisterSession $session, int $countedCashMinor, ?TenantMembership $actor): CashRegisterSession
     {
         $this->authorize($actor, 'cash.close', (int) $session->branch_id);
+        if ($countedCashMinor < 0) {
+            throw ValidationException::withMessages(['counted_cash' => 'Counted cash cannot be negative.']);
+        }
 
         return DB::transaction(function () use ($session, $countedCashMinor, $actor) {
             $locked = CashRegisterSession::query()->lockForUpdate()->findOrFail($session->id);
@@ -120,13 +132,17 @@ class CashActions
             }
 
             $expected = $locked->expectedCashMinor();
+            $variance = bcsub((string) $countedCashMinor, (string) $expected);
+            if (bccomp($variance, (string) PHP_INT_MAX) > 0 || bccomp($variance, (string) PHP_INT_MIN) < 0) {
+                throw ValidationException::withMessages(['cash' => 'Drawer variance exceeds the supported money range.']);
+            }
             $locked->forceFill([
                 'status' => 'closed',
                 'closed_by' => $actor?->id,
                 'closed_at' => now(),
                 'expected_cash_minor' => $expected,
                 'counted_cash_minor' => $countedCashMinor,
-                'variance_minor' => $countedCashMinor - $expected,
+                'variance_minor' => (int) $variance,
                 'version' => $locked->version + 1,
             ])->save();
 
