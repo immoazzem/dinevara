@@ -100,9 +100,13 @@ trait CreditOutstandingActions
                     // several customers means no single recipient
                     // exists and the grant is refused.
                     $recipientIds = $sourceInvoices
-                        ->map(fn (Invoice $invoice) => $invoice->loyalty_customer_id ?? $invoice->customer()?->id)
-                        ->filter()->unique()->values();
-                    if ($recipientIds->count() !== 1 || (int) $recipientIds->first() !== (int) $lockedCustomer->id) {
+                        ->map(fn (Invoice $invoice) => $invoice->loyalty_customer_id ?? $invoice->customer()?->id);
+                    // Any unknown recipient in the mix refuses the
+                    // grant: filtering nulls out would let a known
+                    // customer absorb an unknown guest's remainder.
+                    if ($recipientIds->contains(null)
+                        || $recipientIds->unique()->count() !== 1
+                        || (int) $recipientIds->first() !== (int) $lockedCustomer->id) {
                         throw ValidationException::withMessages(['customer' => 'Overpayment credit can only go to the customer who made this payment.']);
                     }
                     // Refundable overpayment is exactly the part of
