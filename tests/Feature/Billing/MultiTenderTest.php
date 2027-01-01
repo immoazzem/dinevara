@@ -738,3 +738,75 @@ test('same-key identity serialises across a non-cash winner register close and c
         ->and(Payment::query()->count())->toBe(2)
         ->and($invoice4->fresh()->balance_minor_cache)->toBe(40_000);
 });
+
+test('settlement replay takes the identity gate before reading the winner back', function () {
+    if (DB::connection()->getDriverName() !== 'pgsql' || ! function_exists('pcntl_fork')) {
+        $this->markTestSkipped('PostgreSQL + pcntl required.');
+    }
+    [$tenant, $branch, $members, $customer] = mtWorld();
+    $GLOBALS['mt_race_tenant_id'] = $tenant->id;
+    $invoice = mtInvoice($tenant, $branch, $customer, 40_000, 1);
+    $tenders = [['method' => 'bkash', 'amount_minor' => 40_000, 'reference' => 'GATE-REPLAY']];
+    $winner = app(BillingActions::class)->settleInvoiceMultiTender($members['cashier'], $invoice, $tenders, 'gate-replay');
+    $cashierId = $members['cashier']->id;
+
+    // A rival holding the identity gate: the same-key retry must
+    // queue on the gate and re-read the actor under it, never
+    // replay the committed winner through a pre-gate shortcut.
+    // Suspending the cashier while the retry is queued must
+    // therefore deny the readback.
+    DB::commit();
+    DB::disconnect();
+    $dir = sys_get_temp_dir().'/dinevara-mt-race-'.getmypid().'-'.Str::random(8);
+    mkdir($dir, 0777, true);
+    $holder = mtRaceChild($dir, 'holder', function () use ($dir, $tenant) {
+        DB::beginTransaction();
+        DB::select('SELECT pg_advisory_xact_lock(hashtextextended(?, 0))', ["dinevara-billing-identity:{$tenant->id}:gate-replay"]);
+        file_put_contents("{$dir}/locked", '1');
+        mtRaceWaitFile("{$dir}/release");
+        DB::commit();
+    });
+    $worker = mtRaceChild($dir, 'worker0', function () use ($tenant, $cashierId, $invoice, $tenders) {
+        app(TenantContext::class)->set(Tenant::query()->findOrFail($tenant->id));
+        $result = app(BillingActions::class)->settleInvoiceMultiTender(
+            TenantMembership::withoutTenantScope()->findOrFail($cashierId),
+            Invoice::withoutTenantScope()->findOrFail($invoice->id),
+            $tenders,
+            'gate-replay',
+        );
+
+        return 'done:'.$result['settlement_id'];
+    });
+    DB::reconnect();
+    touch("{$dir}/holder.go");
+    mtRaceWaitFile("{$dir}/locked");
+    touch("{$dir}/worker0.go");
+    $blocked = false;
+    $deadline = microtime(true) + 10;
+    while (microtime(true) < $deadline) {
+        $backendPid = @file_get_contents("{$dir}/worker0.pid");
+        if ($backendPid !== false && $backendPid !== '') {
+            $row = DB::selectOne('SELECT cardinality(pg_blocking_pids(?)) AS blockers', [(int) $backendPid]);
+            if ((int) $row->blockers > 0) {
+                $blocked = true;
+                break;
+            }
+        }
+        if (file_exists("{$dir}/worker0.txt")) {
+            break;
+        }
+        usleep(50_000);
+    }
+    DB::table('tenant_memberships')->where('id', $cashierId)->update(['status' => 'suspended']);
+    touch("{$dir}/release");
+    pcntl_waitpid($holder, $status);
+    pcntl_waitpid($worker, $status);
+    $result = (string) @file_get_contents("{$dir}/worker0.txt");
+    DB::beginTransaction();
+
+    expect($blocked)->toBeTrue()
+        ->and($result)->toStartWith('error:')
+        ->and($result)->not->toContain('done:'.$winner['settlement_id'])
+        ->and(MultiTenderSettlement::query()->count())->toBe(1)
+        ->and(Payment::query()->count())->toBe(1);
+});
