@@ -138,6 +138,61 @@ test('clock-in before the 04:00 cutoff belongs to the previous business date', f
     expect($next->business_date->toDateString())->toBe('2027-01-03');
 });
 
+test('attendance sessions cannot overlap a closed session', function () {
+    [$tenant, $branch, $otherBranch, $members] = staffWorld();
+    $staff = app(StaffActions::class);
+
+    $staff->clockIn($members['waiter'], $branch, null, dhaka('2027-01-02 09:00'), 'overlap-in-a');
+    $staff->clockOut($members['waiter'], dhaka('2027-01-02 10:00'), 'overlap-out-a');
+
+    // A backdated clock-in inside the closed interval is an
+    // overlap even though no session is currently open.
+    expect(fn () => $staff->clockIn($members['waiter'], $branch, null, dhaka('2027-01-02 09:30'), 'overlap-in-b'))
+        ->toThrow(ValidationException::class)
+        ->and(AttendanceSession::query()->count())->toBe(1)
+        ->and(ClockEvent::query()->count())->toBe(2);
+
+    // Clocking in before that interval is allowed only while
+    // the new session ends no later than the closed one starts:
+    // crossing into it on clock-out is rejected and stays open,
+    // while touching at the boundary is not an overlap.
+    $earlier = $staff->clockIn($members['waiter'], $branch, null, dhaka('2027-01-02 08:00'), 'overlap-in-c');
+    expect(fn () => $staff->clockOut($members['waiter'], dhaka('2027-01-02 09:30'), 'overlap-out-c'))
+        ->toThrow(ValidationException::class)
+        ->and($earlier->fresh()->status)->toBe('open')
+        ->and($staff->clockOut($members['waiter'], dhaka('2027-01-02 09:00'), 'overlap-out-c')->status)->toBe('closed')
+        ->and($staff->clockIn($members['waiter'], $branch, null, dhaka('2027-01-02 10:00'), 'overlap-in-d')->status)->toBe('open');
+});
+
+test('one staff idempotency key names one operation across shifts and clock events', function () {
+    [$tenant, $branch, $otherBranch, $members] = staffWorld();
+    $staff = app(StaffActions::class);
+
+    $shift = $staff->createShift($members['manager'], $branch, $members['waiter'], dhaka('2027-01-02 09:00'), dhaka('2027-01-02 17:00'), 'staff-shared-key');
+    expect(fn () => $staff->clockIn($members['waiter'], $branch, $shift, dhaka('2027-01-02 09:00'), 'staff-shared-key'))
+        ->toThrow(ValidationException::class)
+        ->and(AttendanceSession::query()->count())->toBe(0);
+
+    $session = $staff->clockIn($members['waiter'], $branch, $shift, dhaka('2027-01-02 09:00'), 'staff-in-key');
+    // Reusing the clock-in key to clock out must be a clean
+    // identity conflict, not a clock_events unique-key failure.
+    expect(fn () => $staff->clockOut($members['waiter'], dhaka('2027-01-02 17:00'), 'staff-in-key'))
+        ->toThrow(ValidationException::class)
+        ->and($session->fresh()->status)->toBe('open')
+        ->and(ClockEvent::query()->count())->toBe(1);
+
+    $staff->clockOut($members['waiter'], dhaka('2027-01-02 17:00'), 'staff-out-key');
+    expect(fn () => $staff->createShift($members['manager'], $branch, $members['waiter'], dhaka('2027-01-03 09:00'), dhaka('2027-01-03 17:00'), 'staff-out-key'))
+        ->toThrow(ValidationException::class)
+        ->and(fn () => $staff->clockIn($members['waiter'], $branch, null, dhaka('2027-01-03 09:00'), 'staff-out-key'))
+        ->toThrow(ValidationException::class)
+        ->and(fn () => $staff->createShift($members['manager'], $branch, $members['waiter'], dhaka('2027-01-03 09:00'), dhaka('2027-01-03 17:00'), 'staff-in-key'))
+        ->toThrow(ValidationException::class)
+        ->and(Shift::query()->count())->toBe(1)
+        ->and(AttendanceSession::query()->count())->toBe(1)
+        ->and(ClockEvent::query()->count())->toBe(2);
+});
+
 function staffRaceChild(string $dir, string $name, callable $worker): int
 {
     $pid = pcntl_fork();
@@ -178,15 +233,19 @@ function staffRaceWaitFile(string $path, int $timeoutSeconds = 30): bool
  * @param  array<int, callable(): ?string>  $workers
  * @return array{list<string>, list<bool>}
  */
-function staffRaceRun(int $membershipId, array $workers): array
+function staffRaceRun(int $membershipId, array $workers, ?callable $holderLock = null): array
 {
     DB::commit();
     DB::disconnect();
     $dir = sys_get_temp_dir().'/dinevara-staff-race-'.getmypid().'-'.Str::random(8);
     mkdir($dir, 0777, true);
-    $holder = staffRaceChild($dir, 'holder', function () use ($dir, $membershipId) {
+    $holder = staffRaceChild($dir, 'holder', function () use ($dir, $membershipId, $holderLock) {
         DB::beginTransaction();
-        DB::table('tenant_memberships')->where('id', $membershipId)->lockForUpdate()->first();
+        if ($holderLock !== null) {
+            $holderLock();
+        } else {
+            DB::table('tenant_memberships')->where('id', $membershipId)->lockForUpdate()->first();
+        }
         file_put_contents("{$dir}/locked", '1');
         staffRaceWaitFile("{$dir}/release");
         DB::commit();
@@ -304,6 +363,43 @@ test('concurrent clock-ins yield one open session and concurrent overlapping shi
         ->and($results[0])->toStartWith('done:')
         ->and($results[1])->toStartWith('error:')
         ->and(Shift::query()->where('status', 'scheduled')->count())->toBe(1);
+});
+
+test('concurrent same-key clock-ins for different members serialise on the staff identity gate', function () {
+    if (DB::connection()->getDriverName() !== 'pgsql' || ! function_exists('pcntl_fork')) {
+        $this->markTestSkipped('PostgreSQL + pcntl required.');
+    }
+    [$tenant, $branch, $otherBranch, $members] = staffWorld();
+    $GLOBALS['staff_race_tenant_id'] = $tenant->id;
+    $tenantId = $tenant->id;
+    $branchId = $branch->id;
+    $memberIds = [$members['waiter']->id, $members['kitchen']->id];
+
+    $workers = array_map(fn (int $memberId) => function () use ($tenantId, $branchId, $memberId) {
+        app(TenantContext::class)->set(Tenant::query()->findOrFail($tenantId));
+        $session = app(StaffActions::class)->clockIn(
+            TenantMembership::withoutTenantScope()->findOrFail($memberId),
+            Branch::withoutTenantScope()->findOrFail($branchId),
+            null,
+            CarbonImmutable::parse('2027-01-02 09:00', 'Asia/Dhaka'),
+            'race-shared-clock-key',
+        );
+
+        return 'done:'.$session->id;
+    }, $memberIds);
+
+    [$results, $blocked] = staffRaceRun($memberIds[0], $workers, function () use ($tenantId) {
+        DB::select(
+            'SELECT pg_advisory_xact_lock(hashtextextended(?, 0))',
+            ["dinevara-staff-identity:{$tenantId}:race-shared-clock-key"],
+        );
+    });
+    sort($results);
+    expect($blocked)->toBe([true, true])
+        ->and($results[0])->toStartWith('done:')
+        ->and($results[1])->toStartWith('error:This key was already used for a different clock-in.')
+        ->and(AttendanceSession::query()->count())->toBe(1)
+        ->and(ClockEvent::query()->count())->toBe(1);
 });
 
 test('migration 000041 rollback refuses while attendance evidence exists', function () {
