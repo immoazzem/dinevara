@@ -5,6 +5,7 @@ use App\Modules\Billing\Actions\CashActions;
 use App\Modules\Billing\Models\CashRegister;
 use App\Modules\Billing\Models\CreditLedgerEntry;
 use App\Modules\Billing\Models\Invoice;
+use App\Modules\Billing\Models\MultiTenderSettlement;
 use App\Modules\Billing\Models\Payment;
 use App\Modules\Customers\Models\Customer;
 use App\Modules\Identity\Models\TenantMembership;
@@ -269,8 +270,9 @@ afterEach(function () {
     if (DB::connection()->getDriverName() === 'pgsql') {
         DB::statement('ALTER TABLE credit_ledger_entries DISABLE TRIGGER credit_ledger_entries_append_only');
         DB::statement('ALTER TABLE outstanding_followups DISABLE TRIGGER outstanding_followups_append_only');
+        DB::statement('ALTER TABLE multi_tender_settlements DISABLE TRIGGER multi_tender_settlements_append_only');
     }
-    foreach (['domain_event_outbox', 'outstanding_followups', 'credit_ledger_entries', 'loyalty_transactions', 'payment_allocations', 'payments', 'cash_register_sessions', 'cash_registers', 'invoices', 'orders', 'customers', 'tenant_memberships', 'branches'] as $table) {
+    foreach (['multi_tender_settlements', 'domain_event_outbox', 'outstanding_followups', 'credit_ledger_entries', 'loyalty_transactions', 'payment_allocations', 'payments', 'cash_register_sessions', 'cash_registers', 'invoices', 'orders', 'customers', 'tenant_memberships', 'branches'] as $table) {
         if (Schema::hasTable($table) && Schema::hasColumn($table, 'tenant_id')) {
             DB::table($table)->where('tenant_id', $tenantId)->delete();
         }
@@ -278,6 +280,7 @@ afterEach(function () {
     if (DB::connection()->getDriverName() === 'pgsql') {
         DB::statement('ALTER TABLE credit_ledger_entries ENABLE TRIGGER credit_ledger_entries_append_only');
         DB::statement('ALTER TABLE outstanding_followups ENABLE TRIGGER outstanding_followups_append_only');
+        DB::statement('ALTER TABLE multi_tender_settlements ENABLE TRIGGER multi_tender_settlements_append_only');
     }
     DB::table('tenants')->where('id', $tenantId)->delete();
     $GLOBALS['mt_race_tenant_id'] = null;
@@ -337,4 +340,115 @@ test('competing multi-tender settlements serialise and same-key retries settle o
         ->and($results[1])->toBe($results[0])
         ->and($invoice2->fresh()->balance_minor_cache)->toBe(0)
         ->and(Payment::query()->count())->toBe(4);
+});
+
+test('multi-tender identity is canonical and alias or subset replay cannot impersonate it', function () {
+    [$tenant, $branch, $members, $customer] = mtWorld();
+    $billing = app(BillingActions::class);
+    $invoice = mtInvoice($tenant, $branch, $customer, 100_000, 1);
+    $tenders = [
+        ['method' => 'cash', 'amount_minor' => 50_000, 'tendered_minor' => 60_000],
+        ['method' => 'bkash', 'amount_minor' => 30_000, 'reference' => 'BK-ALIAS'],
+    ];
+    $result = $billing->settleInvoiceMultiTender($members['cashier'], $invoice, $tenders, 'mt-identity');
+
+    // Equivalent aliases and tender order are the same settlement:
+    // method case/space, reference space and an explicit exact
+    // non-cash tendered amount do not mint a second settlement.
+    $replay = $billing->settleInvoiceMultiTender($members['cashier'], $invoice, [
+        ['method' => ' bKash ', 'amount_minor' => 30_000, 'tendered_minor' => 30_000, 'reference' => ' BK-ALIAS '],
+        ['method' => 'CASH', 'amount_minor' => 50_000, 'tendered_minor' => 60_000],
+    ], 'mt-identity');
+    expect(MultiTenderSettlement::query()->count())->toBe(1)
+        ->and($replay['settlement_id'])->toBe($result['settlement_id'])
+        ->and(fn () => MultiTenderSettlement::query()->firstOrFail()->forceFill(['applied_minor' => 1])->save())
+        ->toThrow(RuntimeException::class);
+    expect(collect($replay['payments'])->pluck('id')->sort()->values()->all())
+        ->toBe(collect($result['payments'])->pluck('id')->sort()->values()->all())
+        ->and(Payment::query()->count())->toBe(2)
+        // A subset is a different settlement payload, never a
+        // prefix replay of the original.
+        ->and(fn () => $billing->settleInvoiceMultiTender($members['cashier'], $invoice, [
+            ['method' => 'cash', 'amount_minor' => 50_000, 'tendered_minor' => 60_000],
+        ], 'mt-identity'))->toThrow(ValidationException::class)
+        // Cash/credit references are not silently ignored identity.
+        ->and(fn () => $billing->settleInvoiceMultiTender($members['cashier'], $invoice, [
+            ['method' => 'cash', 'amount_minor' => 10_000, 'reference' => 'NOT-A-TXN'],
+        ], 'mt-cash-reference'))->toThrow(ValidationException::class)
+        ->and(Payment::query()->count())->toBe(2)
+        ->and($invoice->fresh()->balance_minor_cache)->toBe(20_000);
+
+    // Derived tender keys live in a reserved namespace. A direct
+    // payment or credit application cannot preclaim/squat one and
+    // later pose as (or block) a settlement tender.
+    foreach (['internal:multi-tender:squat:tender:0', 'mt-squat:tender:0'] as $key) {
+        expect(fn () => $billing->recordPayment($branch, 'cash', 10_000, [$invoice->id => 10_000], $key, $members['cashier'], 10_000))
+            ->toThrow(ValidationException::class);
+    }
+    $billing->grantCustomerCredit($members['manager'], $branch, $customer, 10_000, 'credit_note', 'mt-alias-grant');
+    expect(fn () => $billing->applyCustomerCredit($members['manager'], $customer, $invoice, 10_000, 'internal:multi-tender:squat:tender:1'))
+        ->toThrow(ValidationException::class)
+        ->and(Payment::query()->count())->toBe(2)
+        ->and($invoice->fresh()->balance_minor_cache)->toBe(20_000);
+});
+
+test('qr is a channel not a tender and must be recorded as its underlying method', function () {
+    [$tenant, $branch, $members, $customer] = mtWorld();
+    $billing = app(BillingActions::class);
+    $invoice = mtInvoice($tenant, $branch, $customer, 50_000, 1);
+
+    foreach (['qr', 'bangla_qr', 'qr_payment', 'QR'] as $i => $method) {
+        expect(fn () => $billing->settleInvoiceMultiTender($members['cashier'], $invoice, [
+            ['method' => $method, 'amount_minor' => 50_000, 'reference' => 'QR'.$i],
+        ], 'mt-qr-'.$i))->toThrow(ValidationException::class, 'QR is a payment channel');
+    }
+    expect(Payment::query()->count())->toBe(0)
+        ->and($invoice->fresh()->balance_minor_cache)->toBe(50_000);
+});
+
+test('multi-tender and drawer arithmetic reject overflow instead of wrapping to float', function () {
+    [$tenant, $branch, $members, $customer] = mtWorld();
+    $billing = app(BillingActions::class);
+    $invoice = mtInvoice($tenant, $branch, $customer, 50_000, 1);
+
+    // Each change fits signed 64-bit, their sum does not.
+    expect(fn () => $billing->settleInvoiceMultiTender($members['cashier'], $invoice, [
+        ['method' => 'cash', 'amount_minor' => 1, 'tendered_minor' => PHP_INT_MAX],
+        ['method' => 'cash', 'amount_minor' => 1, 'tendered_minor' => PHP_INT_MAX],
+    ], 'mt-overflow-change'))->toThrow(ValidationException::class)
+        // Applied sum is checked before any balance comparison.
+        ->and(fn () => $billing->settleInvoiceMultiTender($members['cashier'], $invoice, [
+            ['method' => 'bkash', 'amount_minor' => PHP_INT_MAX, 'reference' => 'BIG1'],
+            ['method' => 'nagad', 'amount_minor' => PHP_INT_MAX, 'reference' => 'BIG2'],
+        ], 'mt-overflow-applied'))->toThrow(ValidationException::class)
+        ->and(Payment::query()->count())->toBe(0)
+        ->and($invoice->fresh()->balance_minor_cache)->toBe(50_000);
+
+    // Drawer expected cash is exact checked arithmetic: an opening
+    // float at the signed-64 ceiling plus one kept paisa cannot
+    // close as a float/wrapped variance; the session stays open.
+    $register = CashRegister::create(['tenant_id' => $tenant->id, 'branch_id' => $branch->id, 'name' => 'Overflow']);
+    $session = app(CashActions::class)->openRegister($register, PHP_INT_MAX, $members['cashier']);
+    $billing->recordPayment($branch, 'cash', 1, [$invoice->id => 1], 'mt-overflow-drawer-pay', $members['cashier'], 1);
+    expect(fn () => app(CashActions::class)->closeRegister($session, PHP_INT_MAX, $members['manager']))
+        ->toThrow(ValidationException::class)
+        ->and($session->fresh()->status)->toBe('open');
+});
+
+test('direct payment replay is bound to its payload', function () {
+    [$tenant, $branch, $members, $customer] = mtWorld();
+    $billing = app(BillingActions::class);
+    $invoice = mtInvoice($tenant, $branch, $customer, 50_000, 1);
+    $payment = $billing->recordPayment($branch, 'bkash', 20_000, [$invoice->id => 20_000], 'direct-identity', $members['cashier'], null, 'BK-DIRECT');
+
+    expect($billing->recordPayment($branch, 'bkash', 20_000, [$invoice->id => 20_000], 'direct-identity', $members['cashier'], null, 'BK-DIRECT')->id)
+        ->toBe($payment->id)
+        ->and(fn () => $billing->recordPayment($branch, 'bkash', 30_000, [$invoice->id => 30_000], 'direct-identity', $members['cashier'], null, 'BK-DIRECT'))
+        ->toThrow(ValidationException::class)
+        ->and(fn () => $billing->recordPayment($branch, 'nagad', 20_000, [$invoice->id => 20_000], 'direct-identity', $members['cashier'], null, 'BK-DIRECT'))
+        ->toThrow(ValidationException::class)
+        ->and(fn () => $billing->recordPayment($branch, 'bkash', 20_000, [$invoice->id => 20_000], 'direct-identity', $members['cashier'], null, 'OTHER'))
+        ->toThrow(ValidationException::class)
+        ->and(Payment::query()->count())->toBe(1)
+        ->and($invoice->fresh()->balance_minor_cache)->toBe(30_000);
 });
