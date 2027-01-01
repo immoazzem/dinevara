@@ -1,5 +1,31 @@
 # Changelog
 
+## 2027-01-01 — PR #55 corrective: settlement identity, alias replay, drawer overflow, QR disposition (no merge)
+
+- Migration 000040: append-only `multi_tender_settlements`
+  identity row (canonical payload hash + exact payment/credit
+  row ids, actor attribution, PG trigger, rollback refusal).
+  Equivalent tender aliases/order replay the original;
+  subset or different payloads conflict; derived keys are a
+  reserved internal namespace direct payment/credit callers
+  cannot squat, and identity-less derived rows never adopt.
+- Direct payment replay is bound to its payload; allocations
+  are positive checked arithmetic.
+- Settlement applied/change and drawer expected/variance are
+  exact signed-64 bcmath — overflow rejects, never float;
+  negative cash float/movement/count inputs reject.
+- QR is a channel, not a tender: `qr`/`bangla_qr` rejects
+  with instruction to record the underlying provider payment
+  and reference.
+- Migration 000039 rollback keeps the shared append-only
+  guard function while 000040's trigger depends on it.
+- Red-first: alias/subset, overflow and direct-payload tests
+  failed before the fix.
+- Local evidence: PostgreSQL 546 passed / 3,275 assertions;
+  SQLite 472 passed / 2,869 assertions, 74 skipped
+  (472 + 74 = 546); Pint and Larastan clean; security audit
+  passed with only the MH-approved OpenSpout exception.
+
 ## 2027-01-01 — P3-04c multi-tender settlement (no merge)
 
 - `settleInvoiceMultiTender` settles one invoice with several

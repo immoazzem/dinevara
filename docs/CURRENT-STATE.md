@@ -1,3 +1,39 @@
+Updated: 2027-01-01 (PR #55 corrective, Nila P1/P2, no merge:
+multi-tender settlement identity is now a durable append-only
+row (migration 000040 multi_tender_settlements, model + PG
+trigger, rollback refuses with evidence) binding the tenant
+key to a canonical payload hash and the exact payment/credit
+rows created. Tenders canonicalise before hashing — method
+aliases/case (bKash, credit_card, bank_transfer,
+customer_credit), reference whitespace, explicit exact
+non-cash tendered and tender order replay the original;
+subset/superset or any different payload conflicts, cash/
+credit references reject instead of being ignored identity.
+Derived tender keys moved to the reserved internal:multi-
+tender namespace external payment/credit callers cannot
+squat (legacy :tender:N shape reserved too), and a derived
+row without settlement identity conflicts rather than being
+adopted. Direct recordPayment replay is payload-bound
+(branch/method/amount/allocations/tendered/reference) with
+positive checked allocations. Drawer overflow: settlement
+applied/change totals are checked signed-64 bcmath, drawer
+expected cash and close variance are exact bcmath with
+range rejection (session stays open), and cash float/
+movement/count inputs reject negative/zero. QR disposition:
+QR is a payment channel, not a tender — method qr/bangla_qr
+rejects with instruction to record the underlying bkash/
+nagad/card/bank payment + reference, never silently mapped.
+Migration 000039 down no longer drops the shared append-only
+guard function while 000040's trigger depends on it.
+Red-first: 3 of 4 new tests failed before (alias replay,
+overflow, direct payload); QR already rejected generically
+and now pins the disposition message. Local evidence:
+PostgreSQL 546 passed / 3,275 assertions; SQLite 472 passed
+/ 2,869 assertions, 74 PostgreSQL-only skipped (472 + 74 =
+546); Pint/Larastan clean; security audit passed with only
+the MH-approved OpenSpout exception. Parent uploads PR #55
++ Nila bounded re-review; MH merge approval still required)
+
 # Current State
 
 Updated: 2027-01-01 (P3-04c multi-tender settlement, plan 7,
