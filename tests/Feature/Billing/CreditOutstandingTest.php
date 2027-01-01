@@ -5,12 +5,14 @@ use App\Modules\Billing\Models\CreditLedgerEntry;
 use App\Modules\Billing\Models\Invoice;
 use App\Modules\Billing\Models\OutstandingFollowup;
 use App\Modules\Billing\Models\Payment;
+use App\Modules\Customers\LoyaltyService;
 use App\Modules\Customers\Models\Customer;
 use App\Modules\Identity\Models\TenantMembership;
 use App\Modules\Ordering\Models\Order;
 use App\Modules\Platform\Models\Tenant;
 use App\Modules\Platform\ReportsService;
 use App\Modules\Tenancy\TenantContext;
+use App\Modules\Tenancy\TenantSettings;
 use Carbon\Carbon;
 use Illuminate\Auth\Access\AuthorizationException;
 use Illuminate\Support\Facades\DB;
@@ -559,4 +561,77 @@ test('credit grant application and write-off do not deadlock sibling invoice pay
         ->and($results)->toBe(['done', 'done'])
         ->and($invoiceD->fresh()->balance_minor_cache)->toBe(0)
         ->and($invoiceE->fresh()->balance_minor_cache)->toBe(0);
+});
+
+test('overpayment grant rejects a mixed known and unknown recipient allocation', function () {
+    [$tenant, $branch, , $members, $customer] = creditWorld();
+    $billing = app(BillingActions::class);
+    $known = creditInvoice($tenant, $branch, $customer, 60_000, 1);
+    $unknown = creditInvoice($tenant, $branch, null, 60_000, 2);
+    $payment = $billing->recordPayment($branch, 'bkash', 150_000, [$known->id => 60_000, $unknown->id => 60_000], 'overpay-mixed-unknown', $members['cashier']);
+
+    expect(fn () => $billing->grantCustomerCredit($members['manager'], $branch, $customer, 10_000, 'overpayment', 'overpay-grant-mixed-unknown', $payment))
+        ->toThrow(ValidationException::class)
+        ->and($billing->customerCreditBalance($members['manager'], $customer))->toBe(0);
+});
+
+test('loyalty earn reconciles the delta when a settled invoice reopens and resettles in cash', function () {
+    [$tenant, $branch, , $members, $customer] = creditWorld();
+    $billing = app(BillingActions::class);
+    $invoice = creditInvoice($tenant, $branch, $customer, 100_000, 1);
+    $billing->recordPayment($branch, 'bkash', 60_000, [$invoice->id => 60_000], 'loyalty-delta-cash-1', $members['cashier']);
+    $billing->grantCustomerCredit($members['manager'], $branch, $customer, 40_000, 'credit_note', 'loyalty-delta-grant');
+    $application = $billing->applyCustomerCredit($members['manager'], $customer, $invoice, 40_000, 'loyalty-delta-apply');
+    expect($customer->fresh()->loyalty_points_cache)->toBe(6);
+
+    // Reopening by reversing the credit, then collecting the
+    // reopened part in cash, must top earn up to the cumulative
+    // collected-cash target (10), not stay at the first earn (6).
+    // A rate change in between must not reprice the delta: the
+    // snapshotted award rate governs the whole invoice.
+    $billing->reverseCustomerCredit($members['manager'], $application, 40_000, 'Guest paid cash instead', 'loyalty-delta-reverse');
+    app(TenantSettings::class)->set('loyalty_points_per_100', 5);
+    $billing->recordPayment($branch, 'bkash', 40_000, [$invoice->id => 40_000], 'loyalty-delta-cash-2', $members['cashier']);
+    expect($invoice->fresh()->paid_minor_cache)->toBe(100_000)
+        ->and($invoice->fresh()->balance_minor_cache)->toBe(0)
+        ->and($customer->fresh()->loyalty_points_cache)->toBe(10);
+
+    // Replay of the settlement earn is a no-op.
+    app(LoyaltyService::class)->earnForPaidInvoice($invoice->fresh());
+    expect($customer->fresh()->loyalty_points_cache)->toBe(10);
+});
+
+test('loyalty earn delta survives write-off reversal and refund then recollection', function () {
+    [$tenant, $branch, , $members, $customer] = creditWorld();
+    $billing = app(BillingActions::class);
+    $invoice = creditInvoice($tenant, $branch, $customer, 100_000, 1);
+    $payment = $billing->recordPayment($branch, 'bkash', 60_000, [$invoice->id => 60_000], 'loyalty-wo-cash-1', $members['cashier']);
+    $writeOff = $billing->writeOffOutstanding($members['owner'], $invoice, 40_000, 'Goodwill', 'loyalty-wo-1');
+    expect($customer->fresh()->loyalty_points_cache)->toBe(6);
+
+    $billing->reverseOutstandingWriteOff($members['owner'], $writeOff, 40_000, 'Guest returned', 'loyalty-wo-reverse');
+    $billing->recordPayment($branch, 'bkash', 40_000, [$invoice->id => 40_000], 'loyalty-wo-cash-2', $members['cashier']);
+    expect($customer->fresh()->loyalty_points_cache)->toBe(10);
+
+    // Refund then credit reversal then recollection: settle
+    // ৳600 cash + ৳400 credit (earn 6), refund ৳400 cash
+    // (paid ৳200, earn reconciles down to 2), reverse the
+    // credit (balance ৳400 reopens), recollect ৳400 cash
+    // (paid ৳600, settled): earn tops back up to exactly 6.
+    $invoice2 = creditInvoice($tenant, $branch, $customer, 100_000, 2);
+    $payment2 = $billing->recordPayment($branch, 'bkash', 60_000, [$invoice2->id => 60_000], 'loyalty-rf-cash-1', $members['cashier']);
+    $billing->grantCustomerCredit($members['manager'], $branch, $customer, 40_000, 'credit_note', 'loyalty-rf-grant');
+    $application2 = $billing->applyCustomerCredit($members['manager'], $customer, $invoice2, 40_000, 'loyalty-rf-apply');
+    expect($customer->fresh()->loyalty_points_cache)->toBe(16);
+    $refund = $billing->requestRefund($members['cashier'], $payment2, $invoice2, 40_000, 'guest_request', 'loyalty-rf-refund');
+    $billing->approveRefund($refund, $members['owner']);
+    $billing->payRefund($members['cashier'], $refund);
+    expect($invoice2->fresh()->paid_minor_cache)->toBe(20_000)
+        ->and($customer->fresh()->loyalty_points_cache)->toBe(12);
+    $billing->reverseCustomerCredit($members['manager'], $application2, 40_000, 'Guest paid cash instead', 'loyalty-rf-reverse');
+    $billing->recordPayment($branch, 'bkash', 40_000, [$invoice2->id => 40_000], 'loyalty-rf-cash-2', $members['cashier']);
+    app(LoyaltyService::class)->earnForPaidInvoice($invoice2->fresh());
+    expect($invoice2->fresh()->paid_minor_cache)->toBe(60_000)
+        ->and($invoice2->fresh()->balance_minor_cache)->toBe(0)
+        ->and($customer->fresh()->loyalty_points_cache)->toBe(16);
 });
