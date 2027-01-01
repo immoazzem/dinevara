@@ -1,5 +1,27 @@
 # Changelog
 
+## 2027-01-01 — P3-04c multi-tender settlement (no merge)
+
+- `settleInvoiceMultiTender` settles one invoice with several
+  tenders (cash + bkash/nagad/card/bank + customer credit) in
+  one all-or-nothing transaction (plan 7 multi-payment polish).
+- Per-tender change rules: cash change only; non-cash exact
+  with a required, settlement-unique transaction reference;
+  credit is a ledger application, never a minted payment.
+  Partial settlement allowed; applied sum never exceeds the
+  collectible balance.
+- `billing.charge` authorises before replay; credit tenders
+  additionally need `billing.credits.manage`. Derived
+  per-tender idempotency keys: replay returns originals,
+  payload conflict changes nothing.
+- Red-first: 2 new tests failed (undefined method) before the
+  trait; genuine PostgreSQL races prove competing settlements
+  serialise and same-key retries settle once.
+- Local evidence: PostgreSQL 542 passed / 3,239 assertions;
+  SQLite 468 passed / 2,833 assertions, 74 skipped
+  (468 + 74 = 542); Pint and Larastan clean; security audit
+  passed with only the MH-approved OpenSpout exception.
+
 ## 2027-01-01 — PR #54 residual corrective: unknown recipient, loyalty delta (no merge)
 
 - Overpayment credit grant now refuses a mixed allocation

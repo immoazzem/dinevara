@@ -1,5 +1,34 @@
 # Current State
 
+Updated: 2027-01-01 (P3-04c multi-tender settlement, plan 7,
+after PR #54 accepted head 99467d7: settleInvoiceMultiTender
+settles one invoice with several tenders — cash + bkash/nagad/
+card/bank + customer credit — in one transaction, all-or-
+nothing. Per-tender change rules: cash tendered may exceed the
+applied amount (excess is that tender's change); non-cash is
+exact only (no change) and needs a transaction reference,
+unique within the settlement; credit applies the invoice
+customer's derived balance as a ledger entry, never a minted
+payment. Applied sum may be partial, never above the
+collectible balance. billing.charge (owner/manager/cashier,
+fresh branch-pinned membership) authorises before any replay;
+a credit tender additionally needs billing.credits.manage.
+Each tender derives its idempotency key from the settlement
+key: same key + same payload replays the original payments/
+credit entries, different payload conflicts unchanged. Lock
+order cash session (when cash tendered) -> invoice -> orders
+-> branch -> customer matches recordPayment/credit apply.
+Paid cache stays collected cash only; loyalty earns on
+collected cash, never credit. Genuine PG races with
+pg_blocking_pids: competing settlements exactly one lands,
+same-key retries both return the winner settled once. No POS
+multi-tender UI yet — later slice. Local evidence: PostgreSQL
+542 passed / 3,239 assertions; SQLite 468 passed / 2,833
+assertions, 74 PostgreSQL-only skipped (468 + 74 = 542);
+Pint/Larastan clean; security audit passed with only the
+MH-approved OpenSpout exception. Parent branch/PR/Nila; MH
+merge approval still required)
+
 Updated: 2027-01-01 (PR #54 residual corrective, Nila
 CHANGES on head 68c4ab4, no merge: overpayment grant
 refuses mixed known/unknown recipient allocations; loyalty
