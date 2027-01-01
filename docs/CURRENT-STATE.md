@@ -1,3 +1,34 @@
+Updated: 2027-01-01 (PR #55 residual, Nila identity reread /
+squatting, no merge: one tenant billing idempotency key now
+names ONE operation across payment, credit, multi-tender
+settlement, refund and outstanding follow-up. Every external
+entry point takes a canonical identity advisory gate before
+any cash-session/invoice/payment lock and holds it to
+commit, so a same-key rival still in flight — including a
+non-cash settlement winner that never touches this branch's
+drawer, letting a register close commit ahead of it — is
+waited out and then replayed/conflicted from the committed
+identity; the error-path identity reread alone could not
+see an uncommitted winner and lost the outcome to drawer
+timing. Under the gate the exact key is checked against
+every sibling table (plus payment allocations), so a direct
+payment or credit grant can no longer squat a settlement
+key, nor settlement/refund/follow-up reuse each other's;
+reserved internal: / :tender:N keys are refused by refund,
+follow-up and collectCashForOrder too, and a collect replay
+validates branch/method/full allocation to this order's
+invoices instead of returning a squatted payment's amount.
+Red-first: sequential squat test and genuine PostgreSQL
+races (holder invoice lock, pg_blocking_pids: non-cash
+winner + close + cash loser conflicts on identity, direct
+payment squat racing settlement waits and conflicts) failed
+before, pass after. Local evidence: PostgreSQL 549 passed /
+3,338 assertions; SQLite 473 passed / 2,898 assertions, 76
+PostgreSQL-only skipped (473 + 76 = 549); Pint/Larastan
+clean; security audit passed with only the MH-approved
+OpenSpout exception. Parent uploads PR #55 + Nila bounded
+re-review; MH merge approval still required)
+
 Updated: 2027-01-01 (PR #55 residual, Nila concurrent replay
 timing, no merge: a same-key cash retry queued on the
 cash-session row behind the winner settlement AND a register

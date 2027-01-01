@@ -1,5 +1,37 @@
 # Changelog
 
+## 2027-01-01 — PR #55 residual: billing identity gate, no key squatting (no merge)
+
+- One tenant billing idempotency key names one operation
+  across payment, credit, multi-tender settlement, refund
+  and outstanding follow-up. Every external entry point
+  takes a canonical identity advisory gate before any
+  cash-session/invoice/payment lock and holds it to commit,
+  so a same-key winner still in flight — including a
+  non-cash settlement that never touches this branch's
+  drawer, letting a register close commit ahead of it — is
+  waited out and replayed/conflicted from the committed
+  identity instead of a one-shot reread on the cash error,
+  which cannot see an uncommitted winner.
+- Under the gate the exact key is checked against every
+  sibling billing table plus payment allocations: a direct
+  payment or credit grant cannot squat a settlement key,
+  and settlement/refund/follow-up cannot reuse each
+  other's. Reserved `internal:` / `:tender:N` keys are
+  refused by refund, follow-up and `collectCashForOrder`
+  too; a collect replay validates branch, cash method and
+  full allocation to this order's invoices instead of
+  returning a squatted payment's amount.
+- Red-first: the sequential squat test and genuine
+  PostgreSQL races (`pg_blocking_pids` queue proof —
+  non-cash winner + register close + cash loser, and a
+  direct-payment squat racing settlement) failed before
+  the fix and pass after.
+- Local evidence: PostgreSQL 549 passed / 3,338 assertions;
+  SQLite 473 passed / 2,898 assertions, 76 skipped
+  (473 + 76 = 549); Pint and Larastan clean; security audit
+  passed with only the MH-approved OpenSpout exception.
+
 ## 2027-01-01 — PR #55 residual: concurrent replay survives register close timing (no merge)
 
 - A same-key cash retry queued on the cash-session row
