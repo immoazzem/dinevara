@@ -1,3 +1,87 @@
+Updated: 2027-01-01 (PR #56 residual, Nila partial-open /
+backdated, no merge: a clock-in opens an open-ended
+interval, so a backdated clock-in before a recorded
+session — not only inside it — is rejected, since the open
+session would overlap the recorded interval until some
+later clock-out; any recorded session ending after the
+clock-in, or a partial session with no recorded end,
+blocks it, while touching a recorded end stays allowed.
+Historical sessions before recorded ones belong to the
+correction/adjustment flow, not self clock-in. Sibling:
+clock-out of a directly recorded partial-open session
+before a closed interval still cannot cross into it
+(touching its start allowed), and the closing-interval
+check now also covers end-less partial sessions. Red-first
+on PostgreSQL: the backdated-before clock-in was accepted
+before, rejected after with no session/event written.
+Local evidence: PostgreSQL 558 passed / 3,422 assertions;
+SQLite 479 passed / 2,962 assertions, 79 PostgreSQL-only
+skipped (479 + 79 = 558); Pint/Larastan clean; security
+audit passed with only the MH-approved OpenSpout
+exception. Parent uploads PR #56 + Nila bounded
+re-review; MH merge approval still required)
+
+Updated: 2027-01-01 (PR #56 corrective, Nila P1/P2, no merge:
+attendance sessions can no longer overlap a closed session —
+a backdated clock-in inside a recorded interval is rejected,
+and a session opened before a recorded interval cannot clock
+out across into it (touching boundaries are allowed, session
+stays open on rejection). One tenant staff idempotency key now
+names ONE operation across shift create, clock-in and clock-out:
+every keyed entry point takes the canonical staff identity
+advisory gate before membership/shift/session locks and checks
+the key against shifts, both attendance key columns and clock
+events, so reusing a shift key to clock in or the clock-in key
+to clock out is a clean identity conflict instead of a second
+identity or a clock_events unique-key failure; same-key rivals
+for different members serialise on the gate (genuine PostgreSQL
+race, holder gate + pg_blocking_pids) and replay/conflict from
+the committed winner, authorisation still precedes replay and
+is rechecked under lock, and a direct/orphan unique-key squat
+rereads after rollback and replays/conflicts after
+reauthorising. Red-first: overlap and cross-operation key tests
+failed before (no rejection), same-key race workers did not
+block before; all pass after. Local evidence: PostgreSQL 558
+passed / 3,419 assertions; SQLite 479 passed / 2,959
+assertions, 79 PostgreSQL-only skipped (479 + 79 = 558);
+Pint/Larastan clean; security audit passed with only the
+MH-approved OpenSpout exception. Parent uploads PR #56 + Nila
+bounded re-review; MH merge approval still required)
+
+Updated: 2027-01-01 (P3-05a staff shifts + attendance core,
+plan 9, after PR #55 accepted head 8d689b0: new Staff module
+— planned shifts, attendance sessions (one clock-in/out
+pair) and immutable clock events, migration 000041.
+staff.shifts.manage (owner/manager, fresh branch-pinned
+actor rechecked under lock) schedules/cancels shifts;
+overlap for the same member is rejected inside a
+transaction locking the membership rows in id order, and
+cancelling frees the slot but is refused once attendance
+exists. A shift belongs to the business date of its planned
+start (branch cutoff), so overnight shifts stay on one
+business date. Clock-in/out is self-service for any active
+member; at most one open session per membership is enforced
+by a partial unique index plus the membership lock, an
+after-midnight clock-out closes the same session, and
+worked minutes derive from the session. Clock events are
+append-only (model guard + PostgreSQL trigger); corrections
+are adjustment records in a later slice, as are staff sales
+attribution and payroll CSV exports. Tenant-scoped
+idempotency keys with payload hashes on shift create and
+clock in/out; authorisation precedes replay. Red-first:
+3 failed before (no Staff module), pass after; genuine
+PostgreSQL races (holder membership lock, pg_blocking_pids)
+prove concurrent clock-ins yield one open session and
+concurrent overlapping shifts yield one shift; migration
+rollback refuses with evidence and down/up repeat safely.
+Local evidence: PostgreSQL 555 passed / 3,396 assertions
+(first full run had 1 failure whose name was lost to output
+truncation; identical rerun green — watch CI); SQLite 477
+passed / 2,941 assertions, 78 PostgreSQL-only skipped
+(477 + 78 = 555); Pint/Larastan clean; security audit
+passed with only the MH-approved OpenSpout exception.
+Parent branch/PR/Nila; MH merge approval still required)
+
 Updated: 2027-01-01 (PR #55 residual, Nila pre-gate replay,
 no merge: settleInvoiceMultiTender no longer replays a
 committed settlement through a pre-gate shortcut. Every

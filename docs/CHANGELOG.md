@@ -1,5 +1,83 @@
 # Changelog
 
+## 2027-01-01 — PR #56 residual: backdated clock-in before a recorded session (no merge)
+
+- A clock-in opens an open-ended interval, so clocking in
+  backdated before a recorded session overlapped it until
+  some later clock-out. It is now rejected like clocking in
+  inside it: any recorded session ending after the clock-in,
+  or a partial session with no recorded end, blocks it;
+  touching a recorded end remains allowed. Historical
+  sessions before recorded ones belong to the
+  correction/adjustment flow.
+- Sibling: a directly recorded partial-open session before
+  a closed interval still cannot clock out across into it
+  (touching its start allowed), and the closing-interval
+  overlap check covers end-less partial sessions too.
+- Red-first on PostgreSQL: the backdated-before clock-in
+  was accepted before the fix and is rejected after, with
+  no session or clock event written.
+- Local evidence: PostgreSQL 558 passed / 3,422 assertions;
+  SQLite 479 passed / 2,962 assertions, 79 skipped
+  (479 + 79 = 558); Pint and Larastan clean; security audit
+  passed with only the MH-approved OpenSpout exception.
+
+## 2027-01-01 — PR #56 corrective: attendance overlap + staff clock key identity (no merge)
+
+- Attendance sessions cannot overlap a closed session: a
+  backdated clock-in inside a recorded interval is rejected,
+  and clocking out across into a later recorded interval is
+  rejected with the session left open; touching boundaries
+  remain allowed.
+- One tenant staff idempotency key names one operation across
+  shift create, clock-in and clock-out. The canonical staff
+  identity advisory gate is taken before membership/shift/
+  session locks, and the key is checked against shifts, both
+  attendance key columns and clock events — reusing a shift
+  key to clock in or the clock-in key to clock out conflicts
+  cleanly instead of minting a second identity or failing on
+  the clock-events unique index. Same-key rivals for different
+  members serialise on the gate and replay/conflict from the
+  committed winner; authorisation precedes replay and is
+  rechecked under lock; direct/orphan unique-key squats reread
+  after rollback and replay/conflict after reauthorising.
+- Red-first: overlap and cross-operation key tests failed
+  before, and the genuine PostgreSQL same-key race (holder
+  gate, `pg_blocking_pids`) showed workers unblocked before;
+  all pass after.
+- Local evidence: PostgreSQL 558 passed / 3,419 assertions;
+  SQLite 479 passed / 2,959 assertions, 79 skipped
+  (479 + 79 = 558); Pint and Larastan clean; security audit
+  passed with only the MH-approved OpenSpout exception.
+
+## 2027-01-01 — P3-05a staff shifts + attendance core (no merge)
+
+- New Staff module (plan section 9): planned `shifts`,
+  `attendance_sessions` (one clock-in/out pair) and
+  immutable `clock_events`, migration 000041 with a partial
+  unique index enforcing one open session per membership in
+  the database and an append-only trigger on clock events.
+- `staff.shifts.manage` (owner/manager) schedules and
+  cancels shifts; same-member overlap is rejected under the
+  membership-row lock, cancelling frees the slot and is
+  refused once attendance exists. Shifts belong to the
+  business date of their planned start, so overnight shifts
+  and after-midnight clock-outs stay on one business date.
+- Self clock-in/out for any active member, tenant-scoped
+  idempotency keys with payload hashes, authorisation
+  before replay, fresh actor rechecked under lock.
+- Corrections/adjustments, staff sales attribution and
+  payroll exports remain later P3-05 slices.
+- Red-first: 3 failed before, pass after; genuine
+  PostgreSQL races prove one open session and one shift
+  under concurrency; rollback refuses with evidence.
+- Local evidence: PostgreSQL 555 passed / 3,396 assertions
+  (first full run 1 failure, name lost to truncation;
+  identical rerun green); SQLite 477 passed / 2,941
+  assertions, 78 skipped (477 + 78 = 555); Pint and
+  Larastan clean; security audit passed with only the
+  MH-approved OpenSpout exception.
+
 ## 2027-01-01 — PR #55 residual: no pre-gate settlement replay (no merge)
 
 - `settleInvoiceMultiTender` dropped its pre-gate replay
