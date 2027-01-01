@@ -50,6 +50,7 @@ trait CreditOutstandingActions
     {
         $reason = trim($reason);
         $idempotencyKey = trim($idempotencyKey);
+        $this->assertExternalBillingKey($idempotencyKey);
         if ($amountMinor < 1 || $reason === '' || $idempotencyKey === '') {
             throw ValidationException::withMessages(['amount' => 'A credit grant needs a positive amount, a reason and an idempotency key.']);
         }
@@ -62,6 +63,8 @@ trait CreditOutstandingActions
 
         try {
             return DB::transaction(function () use ($actor, $branch, $customer, $amountMinor, $reason, $idempotencyKey, $sourcePayment, $payloadHash) {
+                $this->lockBillingIdentityGate((int) $branch->tenant_id, $idempotencyKey);
+                $this->assertBillingIdentityFree((int) $branch->tenant_id, $idempotencyKey, 'credit');
                 $lockedPayment = null;
                 $sourceInvoices = collect();
                 if ($sourcePayment !== null) {
@@ -163,6 +166,20 @@ trait CreditOutstandingActions
     public function applyCustomerCredit(TenantMembership $actor, Customer $customer, Invoice $invoice, int $amountMinor, string $idempotencyKey): CreditLedgerEntry
     {
         $idempotencyKey = trim($idempotencyKey);
+        $this->assertExternalBillingKey($idempotencyKey);
+
+        return DB::transaction(function () use ($actor, $customer, $invoice, $amountMinor, $idempotencyKey) {
+            $this->lockBillingIdentityGate((int) $invoice->tenant_id, $idempotencyKey);
+            $this->assertBillingIdentityFree((int) $invoice->tenant_id, $idempotencyKey, 'credit');
+
+            return $this->applyCustomerCreditInternal($actor, $customer, $invoice, $amountMinor, $idempotencyKey);
+        });
+    }
+
+    /** Internal credit path for reserved multi-tender derived keys. */
+    private function applyCustomerCreditInternal(TenantMembership $actor, Customer $customer, Invoice $invoice, int $amountMinor, string $idempotencyKey): CreditLedgerEntry
+    {
+        $idempotencyKey = trim($idempotencyKey);
         if ($amountMinor < 1 || $idempotencyKey === '') {
             throw ValidationException::withMessages(['amount' => 'A credit application needs a positive amount and an idempotency key.']);
         }
@@ -243,6 +260,7 @@ trait CreditOutstandingActions
     {
         $reason = trim($reason);
         $idempotencyKey = trim($idempotencyKey);
+        $this->assertExternalBillingKey($idempotencyKey);
         if ($amountMinor < 1 || $reason === '' || $idempotencyKey === '') {
             throw ValidationException::withMessages(['amount' => 'A credit reversal needs a positive amount, a reason and an idempotency key.']);
         }
@@ -253,6 +271,8 @@ trait CreditOutstandingActions
 
         try {
             return DB::transaction(function () use ($actor, $pre, $amountMinor, $reason, $idempotencyKey, $payloadHash) {
+                $this->lockBillingIdentityGate((int) $pre->tenant_id, $idempotencyKey);
+                $this->assertBillingIdentityFree((int) $pre->tenant_id, $idempotencyKey, 'credit');
                 $lockedInvoice = null;
                 if ($pre->invoice_id !== null) {
                     $lockedInvoice = $this->lockInvoiceHierarchy((int) $pre->invoice_id);
@@ -409,6 +429,7 @@ trait CreditOutstandingActions
     {
         $reason = trim($reason);
         $idempotencyKey = trim($idempotencyKey);
+        $this->assertExternalBillingKey($idempotencyKey);
         if ($amountMinor < 1 || $reason === '' || $idempotencyKey === '') {
             throw ValidationException::withMessages(['amount' => 'A write-off reversal needs a positive amount, a reason and an idempotency key.']);
         }
@@ -419,6 +440,8 @@ trait CreditOutstandingActions
 
         try {
             return DB::transaction(function () use ($actor, $pre, $amountMinor, $reason, $idempotencyKey, $payloadHash) {
+                $this->lockBillingIdentityGate((int) $pre->tenant_id, $idempotencyKey);
+                $this->assertBillingIdentityFree((int) $pre->tenant_id, $idempotencyKey, 'followup');
                 $lockedInvoice = $this->lockInvoiceHierarchy((int) $pre->invoice_id);
                 $locked = OutstandingFollowup::withoutTenantScope()->lockForUpdate()->findOrFail($pre->id);
                 if ((int) $lockedInvoice->tenant_id !== (int) $locked->tenant_id
@@ -475,6 +498,7 @@ trait CreditOutstandingActions
     {
         $note = trim($note);
         $idempotencyKey = trim($idempotencyKey);
+        $this->assertExternalBillingKey($idempotencyKey);
         if ($note === '' || $idempotencyKey === '') {
             throw ValidationException::withMessages(['note' => 'A follow-up needs a note and an idempotency key.']);
         }
@@ -484,6 +508,8 @@ trait CreditOutstandingActions
 
         try {
             return DB::transaction(function () use ($actor, $invoice, $entryType, $amountMinor, $note, $idempotencyKey, $ability, $payloadHash) {
+                $this->lockBillingIdentityGate((int) $invoice->tenant_id, $idempotencyKey);
+                $this->assertBillingIdentityFree((int) $invoice->tenant_id, $idempotencyKey, 'followup');
                 $lockedInvoice = $this->lockInvoiceHierarchy($invoice->id);
                 $freshActor = $this->freshBillingActor($actor, (int) $lockedInvoice->tenant_id, (int) $lockedInvoice->branch_id, $ability);
 

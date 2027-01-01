@@ -1,4 +1,141 @@
+Updated: 2027-01-01 (PR #55 residual, Nila pre-gate replay,
+no merge: settleInvoiceMultiTender no longer replays a
+committed settlement through a pre-gate shortcut. Every
+same-key retry now takes the billing identity gate first
+and reads the winner back only after the fresh-actor
+recheck under the gate, so a retry queued behind a
+same-key rival cannot return the settlement to an actor
+suspended while it waited. Sibling sweep: payment, credit,
+refund, follow-up and collectCashForOrder already replay
+only inside the gate/locks or on the post-gate error path.
+Red-first genuine PostgreSQL race (holder advisory gate,
+pg_blocking_pids: retry blocked, cashier suspended while
+queued, readback denied) failed before — the pre-gate
+replay returned the winner unblocked — passes after.
+Local evidence: PostgreSQL 550 passed / 3,344 assertions;
+SQLite 473 passed / 2,898 assertions, 77 PostgreSQL-only
+skipped (473 + 77 = 550); Pint/Larastan clean; security
+audit passed with only the MH-approved OpenSpout
+exception. Parent uploads PR #55 + Nila bounded
+re-review; MH merge approval still required)
+
+Updated: 2027-01-01 (PR #55 residual, Nila identity reread /
+squatting, no merge: one tenant billing idempotency key now
+names ONE operation across payment, credit, multi-tender
+settlement, refund and outstanding follow-up. Every external
+entry point takes a canonical identity advisory gate before
+any cash-session/invoice/payment lock and holds it to
+commit, so a same-key rival still in flight — including a
+non-cash settlement winner that never touches this branch's
+drawer, letting a register close commit ahead of it — is
+waited out and then replayed/conflicted from the committed
+identity; the error-path identity reread alone could not
+see an uncommitted winner and lost the outcome to drawer
+timing. Under the gate the exact key is checked against
+every sibling table (plus payment allocations), so a direct
+payment or credit grant can no longer squat a settlement
+key, nor settlement/refund/follow-up reuse each other's;
+reserved internal: / :tender:N keys are refused by refund,
+follow-up and collectCashForOrder too, and a collect replay
+validates branch/method/full allocation to this order's
+invoices instead of returning a squatted payment's amount.
+Red-first: sequential squat test and genuine PostgreSQL
+races (holder invoice lock, pg_blocking_pids: non-cash
+winner + close + cash loser conflicts on identity, direct
+payment squat racing settlement waits and conflicts) failed
+before, pass after. Local evidence: PostgreSQL 549 passed /
+3,338 assertions; SQLite 473 passed / 2,898 assertions, 76
+PostgreSQL-only skipped (473 + 76 = 549); Pint/Larastan
+clean; security audit passed with only the MH-approved
+OpenSpout exception. Parent uploads PR #55 + Nila bounded
+re-review; MH merge approval still required)
+
+Updated: 2027-01-01 (PR #55 residual, Nila concurrent replay
+timing, no merge: a same-key cash retry queued on the
+cash-session row behind the winner settlement AND a register
+close reached the session check only after the winner
+committed and the session closed, losing the replay to a
+"no open session" error. Multi-tender settlement, direct
+cash payment and collectCashForOrder now recheck the
+settlement/payment identity on that cash error and
+replay/conflict from the winner; no identity means the cash
+error stands. Red-first genuine PostgreSQL race (holder
+invoice lock, pg_blocking_pids queue proof: winner, close,
+retry) failed with the cash error before, passes after;
+different payload queued the same way gets the identity
+conflict. Local evidence: PostgreSQL 547 passed / 3,295
+assertions; SQLite 472 passed / 2,869 assertions, 75
+PostgreSQL-only skipped (472 + 75 = 547); Pint/Larastan
+clean; security audit passed with only the MH-approved
+OpenSpout exception. Parent uploads PR #55 + Nila bounded
+re-review; MH merge approval still required)
+
+Updated: 2027-01-01 (PR #55 corrective, Nila P1/P2, no merge:
+multi-tender settlement identity is now a durable append-only
+row (migration 000040 multi_tender_settlements, model + PG
+trigger, rollback refuses with evidence) binding the tenant
+key to a canonical payload hash and the exact payment/credit
+rows created. Tenders canonicalise before hashing — method
+aliases/case (bKash, credit_card, bank_transfer,
+customer_credit), reference whitespace, explicit exact
+non-cash tendered and tender order replay the original;
+subset/superset or any different payload conflicts, cash/
+credit references reject instead of being ignored identity.
+Derived tender keys moved to the reserved internal:multi-
+tender namespace external payment/credit callers cannot
+squat (legacy :tender:N shape reserved too), and a derived
+row without settlement identity conflicts rather than being
+adopted. Direct recordPayment replay is payload-bound
+(branch/method/amount/allocations/tendered/reference) with
+positive checked allocations. Drawer overflow: settlement
+applied/change totals are checked signed-64 bcmath, drawer
+expected cash and close variance are exact bcmath with
+range rejection (session stays open), and cash float/
+movement/count inputs reject negative/zero. QR disposition:
+QR is a payment channel, not a tender — method qr/bangla_qr
+rejects with instruction to record the underlying bkash/
+nagad/card/bank payment + reference, never silently mapped.
+Migration 000039 down no longer drops the shared append-only
+guard function while 000040's trigger depends on it.
+Red-first: 3 of 4 new tests failed before (alias replay,
+overflow, direct payload); QR already rejected generically
+and now pins the disposition message. Local evidence:
+PostgreSQL 546 passed / 3,275 assertions; SQLite 472 passed
+/ 2,869 assertions, 74 PostgreSQL-only skipped (472 + 74 =
+546); Pint/Larastan clean; security audit passed with only
+the MH-approved OpenSpout exception. Parent uploads PR #55
++ Nila bounded re-review; MH merge approval still required)
+
 # Current State
+
+Updated: 2027-01-01 (P3-04c multi-tender settlement, plan 7,
+after PR #54 accepted head 99467d7: settleInvoiceMultiTender
+settles one invoice with several tenders — cash + bkash/nagad/
+card/bank + customer credit — in one transaction, all-or-
+nothing. Per-tender change rules: cash tendered may exceed the
+applied amount (excess is that tender's change); non-cash is
+exact only (no change) and needs a transaction reference,
+unique within the settlement; credit applies the invoice
+customer's derived balance as a ledger entry, never a minted
+payment. Applied sum may be partial, never above the
+collectible balance. billing.charge (owner/manager/cashier,
+fresh branch-pinned membership) authorises before any replay;
+a credit tender additionally needs billing.credits.manage.
+Each tender derives its idempotency key from the settlement
+key: same key + same payload replays the original payments/
+credit entries, different payload conflicts unchanged. Lock
+order cash session (when cash tendered) -> invoice -> orders
+-> branch -> customer matches recordPayment/credit apply.
+Paid cache stays collected cash only; loyalty earns on
+collected cash, never credit. Genuine PG races with
+pg_blocking_pids: competing settlements exactly one lands,
+same-key retries both return the winner settled once. No POS
+multi-tender UI yet — later slice. Local evidence: PostgreSQL
+542 passed / 3,239 assertions; SQLite 468 passed / 2,833
+assertions, 74 PostgreSQL-only skipped (468 + 74 = 542);
+Pint/Larastan clean; security audit passed with only the
+MH-approved OpenSpout exception. Parent branch/PR/Nila; MH
+merge approval still required)
 
 Updated: 2027-01-01 (PR #54 residual corrective, Nila
 CHANGES on head 68c4ab4, no merge: overpayment grant

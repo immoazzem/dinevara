@@ -1,5 +1,127 @@
 # Changelog
 
+## 2027-01-01 — PR #55 residual: no pre-gate settlement replay (no merge)
+
+- `settleInvoiceMultiTender` dropped its pre-gate replay
+  shortcut: a same-key retry now takes the billing identity
+  gate first and reads the committed winner back only after
+  the fresh-actor recheck under the gate, so an actor
+  suspended while the retry queued behind a same-key rival
+  cannot receive the settlement readback.
+- Sibling sweep: payment, credit, refund, follow-up and
+  `collectCashForOrder` already replay only inside the
+  gate/locks or on the post-gate error path; multi-tender
+  was the only pre-gate replay.
+- Red-first: a genuine PostgreSQL race (holder advisory
+  gate, `pg_blocking_pids` queue proof, cashier suspended
+  while queued) returned the winner unblocked before the
+  fix and is denied after it.
+- Local evidence: PostgreSQL 550 passed / 3,344 assertions;
+  SQLite 473 passed / 2,898 assertions, 77 skipped
+  (473 + 77 = 550); Pint and Larastan clean; security audit
+  passed with only the MH-approved OpenSpout exception.
+
+## 2027-01-01 — PR #55 residual: billing identity gate, no key squatting (no merge)
+
+- One tenant billing idempotency key names one operation
+  across payment, credit, multi-tender settlement, refund
+  and outstanding follow-up. Every external entry point
+  takes a canonical identity advisory gate before any
+  cash-session/invoice/payment lock and holds it to commit,
+  so a same-key winner still in flight — including a
+  non-cash settlement that never touches this branch's
+  drawer, letting a register close commit ahead of it — is
+  waited out and replayed/conflicted from the committed
+  identity instead of a one-shot reread on the cash error,
+  which cannot see an uncommitted winner.
+- Under the gate the exact key is checked against every
+  sibling billing table plus payment allocations: a direct
+  payment or credit grant cannot squat a settlement key,
+  and settlement/refund/follow-up cannot reuse each
+  other's. Reserved `internal:` / `:tender:N` keys are
+  refused by refund, follow-up and `collectCashForOrder`
+  too; a collect replay validates branch, cash method and
+  full allocation to this order's invoices instead of
+  returning a squatted payment's amount.
+- Red-first: the sequential squat test and genuine
+  PostgreSQL races (`pg_blocking_pids` queue proof —
+  non-cash winner + register close + cash loser, and a
+  direct-payment squat racing settlement) failed before
+  the fix and pass after.
+- Local evidence: PostgreSQL 549 passed / 3,338 assertions;
+  SQLite 473 passed / 2,898 assertions, 76 skipped
+  (473 + 76 = 549); Pint and Larastan clean; security audit
+  passed with only the MH-approved OpenSpout exception.
+
+## 2027-01-01 — PR #55 residual: concurrent replay survives register close timing (no merge)
+
+- A same-key cash retry queued on the cash-session row
+  behind the winner settlement and a register close reached
+  the session check only after the winner committed and the
+  session closed, and lost the replay to a "no open session"
+  error. Multi-tender settlement, direct cash payment and
+  `collectCashForOrder` now recheck the settlement/payment
+  identity on that cash error and replay/conflict from the
+  winner; with no identity the cash error stands unchanged.
+- Red-first: a genuine PostgreSQL race (holder invoice
+  lock, `pg_blocking_pids` queue proof — winner, close,
+  retry) failed with the cash error before the fix and
+  replays the winner after; a different payload queued the
+  same way receives the identity conflict, and the direct
+  cash payment sibling replays its winner payment.
+- Local evidence: PostgreSQL 547 passed / 3,295 assertions;
+  SQLite 472 passed / 2,869 assertions, 75 skipped
+  (472 + 75 = 547); Pint and Larastan clean; security audit
+  passed with only the MH-approved OpenSpout exception.
+
+## 2027-01-01 — PR #55 corrective: settlement identity, alias replay, drawer overflow, QR disposition (no merge)
+
+- Migration 000040: append-only `multi_tender_settlements`
+  identity row (canonical payload hash + exact payment/credit
+  row ids, actor attribution, PG trigger, rollback refusal).
+  Equivalent tender aliases/order replay the original;
+  subset or different payloads conflict; derived keys are a
+  reserved internal namespace direct payment/credit callers
+  cannot squat, and identity-less derived rows never adopt.
+- Direct payment replay is bound to its payload; allocations
+  are positive checked arithmetic.
+- Settlement applied/change and drawer expected/variance are
+  exact signed-64 bcmath — overflow rejects, never float;
+  negative cash float/movement/count inputs reject.
+- QR is a channel, not a tender: `qr`/`bangla_qr` rejects
+  with instruction to record the underlying provider payment
+  and reference.
+- Migration 000039 rollback keeps the shared append-only
+  guard function while 000040's trigger depends on it.
+- Red-first: alias/subset, overflow and direct-payload tests
+  failed before the fix.
+- Local evidence: PostgreSQL 546 passed / 3,275 assertions;
+  SQLite 472 passed / 2,869 assertions, 74 skipped
+  (472 + 74 = 546); Pint and Larastan clean; security audit
+  passed with only the MH-approved OpenSpout exception.
+
+## 2027-01-01 — P3-04c multi-tender settlement (no merge)
+
+- `settleInvoiceMultiTender` settles one invoice with several
+  tenders (cash + bkash/nagad/card/bank + customer credit) in
+  one all-or-nothing transaction (plan 7 multi-payment polish).
+- Per-tender change rules: cash change only; non-cash exact
+  with a required, settlement-unique transaction reference;
+  credit is a ledger application, never a minted payment.
+  Partial settlement allowed; applied sum never exceeds the
+  collectible balance.
+- `billing.charge` authorises before replay; credit tenders
+  additionally need `billing.credits.manage`. Derived
+  per-tender idempotency keys: replay returns originals,
+  payload conflict changes nothing.
+- Red-first: 2 new tests failed (undefined method) before the
+  trait; genuine PostgreSQL races prove competing settlements
+  serialise and same-key retries settle once.
+- Local evidence: PostgreSQL 542 passed / 3,239 assertions;
+  SQLite 468 passed / 2,833 assertions, 74 skipped
+  (468 + 74 = 542); Pint and Larastan clean; security audit
+  passed with only the MH-approved OpenSpout exception.
+
 ## 2027-01-01 — PR #54 residual corrective: unknown recipient, loyalty delta (no merge)
 
 - Overpayment credit grant now refuses a mixed allocation

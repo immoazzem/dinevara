@@ -110,7 +110,12 @@ return new class extends Migration
             if (Schema::hasTable('outstanding_followups')) {
                 DB::statement('DROP TRIGGER IF EXISTS outstanding_followups_append_only ON outstanding_followups');
             }
-            DB::statement('DROP FUNCTION IF EXISTS guard_billing_append_only()');
+            // Migration 000040's settlement trigger shares this
+            // function; dropping it while that table exists fails
+            // on the dependent trigger.
+            if (! Schema::hasTable('multi_tender_settlements')) {
+                DB::statement('DROP FUNCTION IF EXISTS guard_billing_append_only()');
+            }
         }
         Schema::dropIfExists('outstanding_followups');
         Schema::dropIfExists('credit_ledger_entries');
