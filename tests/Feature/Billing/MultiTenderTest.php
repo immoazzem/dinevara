@@ -1,0 +1,340 @@
+<?php
+
+use App\Modules\Billing\Actions\BillingActions;
+use App\Modules\Billing\Actions\CashActions;
+use App\Modules\Billing\Models\CashRegister;
+use App\Modules\Billing\Models\CreditLedgerEntry;
+use App\Modules\Billing\Models\Invoice;
+use App\Modules\Billing\Models\Payment;
+use App\Modules\Customers\Models\Customer;
+use App\Modules\Identity\Models\TenantMembership;
+use App\Modules\Platform\Models\Tenant;
+use App\Modules\Tenancy\TenantContext;
+use Illuminate\Auth\Access\AuthorizationException;
+use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
+use Illuminate\Support\Str;
+use Illuminate\Validation\ValidationException;
+
+/** @return array<int, mixed> */
+function mtWorld(): array
+{
+    $tenant = Tenant::factory()->create();
+    app(TenantContext::class)->set($tenant);
+    $branch = $tenant->branches()->create(['name' => 'Main', 'slug' => 'main', 'is_active' => true]);
+    $otherBranch = $tenant->branches()->create(['name' => 'Other', 'slug' => 'other', 'is_active' => true]);
+    $members = [];
+    foreach (['owner', 'manager', 'cashier', 'waiter'] as $role) {
+        $members[$role] = TenantMembership::factory()->create([
+            'tenant_id' => $tenant->id, 'role' => $role, 'status' => 'active', 'branch_id' => $branch->id,
+        ]);
+    }
+    $members['other_manager'] = TenantMembership::factory()->create([
+        'tenant_id' => $tenant->id, 'role' => 'manager', 'status' => 'active', 'branch_id' => $otherBranch->id,
+    ]);
+    $customer = Customer::create([
+        'tenant_id' => $tenant->id, 'name' => 'Multi Guest',
+        'phone' => '017'.random_int(10000000, 99999999), 'status' => 'active',
+    ]);
+    $register = CashRegister::create(['tenant_id' => $tenant->id, 'branch_id' => $branch->id, 'name' => 'Counter']);
+    app(CashActions::class)->openRegister($register, 100_000, $members['cashier']);
+
+    return [$tenant, $branch, $members, $customer];
+}
+
+function mtInvoice($tenant, $branch, ?Customer $customer, int $totalMinor, int $invoiceNo): Invoice
+{
+    return Invoice::create([
+        'tenant_id' => $tenant->id,
+        'branch_id' => $branch->id,
+        'loyalty_customer_id' => $customer?->id,
+        'business_date' => now('Asia/Dhaka')->toDateString(),
+        'invoice_no' => $invoiceNo,
+        'status' => 'issued',
+        'subtotal_minor' => $totalMinor,
+        'total_minor' => $totalMinor,
+        'paid_minor_cache' => 0,
+        'balance_minor_cache' => $totalMinor,
+        'issued_at' => now(),
+        'tenant_name_snapshot' => $tenant->name,
+        'branch_name_snapshot' => $branch->name,
+    ]);
+}
+
+test('multi-tender settlement splits cash bkash and credit atomically with per-tender change', function () {
+    [$tenant, $branch, $members, $customer] = mtWorld();
+    $billing = app(BillingActions::class);
+    $invoice = mtInvoice($tenant, $branch, $customer, 100_000, 1);
+    $billing->grantCustomerCredit($members['manager'], $branch, $customer, 20_000, 'credit_note', 'mt-grant');
+
+    // Waiter cannot charge; other-branch manager cannot charge here.
+    $tenders = [
+        ['method' => 'cash', 'amount_minor' => 50_000, 'tendered_minor' => 60_000],
+        ['method' => 'bkash', 'amount_minor' => 30_000, 'reference' => 'BK123'],
+        ['method' => 'credit', 'amount_minor' => 20_000],
+    ];
+    expect(fn () => $billing->settleInvoiceMultiTender($members['waiter'], $invoice, $tenders, 'mt-1'))
+        ->toThrow(AuthorizationException::class)
+        ->and(fn () => $billing->settleInvoiceMultiTender($members['other_manager'], $invoice, $tenders, 'mt-1'))
+        ->toThrow(AuthorizationException::class)
+        // Cashier may charge cash/bkash but credit needs credits.manage.
+        ->and(fn () => $billing->settleInvoiceMultiTender($members['cashier'], $invoice, $tenders, 'mt-1'))
+        ->toThrow(AuthorizationException::class)
+        ->and(Payment::query()->count())->toBe(0)
+        ->and($invoice->fresh()->balance_minor_cache)->toBe(100_000);
+
+    $result = $billing->settleInvoiceMultiTender($members['manager'], $invoice, $tenders, 'mt-1');
+
+    expect($result['applied_minor'])->toBe(100_000)
+        ->and($result['change_minor'])->toBe(10_000)
+        ->and($result['balance_minor'])->toBe(0)
+        ->and(count($result['payments']))->toBe(2)
+        ->and(count($result['credit_entries']))->toBe(1)
+        ->and($invoice->fresh()->status)->toBe('paid')
+        // Paid cache is collected cash only: cash 500 + bkash 300.
+        ->and($invoice->fresh()->paid_minor_cache)->toBe(80_000)
+        ->and($invoice->fresh()->netCreditAppliedMinor())->toBe(20_000)
+        ->and($billing->customerCreditBalance($members['manager'], $customer))->toBe(0)
+        // Loyalty earns on collected ৳800 at 1pt/৳100, never on credit.
+        ->and($customer->fresh()->loyalty_points_cache)->toBe(8);
+
+    $cash = collect($result['payments'])->firstWhere('method', 'cash');
+    $bkash = collect($result['payments'])->firstWhere('method', 'bkash');
+    expect($cash->tendered_minor)->toBe(60_000)
+        ->and($cash->change_minor)->toBe(10_000)
+        ->and($cash->cashKeptMinor())->toBe(50_000)
+        ->and($bkash->tendered_minor)->toBeNull()
+        ->and($bkash->change_minor)->toBeNull()
+        ->and($bkash->reference)->toBe('BK123');
+
+    // Replay: same key + same payload returns the same rows, no doubles.
+    $replay = $billing->settleInvoiceMultiTender($members['manager'], $invoice, $tenders, 'mt-1');
+    expect(collect($replay['payments'])->pluck('id')->all())
+        ->toBe(collect($result['payments'])->pluck('id')->all())
+        ->and($replay['credit_entries'][0]->id)->toBe($result['credit_entries'][0]->id)
+        ->and(Payment::query()->count())->toBe(2)
+        // Same key, different payload: conflict, nothing changes.
+        ->and(fn () => $billing->settleInvoiceMultiTender($members['manager'], $invoice, [
+            ['method' => 'cash', 'amount_minor' => 100_000, 'tendered_minor' => 100_000],
+        ], 'mt-1'))->toThrow(ValidationException::class)
+        ->and(Payment::query()->count())->toBe(2);
+});
+
+test('multi-tender per-tender change rules and atomic failure leave nothing behind', function () {
+    [$tenant, $branch, $members, $customer] = mtWorld();
+    $billing = app(BillingActions::class);
+    $invoice = mtInvoice($tenant, $branch, $customer, 50_000, 1);
+
+    // Non-cash over-tender (change) is refused; non-cash needs a reference;
+    // cash tendered below amount is refused; sum above balance is refused.
+    foreach ([
+        [['method' => 'bkash', 'amount_minor' => 50_000, 'tendered_minor' => 60_000, 'reference' => 'X1']],
+        [['method' => 'bkash', 'amount_minor' => 50_000]],
+        [['method' => 'card', 'amount_minor' => 50_000, 'reference' => '']],
+        [['method' => 'cash', 'amount_minor' => 50_000, 'tendered_minor' => 40_000]],
+        [['method' => 'cash', 'amount_minor' => 30_000], ['method' => 'bkash', 'amount_minor' => 30_000, 'reference' => 'X2']],
+        [['method' => 'cash', 'amount_minor' => 0]],
+        [['method' => 'cheque', 'amount_minor' => 50_000]],
+        [],
+    ] as $i => $bad) {
+        expect(fn () => $billing->settleInvoiceMultiTender($members['cashier'], $invoice, $bad, 'mt-bad-'.$i))
+            ->toThrow(ValidationException::class);
+    }
+    expect(Payment::query()->count())->toBe(0)
+        ->and($invoice->fresh()->balance_minor_cache)->toBe(50_000);
+
+    // Atomicity: credit tender exceeds the credit balance, so the
+    // earlier cash tender must roll back too.
+    $billing->grantCustomerCredit($members['manager'], $branch, $customer, 10_000, 'credit_note', 'mt-grant-2');
+    expect(fn () => $billing->settleInvoiceMultiTender($members['manager'], $invoice, [
+        ['method' => 'cash', 'amount_minor' => 30_000, 'tendered_minor' => 30_000],
+        ['method' => 'credit', 'amount_minor' => 20_000],
+    ], 'mt-atomic'))->toThrow(ValidationException::class)
+        ->and(Payment::query()->count())->toBe(0)
+        ->and(CreditLedgerEntry::query()->where('entry_type', 'credit_applied')->count())->toBe(0)
+        ->and($invoice->fresh()->balance_minor_cache)->toBe(50_000)
+        ->and($billing->customerCreditBalance($members['manager'], $customer))->toBe(10_000);
+
+    // Partial multi-tender is allowed and leaves the rest outstanding.
+    $result = $billing->settleInvoiceMultiTender($members['cashier'], $invoice, [
+        ['method' => 'cash', 'amount_minor' => 20_000, 'tendered_minor' => 50_000],
+        ['method' => 'nagad', 'amount_minor' => 10_000, 'reference' => 'NG9'],
+    ], 'mt-partial');
+    expect($result['applied_minor'])->toBe(30_000)
+        ->and($result['change_minor'])->toBe(30_000)
+        ->and($result['balance_minor'])->toBe(20_000)
+        ->and($invoice->fresh()->status)->toBe('partially_paid')
+        ->and($invoice->fresh()->paid_minor_cache)->toBe(30_000);
+});
+
+/** Fork helpers mirroring the credit race proof. */
+function mtRaceChild(string $dir, string $name, callable $fn): int
+{
+    $pid = pcntl_fork();
+    if ($pid === 0) {
+        try {
+            DB::purge();
+            DB::reconnect();
+            file_put_contents("{$dir}/{$name}.pid", (string) DB::selectOne('SELECT pg_backend_pid() AS pid')->pid);
+            mtRaceWaitFile("{$dir}/{$name}.go");
+            $result = $fn();
+            $result = is_string($result) && $result !== '' ? $result : 'done';
+        } catch (Throwable $e) {
+            $result = 'error:'.$e->getMessage();
+        }
+        file_put_contents("{$dir}/{$name}.txt", $result);
+        posix_kill(posix_getpid(), SIGKILL);
+    }
+
+    return $pid;
+}
+
+function mtRaceWaitFile(string $path, int $timeoutSeconds = 30): bool
+{
+    $deadline = microtime(true) + $timeoutSeconds;
+    while (microtime(true) < $deadline) {
+        if (file_exists($path)) {
+            return true;
+        }
+        usleep(20_000);
+    }
+
+    return false;
+}
+
+/**
+ * @param  array<int, callable(): ?string>  $workers
+ * @return array{list<string>, list<bool>}
+ */
+function mtRaceRun(string $table, int $rowId, array $workers): array
+{
+    DB::commit();
+    DB::disconnect();
+    $dir = sys_get_temp_dir().'/dinevara-mt-race-'.getmypid().'-'.Str::random(8);
+    mkdir($dir, 0777, true);
+    $holder = mtRaceChild($dir, 'holder', function () use ($dir, $table, $rowId) {
+        DB::beginTransaction();
+        DB::table($table)->where('id', $rowId)->lockForUpdate()->first();
+        file_put_contents("{$dir}/locked", '1');
+        mtRaceWaitFile("{$dir}/release");
+        DB::commit();
+    });
+    $pids = [];
+    foreach ($workers as $i => $worker) {
+        $pids[$i] = mtRaceChild($dir, "worker{$i}", $worker);
+    }
+    DB::reconnect();
+    touch("{$dir}/holder.go");
+    mtRaceWaitFile("{$dir}/locked");
+    $blocked = [];
+    foreach ($workers as $i => $worker) {
+        touch("{$dir}/worker{$i}.go");
+        $blocked[$i] = false;
+        $deadline = microtime(true) + 10;
+        while (microtime(true) < $deadline) {
+            $backendPid = @file_get_contents("{$dir}/worker{$i}.pid");
+            if ($backendPid !== false && $backendPid !== '') {
+                $row = DB::selectOne('SELECT cardinality(pg_blocking_pids(?)) AS blockers', [(int) $backendPid]);
+                if ((int) $row->blockers > 0) {
+                    $blocked[$i] = true;
+                    break;
+                }
+            }
+            if (file_exists("{$dir}/worker{$i}.txt")) {
+                break;
+            }
+            usleep(50_000);
+        }
+    }
+    touch("{$dir}/release");
+    pcntl_waitpid($holder, $status);
+    foreach ($pids as $pid) {
+        pcntl_waitpid($pid, $status);
+    }
+    $results = [];
+    foreach ($workers as $i => $worker) {
+        $results[] = (string) @file_get_contents("{$dir}/worker{$i}.txt");
+    }
+    DB::beginTransaction();
+
+    return [$results, $blocked];
+}
+
+afterEach(function () {
+    $tenantId = $GLOBALS['mt_race_tenant_id'] ?? null;
+    if (! $tenantId) {
+        return;
+    }
+    DB::commit();
+    if (DB::connection()->getDriverName() === 'pgsql') {
+        DB::statement('ALTER TABLE credit_ledger_entries DISABLE TRIGGER credit_ledger_entries_append_only');
+        DB::statement('ALTER TABLE outstanding_followups DISABLE TRIGGER outstanding_followups_append_only');
+    }
+    foreach (['domain_event_outbox', 'outstanding_followups', 'credit_ledger_entries', 'loyalty_transactions', 'payment_allocations', 'payments', 'cash_register_sessions', 'cash_registers', 'invoices', 'orders', 'customers', 'tenant_memberships', 'branches'] as $table) {
+        if (Schema::hasTable($table) && Schema::hasColumn($table, 'tenant_id')) {
+            DB::table($table)->where('tenant_id', $tenantId)->delete();
+        }
+    }
+    if (DB::connection()->getDriverName() === 'pgsql') {
+        DB::statement('ALTER TABLE credit_ledger_entries ENABLE TRIGGER credit_ledger_entries_append_only');
+        DB::statement('ALTER TABLE outstanding_followups ENABLE TRIGGER outstanding_followups_append_only');
+    }
+    DB::table('tenants')->where('id', $tenantId)->delete();
+    $GLOBALS['mt_race_tenant_id'] = null;
+    DB::beginTransaction();
+});
+
+test('competing multi-tender settlements serialise and same-key retries settle once', function () {
+    if (DB::connection()->getDriverName() !== 'pgsql' || ! function_exists('pcntl_fork')) {
+        $this->markTestSkipped('PostgreSQL + pcntl required.');
+    }
+    [$tenant, $branch, $members, $customer] = mtWorld();
+    $GLOBALS['mt_race_tenant_id'] = $tenant->id;
+    $invoice = mtInvoice($tenant, $branch, $customer, 60_000, 1);
+    $cashierId = $members['cashier']->id;
+    $tenders = [
+        ['method' => 'cash', 'amount_minor' => 40_000, 'tendered_minor' => 40_000],
+        ['method' => 'bkash', 'amount_minor' => 20_000, 'reference' => 'RACE1'],
+    ];
+    $settle = fn (string $key) => function () use ($tenant, $cashierId, $invoice, $tenders, $key) {
+        app(TenantContext::class)->set(Tenant::query()->findOrFail($tenant->id));
+        $result = app(BillingActions::class)->settleInvoiceMultiTender(
+            TenantMembership::withoutTenantScope()->findOrFail($cashierId),
+            Invoice::withoutTenantScope()->findOrFail($invoice->id),
+            $tenders,
+            $key,
+        );
+
+        return 'done:'.collect($result['payments'])->pluck('id')->implode(',');
+    };
+
+    // Two different keys racing the full balance: exactly one settles.
+    [$results, $blocked] = mtRaceRun('invoices', $invoice->id, [$settle('mt-race-a'), $settle('mt-race-b')]);
+    sort($results);
+    expect($blocked)->toBe([true, true])
+        ->and($results[0])->toStartWith('done:')
+        ->and($results[1])->toStartWith('error:')
+        ->and($invoice->fresh()->balance_minor_cache)->toBe(0)
+        ->and(Payment::query()->count())->toBe(2);
+
+    // Same key racing itself on a fresh invoice: both return the
+    // winner's payments, settled exactly once.
+    $invoice2 = mtInvoice($tenant, $branch, $customer, 60_000, 2);
+    $settle2 = fn () => function () use ($tenant, $cashierId, $invoice2, $tenders) {
+        app(TenantContext::class)->set(Tenant::query()->findOrFail($tenant->id));
+        $result = app(BillingActions::class)->settleInvoiceMultiTender(
+            TenantMembership::withoutTenantScope()->findOrFail($cashierId),
+            Invoice::withoutTenantScope()->findOrFail($invoice2->id),
+            $tenders,
+            'mt-race-same',
+        );
+
+        return 'done:'.collect($result['payments'])->pluck('id')->implode(',');
+    };
+    [$results, $blocked] = mtRaceRun('invoices', $invoice2->id, [$settle2(), $settle2()]);
+    expect($blocked)->toBe([true, true])
+        ->and($results[0])->toStartWith('done:')
+        ->and($results[1])->toBe($results[0])
+        ->and($invoice2->fresh()->balance_minor_cache)->toBe(0)
+        ->and(Payment::query()->count())->toBe(4);
+});
