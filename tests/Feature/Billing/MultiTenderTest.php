@@ -10,6 +10,7 @@ use App\Modules\Billing\Models\MultiTenderSettlement;
 use App\Modules\Billing\Models\Payment;
 use App\Modules\Customers\Models\Customer;
 use App\Modules\Identity\Models\TenantMembership;
+use App\Modules\Ordering\Models\Order;
 use App\Modules\Platform\Models\Tenant;
 use App\Modules\Tenancy\TenantContext;
 use Illuminate\Auth\Access\AuthorizationException;
@@ -569,4 +570,171 @@ test('concurrent same-key replay survives the register closing between winner an
         ->and(MultiTenderSettlement::query()->count())->toBe(2)
         ->and(Payment::query()->count())->toBe(5)
         ->and($invoice3->fresh()->balance_minor_cache)->toBe(0);
+});
+
+test('billing identity keys cannot be squatted across payment credit settlement refund or follow-up', function () {
+    [$tenant, $branch, $members, $customer] = mtWorld();
+    $billing = app(BillingActions::class);
+    $invoice = mtInvoice($tenant, $branch, $customer, 100_000, 1);
+
+    // A direct payment preclaiming the settlement key must not
+    // let a later settlement mint a second identity under it.
+    $direct = $billing->recordPayment($branch, 'bkash', 10_000, [$invoice->id => 10_000], 'shared-identity', $members['cashier'], null, 'BK-SQUAT');
+    expect(fn () => $billing->settleInvoiceMultiTender($members['cashier'], $invoice, [
+        ['method' => 'cash', 'amount_minor' => 10_000, 'tendered_minor' => 10_000],
+    ], 'shared-identity'))->toThrow(ValidationException::class, 'already used')
+        ->and(MultiTenderSettlement::query()->count())->toBe(0)
+        ->and($invoice->fresh()->balance_minor_cache)->toBe(90_000);
+
+    // A credit grant preclaiming the key blocks settlement too.
+    $billing->grantCustomerCredit($members['manager'], $branch, $customer, 5_000, 'credit_note', 'credit-squat');
+    expect(fn () => $billing->settleInvoiceMultiTender($members['cashier'], $invoice, [
+        ['method' => 'cash', 'amount_minor' => 10_000, 'tendered_minor' => 10_000],
+    ], 'credit-squat'))->toThrow(ValidationException::class, 'already used')
+        ->and(MultiTenderSettlement::query()->count())->toBe(0);
+
+    // Once a settlement owns the key, no sibling billing action
+    // may reuse it for a different operation.
+    $billing->settleInvoiceMultiTender($members['cashier'], $invoice, [
+        ['method' => 'cash', 'amount_minor' => 10_000, 'tendered_minor' => 10_000],
+    ], 'settlement-owned');
+    expect(fn () => $billing->recordPayment($branch, 'cash', 10_000, [$invoice->id => 10_000], 'settlement-owned', $members['cashier'], 10_000))
+        ->toThrow(ValidationException::class, 'already used')
+        ->and(fn () => $billing->grantCustomerCredit($members['manager'], $branch, $customer, 5_000, 'credit_note', 'settlement-owned'))
+        ->toThrow(ValidationException::class, 'already used')
+        ->and(fn () => $billing->requestRefund($members['cashier'], $direct, $invoice, 5_000, 'customer_request', 'settlement-owned'))
+        ->toThrow(ValidationException::class, 'already used')
+        ->and(fn () => $billing->remindOutstanding($members['cashier'], $invoice, 'please pay', 'settlement-owned'))
+        ->toThrow(ValidationException::class, 'already used')
+        // Reserved internal shape is refused by every sibling,
+        // not only payment/credit.
+        ->and(fn () => $billing->requestRefund($members['cashier'], $direct, $invoice, 5_000, 'customer_request', 'internal:multi-tender:x:tender:0'))
+        ->toThrow(ValidationException::class, 'reserved')
+        ->and(fn () => $billing->remindOutstanding($members['cashier'], $invoice, 'please pay', 'internal:multi-tender:x:tender:0'))
+        ->toThrow(ValidationException::class, 'reserved')
+        ->and(MultiTenderSettlement::query()->count())->toBe(1)
+        ->and($invoice->fresh()->balance_minor_cache)->toBe(80_000);
+
+    // collectCashForOrder must not return a squatted payment's
+    // amount as if it collected this order: a direct payment
+    // for another invoice under the collect key conflicts, and
+    // a reserved derived key is refused outright.
+    $order = Order::create([
+        'tenant_id' => $tenant->id, 'branch_id' => $branch->id, 'customer_id' => $customer->id,
+        'channel' => 'online', 'type' => 'delivery', 'business_date' => now('Asia/Dhaka')->toDateString(),
+        'order_status' => 'placed', 'fulfilment_status' => 'pending', 'payment_status_cache' => 'unpaid',
+        'idempotency_key' => 'mt-collect-order', 'placed_at' => now(),
+    ]);
+    $orderInvoice = mtInvoice($tenant, $branch, $customer, 30_000, 2);
+    $orderInvoice->forceFill(['order_id' => $order->id])->save();
+    expect(fn () => $billing->collectCashForOrder($branch, $order, $members['cashier'], 'shared-identity'))
+        ->toThrow(ValidationException::class, 'already used')
+        ->and(fn () => $billing->collectCashForOrder($branch, $order, $members['cashier'], 'internal:multi-tender:x:tender:0'))
+        ->toThrow(ValidationException::class, 'reserved')
+        ->and($orderInvoice->fresh()->balance_minor_cache)->toBe(30_000)
+        // The genuine collect still works and replays exactly.
+        ->and($billing->collectCashForOrder($branch, $order, $members['cashier'], 'collect-owned'))->toBe(30_000)
+        ->and($billing->collectCashForOrder($branch, $order, $members['cashier'], 'collect-owned'))->toBe(30_000)
+        ->and($orderInvoice->fresh()->balance_minor_cache)->toBe(0);
+});
+
+test('same-key identity serialises across a non-cash winner register close and cash loser', function () {
+    if (DB::connection()->getDriverName() !== 'pgsql' || ! function_exists('pcntl_fork')) {
+        $this->markTestSkipped('PostgreSQL + pcntl required.');
+    }
+    [$tenant, $branch, $members, $customer] = mtWorld();
+    $GLOBALS['mt_race_tenant_id'] = $tenant->id;
+    $invoice = mtInvoice($tenant, $branch, $customer, 60_000, 1);
+    $invoice2 = mtInvoice($tenant, $branch, $customer, 60_000, 2);
+    $cashierId = $members['cashier']->id;
+    $managerId = $members['manager']->id;
+    $sessionId = (int) DB::table('cash_register_sessions')
+        ->where('branch_id', $branch->id)->where('status', 'open')->value('id');
+
+    $winner = fn () => function () use ($tenant, $cashierId, $invoice) {
+        app(TenantContext::class)->set(Tenant::query()->findOrFail($tenant->id));
+        $result = app(BillingActions::class)->settleInvoiceMultiTender(
+            TenantMembership::withoutTenantScope()->findOrFail($cashierId),
+            Invoice::withoutTenantScope()->findOrFail($invoice->id),
+            [['method' => 'bkash', 'amount_minor' => 60_000, 'reference' => 'IDENTITY-RACE']],
+            'identity-race',
+        );
+
+        return 'done:'.$result['settlement_id'];
+    };
+    $close = fn () => function () use ($tenant, $managerId, $sessionId) {
+        app(TenantContext::class)->set(Tenant::query()->findOrFail($tenant->id));
+        app(CashActions::class)->closeRegister(
+            CashRegisterSession::withoutTenantScope()->findOrFail($sessionId),
+            100_000,
+            TenantMembership::withoutTenantScope()->findOrFail($managerId),
+        );
+
+        return 'done:closed';
+    };
+    // Same key, different payload, cash tender: a one-shot
+    // identity reread on the cash error cannot see the still
+    // uncommitted non-cash winner, so the loser must wait on
+    // the identity itself and then conflict — never report
+    // the drawer timing as the outcome.
+    $loser = fn () => function () use ($tenant, $cashierId, $invoice2) {
+        app(TenantContext::class)->set(Tenant::query()->findOrFail($tenant->id));
+        $result = app(BillingActions::class)->settleInvoiceMultiTender(
+            TenantMembership::withoutTenantScope()->findOrFail($cashierId),
+            Invoice::withoutTenantScope()->findOrFail($invoice2->id),
+            [['method' => 'cash', 'amount_minor' => 60_000, 'tendered_minor' => 60_000]],
+            'identity-race',
+        );
+
+        return 'done:'.$result['settlement_id'];
+    };
+    [$results, $blocked] = mtRaceRun('invoices', $invoice->id, [$winner(), $close(), $loser()]);
+    expect($blocked[0])->toBeTrue()
+        ->and($blocked[2])->toBeTrue()
+        ->and($results[0])->toStartWith('done:')
+        ->and($results[1])->toBe('done:closed')
+        ->and($results[2])->toContain('already used for a different settlement')
+        ->and(MultiTenderSettlement::query()->count())->toBe(1)
+        ->and(Payment::query()->count())->toBe(1)
+        ->and($invoice->fresh()->balance_minor_cache)->toBe(0)
+        ->and($invoice2->fresh()->balance_minor_cache)->toBe(60_000);
+
+    // Concurrent squat: a direct payment racing the settlement
+    // under the same key waits on the identity and conflicts
+    // instead of preclaiming it while the winner is in flight.
+    $invoice3 = mtInvoice($tenant, $branch, $customer, 40_000, 3);
+    $invoice4 = mtInvoice($tenant, $branch, $customer, 40_000, 4);
+    $settle = fn () => function () use ($tenant, $cashierId, $invoice3) {
+        app(TenantContext::class)->set(Tenant::query()->findOrFail($tenant->id));
+        $result = app(BillingActions::class)->settleInvoiceMultiTender(
+            TenantMembership::withoutTenantScope()->findOrFail($cashierId),
+            Invoice::withoutTenantScope()->findOrFail($invoice3->id),
+            [['method' => 'bkash', 'amount_minor' => 40_000, 'reference' => 'SQUAT-RACE']],
+            'squat-race',
+        );
+
+        return 'done:'.$result['settlement_id'];
+    };
+    $squat = fn () => function () use ($tenant, $branch, $cashierId, $invoice4) {
+        app(TenantContext::class)->set(Tenant::query()->findOrFail($tenant->id));
+        $payment = app(BillingActions::class)->recordPayment(
+            $branch,
+            'bkash',
+            40_000,
+            [$invoice4->id => 40_000],
+            'squat-race',
+            TenantMembership::withoutTenantScope()->findOrFail($cashierId),
+            null,
+            'SQUAT-DIRECT',
+        );
+
+        return 'done:'.$payment->id;
+    };
+    [$results, $blocked] = mtRaceRun('invoices', $invoice3->id, [$settle(), $squat()]);
+    expect($blocked)->toBe([true, true])
+        ->and($results[0])->toStartWith('done:')
+        ->and($results[1])->toContain('already used')
+        ->and(MultiTenderSettlement::query()->count())->toBe(2)
+        ->and(Payment::query()->count())->toBe(2)
+        ->and($invoice4->fresh()->balance_minor_cache)->toBe(40_000);
 });
