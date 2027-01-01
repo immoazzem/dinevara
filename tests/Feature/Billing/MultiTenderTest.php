@@ -3,6 +3,7 @@
 use App\Modules\Billing\Actions\BillingActions;
 use App\Modules\Billing\Actions\CashActions;
 use App\Modules\Billing\Models\CashRegister;
+use App\Modules\Billing\Models\CashRegisterSession;
 use App\Modules\Billing\Models\CreditLedgerEntry;
 use App\Modules\Billing\Models\Invoice;
 use App\Modules\Billing\Models\MultiTenderSettlement;
@@ -451,4 +452,121 @@ test('direct payment replay is bound to its payload', function () {
         ->toThrow(ValidationException::class)
         ->and(Payment::query()->count())->toBe(1)
         ->and($invoice->fresh()->balance_minor_cache)->toBe(30_000);
+});
+
+test('concurrent same-key replay survives the register closing between winner and loser', function () {
+    if (DB::connection()->getDriverName() !== 'pgsql' || ! function_exists('pcntl_fork')) {
+        $this->markTestSkipped('PostgreSQL + pcntl required.');
+    }
+    [$tenant, $branch, $members, $customer] = mtWorld();
+    $GLOBALS['mt_race_tenant_id'] = $tenant->id;
+    $invoice = mtInvoice($tenant, $branch, $customer, 60_000, 1);
+    $cashierId = $members['cashier']->id;
+    $managerId = $members['manager']->id;
+    $sessionId = (int) DB::table('cash_register_sessions')
+        ->where('branch_id', $branch->id)->where('status', 'open')->value('id');
+    $tenders = [
+        ['method' => 'cash', 'amount_minor' => 40_000, 'tendered_minor' => 40_000],
+        ['method' => 'bkash', 'amount_minor' => 20_000, 'reference' => 'RACE-CLOSE'],
+    ];
+    $settle = fn () => function () use ($tenant, $cashierId, $invoice, $tenders) {
+        app(TenantContext::class)->set(Tenant::query()->findOrFail($tenant->id));
+        $result = app(BillingActions::class)->settleInvoiceMultiTender(
+            TenantMembership::withoutTenantScope()->findOrFail($cashierId),
+            Invoice::withoutTenantScope()->findOrFail($invoice->id),
+            $tenders,
+            'mt-race-close',
+        );
+
+        return 'done:'.collect($result['payments'])->pluck('id')->implode(',');
+    };
+    $close = fn (int $sid, int $counted) => function () use ($tenant, $managerId, $sid, $counted) {
+        app(TenantContext::class)->set(Tenant::query()->findOrFail($tenant->id));
+        app(CashActions::class)->closeRegister(
+            CashRegisterSession::withoutTenantScope()->findOrFail($sid),
+            $counted,
+            TenantMembership::withoutTenantScope()->findOrFail($managerId),
+        );
+
+        return 'done:closed';
+    };
+
+    // Queue order on the cash-session row: winner settlement
+    // (blocked on the held invoice), register close, then the
+    // same-key retry. The winner commits, the close lands, and
+    // only then does the retry reach the session check — it
+    // must still replay the winner, not fail "no open session".
+    [$results, $blocked] = mtRaceRun('invoices', $invoice->id, [
+        $settle(),
+        $close($sessionId, 140_000),
+        $settle(),
+    ]);
+    expect($blocked)->toBe([true, true, true])
+        ->and($results[0])->toStartWith('done:')
+        ->and($results[1])->toBe('done:closed')
+        ->and($results[2])->toBe($results[0])
+        ->and(MultiTenderSettlement::query()->count())->toBe(1)
+        ->and(Payment::query()->count())->toBe(2)
+        ->and($invoice->fresh()->balance_minor_cache)->toBe(0);
+
+    // Sibling: a direct cash payment retry queued behind the
+    // close replays the winner payment the same way.
+    $register = CashRegister::query()->where('branch_id', $branch->id)->firstOrFail();
+    $session2 = app(CashActions::class)->openRegister($register, 100_000, $members['cashier']);
+    $invoice2 = mtInvoice($tenant, $branch, $customer, 50_000, 2);
+    $pay = fn () => function () use ($tenant, $branch, $cashierId, $invoice2) {
+        app(TenantContext::class)->set(Tenant::query()->findOrFail($tenant->id));
+        $payment = app(BillingActions::class)->recordPayment(
+            $branch,
+            'cash',
+            50_000,
+            [$invoice2->id => 50_000],
+            'direct-race-close',
+            TenantMembership::withoutTenantScope()->findOrFail($cashierId),
+            50_000,
+        );
+
+        return 'done:'.$payment->id;
+    };
+    [$results, $blocked] = mtRaceRun('invoices', $invoice2->id, [
+        $pay(),
+        $close((int) $session2->id, 150_000),
+        $pay(),
+    ]);
+    expect($blocked)->toBe([true, true, true])
+        ->and($results[0])->toStartWith('done:')
+        ->and($results[1])->toBe('done:closed')
+        ->and($results[2])->toBe($results[0])
+        ->and(Payment::query()->count())->toBe(3)
+        ->and($invoice2->fresh()->balance_minor_cache)->toBe(0);
+
+    // A different payload under the same key, queued behind
+    // the close the same way, gets the identity conflict —
+    // never the cash-session error and never a second
+    // settlement.
+    $session3 = app(CashActions::class)->openRegister($register, 100_000, $members['cashier']);
+    $invoice3 = mtInvoice($tenant, $branch, $customer, 60_000, 3);
+    $settle3 = fn (array $payload) => function () use ($tenant, $cashierId, $invoice3, $payload) {
+        app(TenantContext::class)->set(Tenant::query()->findOrFail($tenant->id));
+        $result = app(BillingActions::class)->settleInvoiceMultiTender(
+            TenantMembership::withoutTenantScope()->findOrFail($cashierId),
+            Invoice::withoutTenantScope()->findOrFail($invoice3->id),
+            $payload,
+            'mt-race-close-conflict',
+        );
+
+        return 'done:'.collect($result['payments'])->pluck('id')->implode(',');
+    };
+    [$results, $blocked] = mtRaceRun('invoices', $invoice3->id, [
+        $settle3($tenders),
+        $close((int) $session3->id, 140_000),
+        $settle3([['method' => 'cash', 'amount_minor' => 60_000, 'tendered_minor' => 60_000]]),
+    ]);
+    expect($blocked)->toBe([true, true, true])
+        ->and($results[0])->toStartWith('done:')
+        ->and($results[1])->toBe('done:closed')
+        ->and($results[2])->toContain('already used for a different settlement')
+        ->and(MultiTenderSettlement::query()->count())->toBe(2)
+        ->and(Payment::query()->count())->toBe(5)
+        ->and($invoice3->fresh()->balance_minor_cache)->toBe(0);
 });
