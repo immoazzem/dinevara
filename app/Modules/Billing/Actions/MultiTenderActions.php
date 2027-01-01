@@ -80,11 +80,11 @@ trait MultiTenderActions
         }
         $payloadHash = $this->multiTenderPayloadHash($pre, $tenders);
 
-        $existing = $this->multiTenderReplay($pre, $tenders, $idempotencyKey, $payloadHash);
-        if ($existing !== null) {
-            return $existing;
-        }
-
+        // No pre-gate replay shortcut (Nila residual): even a
+        // committed winner is read back only under the identity
+        // gate, after the fresh-actor recheck, so a retry queued
+        // behind a same-key rival cannot return the settlement
+        // to an actor suspended while it waited.
         try {
             return DB::transaction(function () use ($actor, $pre, $tenders, $idempotencyKey, $payloadHash, $applied, $change) {
                 // Identity gate before the cash-session and
